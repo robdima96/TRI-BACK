@@ -53,6 +53,65 @@ def _parse_checklist(
     return parsed
 
 
+_LEXICAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "back",
+        "lower",
+        "low",
+        "pain",
+        "ache",
+        "aching",
+        "days",
+        "week",
+        "weeks",
+        "work",
+        "male",
+        "female",
+        "none",
+        "year",
+        "years",
+        "hurt",
+        "hurts",
+        "feel",
+        "feels",
+        "left",
+        "right",
+        "side",
+        "with",
+        "from",
+        "when",
+        "that",
+        "this",
+        "have",
+        "been",
+        "were",
+        "some",
+        "more",
+        "less",
+        "very",
+        "much",
+        "about",
+        "after",
+        "before",
+        "while",
+        "during",
+        "into",
+        "over",
+        "only",
+        "just",
+        "also",
+        "still",
+        "same",
+        "like",
+        "two",
+        "three",
+        "four",
+        "five",
+        "n/a",
+    }
+)
+
+
 def _checklist_search_patterns(items: list[ChecklistItem]) -> list[re.Pattern[str]]:
     patterns: list[re.Pattern[str]] = []
     seen: set[str] = set()
@@ -61,14 +120,20 @@ def _checklist_search_patterns(items: list[ChecklistItem]) -> list[re.Pattern[st
         if len(text) < 3:
             continue
         key = text.casefold()
-        if key not in seen:
+        words = re.findall(r"[a-z0-9]+", key)
+        has_informative_word = any(
+            len(w) >= 3 and w not in _LEXICAL_STOPWORDS for w in words
+        )
+        if key not in _LEXICAL_STOPWORDS and has_informative_word and key not in seen:
             seen.add(key)
-            patterns.append(re.compile(re.escape(text), re.IGNORECASE))
-        for token in text.split():
-            tok = token.casefold()
-            if len(token) >= 4 and tok not in seen:
+            escaped = re.escape(text)
+            prefix = r"\b" if re.match(r"\w", text[0]) else ""
+            suffix = r"\b" if re.match(r"\w", text[-1]) else ""
+            patterns.append(re.compile(rf"{prefix}{escaped}{suffix}", re.IGNORECASE))
+        for tok in words:
+            if len(tok) >= 4 and tok not in _LEXICAL_STOPWORDS and tok not in seen:
                 seen.add(tok)
-                patterns.append(re.compile(rf"\b{re.escape(token)}\b", re.IGNORECASE))
+                patterns.append(re.compile(rf"\b{re.escape(tok)}\b", re.IGNORECASE))
     return patterns
 
 
@@ -180,9 +245,10 @@ def match_checklist_to_chroma_chunks(
         for doc in _indexed_docs_for(canonical):
             if known and doc.chunk_id not in known:
                 _log.debug("chunk_id %r not in v1 inventory", doc.chunk_id)
-            if not any(p.search(doc.text) for p in patterns):
+            hit_count = sum(1 for p in patterns if p.search(doc.text))
+            if hit_count == 0:
                 continue
-            score = 0.78
+            score = round(min(0.65, 0.45 + 0.05 * hit_count), 4)
             prev = by_id.get(doc.chunk_id)
             if prev is None or score > prev.score:
                 by_id[doc.chunk_id] = ChunkMatch(

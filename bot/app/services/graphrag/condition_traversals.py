@@ -6,6 +6,7 @@ import uuid
 
 from app.schemas import ChecklistItemDump
 from app.services.graphrag.graph_client_protocol import PathSegment
+from app.services.graphrag.condition_ranker import convergence_for_condition
 from app.services.graphrag.inference import get_condition_scorer
 from app.services.graphrag.schemas import (
     ConditionRisk,
@@ -44,6 +45,20 @@ def _refs_from_steps(steps: list[TraversalStep]) -> tuple[list[str], list[str]]:
     return list(dict.fromkeys(node_ids)), list(dict.fromkeys(edge_ids))
 
 
+def _merge_by_id(prior: list, extra: list) -> list:
+    """Keep the structural subgraph, then append elements the add-on did not already have."""
+    merged = list(prior)
+    seen = {item.id for item in merged if getattr(item, "id", None)}
+    for item in extra:
+        item_id = getattr(item, "id", None)
+        if item_id and item_id in seen:
+            continue
+        if item_id:
+            seen.add(item_id)
+        merged.append(item)
+    return merged
+
+
 def _filter_subgraph(
     nodes: list[GraphNode],
     edges: list[GraphEdge],
@@ -68,9 +83,11 @@ def build_condition_traversals(
     steps: list[TraversalStep],
     nodes: list[GraphNode],
     edges: list[GraphEdge],
+    scorer=None,
 ) -> tuple[list[ConditionRisk], list[ConditionTraversal], list[TraversalStep]]:
     """Partition traversal artifacts by ranked candidate condition."""
-    risks = get_condition_scorer().score(segments)
+    active = scorer or get_condition_scorer()
+    risks = active.score(segments)
     shared_steps = [s for s in steps if s.action in _SHARED_ACTIONS]
 
     traversals: list[ConditionTraversal] = []
@@ -78,6 +95,7 @@ def build_condition_traversals(
         cond = risk.condition
         cond_segments = [s for s in segments if s.condition == cond]
         supporting_factors = sorted({s.factor for s in cond_segments if s.factor})
+        scoring_factors, specific_factors = convergence_for_condition(segments, cond)
 
         path_steps = [s for s in steps if s.condition == cond and s.action in _CONDITION_ACTIONS]
         factor_steps = [
@@ -109,6 +127,8 @@ def build_condition_traversals(
                 rank=rank,
                 path_count=risk.path_count,
                 supporting_factors=supporting_factors,
+                scoring_factors=scoring_factors,
+                specific_factors=specific_factors,
                 steps=merged_steps,
                 highlight=highlight,
                 nodes=cond_nodes,
@@ -127,6 +147,9 @@ def build_agent_provenance_trace(
     factors_by_condition: dict[str, tuple[str, ...]],
     title: str,
     max_paths_per_condition: int = 6,
+    allowed_path_texts: frozenset[str] | None = None,
+    factor_states: dict[str, str] | None = None,
+    expand_missing: bool = True,
 ) -> GraphTraversalTrace:
     """Build an Arm-3 audit graph from agent-touched entities without scoring.
 
@@ -134,6 +157,7 @@ def build_agent_provenance_trace(
     zero because this artifact records provenance, not deterministic or
     probabilistic inference.
     """
+    from app.services.graphrag.graph_client_protocol import format_path_segment
     from app.services.graphrag.local_graph import get_graph_client
     from app.services.graphrag.orchestrator import _segment_steps
 
@@ -150,21 +174,44 @@ def build_agent_provenance_trace(
         for segment in _dedupe_segments(segments)
         if not condition_set or segment.condition in condition_set
     ]
+    if allowed_path_texts is not None:
+        segments = [
+            segment
+            for segment in segments
+            if format_path_segment(segment) in allowed_path_texts
+        ]
 
     present = {segment.condition for segment in segments}
-    for condition in conditions:
-        if condition in present:
-            continue
-        seeds = list(factors_by_condition.get(condition) or ())
-        extra = [
-            segment
-            for segment in client.paths_for_factors(seeds)
-            if segment.condition == condition
-        ][:max_paths_per_condition]
-        segments.extend(extra)
-    segments = _dedupe_segments(segments)
+    # Retrieved path lines already define the drawing. Do not re-expand
+    # every ontology neighbor of a matched factor. A stated conclusion
+    # passes expand_missing=False so an incidental factor such as Male sex
+    # cannot pull in a different condition.
+    if expand_missing and allowed_path_texts is None:
+        for condition in conditions:
+            if condition in present:
+                continue
+            seeds = list(factors_by_condition.get(condition) or ())
+            extra = [
+                segment
+                for segment in client.paths_for_factors(seeds)
+                if segment.condition == condition
+            ][:max_paths_per_condition]
+            segments.extend(extra)
+        segments = _dedupe_segments(segments)
+    if not conditions and segments:
+        conditions = list(dict.fromkeys(segment.condition for segment in segments if segment.condition))
 
     all_nodes, all_edges = client.build_subgraph(segments)
+    if factor_states is not None:
+        from app.services.agentic_graph_rag.ontology import load_ontology
+        from app.services.graphrag.intake_traversal import _annotate_nodes
+
+        all_nodes = _annotate_nodes(
+            all_nodes,
+            factor_states=factor_states,
+            ask_target=None,
+            ontology=load_ontology(),
+        )
     steps: list[TraversalStep] = []
     traversals: list[ConditionTraversal] = []
     all_node_ids: list[str] = []
@@ -258,6 +305,7 @@ def ensure_conditions_in_trace(
     preferred_factors: list[str] | None = None,
     factors_by_condition: dict[str, tuple[str, ...]] | None = None,
     max_paths_per_condition: int = 6,
+    scorer=None,
 ) -> GraphTraversalTrace:
     """Ensure listed conditions appear as Arm-3 display traversals.
 
@@ -325,15 +373,21 @@ def ensure_conditions_in_trace(
         steps=new_steps,
         nodes=nodes,
         edges=edges,
+        scorer=scorer,
     )
 
-    # Keep prior traversals that fell out of the rebuilt segment set.
-    by_name = {t.condition: t for t in traversals}
-    risk_by_name = {r.condition: r for r in risks}
+    # Prior slices stay. Newly reached conditions are appended.
+    by_name = {t.condition: t for t in trace.condition_traversals}
+    risk_by_name = {r.condition: r for r in trace.condition_risks}
+    for traversal in traversals:
+        if traversal.condition not in by_name:
+            by_name[traversal.condition] = traversal
+    for risk in risks:
+        if risk.condition not in risk_by_name:
+            risk_by_name[risk.condition] = risk
     for prior in trace.condition_traversals:
-        if prior.condition in by_name:
+        if prior.condition in risk_by_name:
             continue
-        by_name[prior.condition] = prior
         risk_by_name[prior.condition] = ConditionRisk(
             condition=prior.condition,
             risk_score=prior.risk_score,
@@ -348,9 +402,7 @@ def ensure_conditions_in_trace(
         prior = by_name.get(risk.condition)
         if prior is None:
             continue
-        ranked.append(
-            prior.model_copy(update={"rank": rank, "risk_score": risk.risk_score})
-        )
+        ranked.append(prior.model_copy(update={"rank": rank}))
 
     return TraceModel(
         trace_id=trace.trace_id,
@@ -365,7 +417,10 @@ def ensure_conditions_in_trace(
         condition_traversals=ranked,
         shared_steps=shared_steps or trace.shared_steps,
         steps=new_steps,
-        highlight=trace.highlight,
-        nodes=nodes,
-        edges=edges,
+        highlight=GraphHighlight(
+            node_ids=list(dict.fromkeys([*trace.highlight.node_ids, *(n.id for n in nodes)])),
+            edge_ids=list(dict.fromkeys([*trace.highlight.edge_ids, *(e.id for e in edges)])),
+        ),
+        nodes=_merge_by_id(trace.nodes, nodes),
+        edges=_merge_by_id(trace.edges, edges),
     )

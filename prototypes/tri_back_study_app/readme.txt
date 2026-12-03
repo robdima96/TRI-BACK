@@ -73,4 +73,4 @@ Admin: username admin, password TRI_BACK_ADMIN_PASSWORD
 RELATED
 -------
 - Bot backend:  ../../bot/readme.txt
-- Session lab:  ../../Testing/readme.txt
+- Session lab:  ../../Evaluation/readme.txt

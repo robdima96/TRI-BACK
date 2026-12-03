@@ -63,9 +63,18 @@ prototypes/temp_prompt_kgt.txt
 /Project/
 /Plans/
 /plan_2026.9.1/
-/patient_agent/
 /Graphs/
 /Uncanny Valley/
+
+# Developer eval transcripts and the local patient-agent tree (derived speech / research)
+/Evaluation/outputs/
+/Evaluation/patient_agent/
+/Evaluation/cards/
+/Evaluation/*key*.json
+
+# Hand-off package for a colleague: zip, staging copy, and operator notes stay local
+/Evaluation/triback_eval_app/*
+!/Evaluation/triback_eval_app/build_package.ps1
 
 # Chat logs and local vector store (not for Git)
 data/sessions/

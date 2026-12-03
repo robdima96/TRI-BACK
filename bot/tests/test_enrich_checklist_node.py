@@ -2,9 +2,10 @@
 
 from unittest.mock import patch
 
-from app.orchestrator.nodes import enrich_checklist_node, evaluate_coverage_node, plan_question_node
-from app.services.intake_enricher import IntakeEnrichmentResult
+from app.orchestrator.nodes import enrich_checklist_node, evaluate_coverage_node
 from app.schemas import ChecklistItem
+from app.services.agentic_graph_rag.route_supervisor import supervise_commit
+from app.services.intake_enricher import IntakeEnrichmentResult
 
 
 def test_enrich_checklist_node_merges_llm_rows():
@@ -34,7 +35,7 @@ def test_enrich_checklist_node_merges_llm_rows():
             ChecklistItem(
                 text="low back pain",
                 kind="ner_entity",
-                source="llm",
+                source="enricher",
                 label="symptom",
             )
         ],
@@ -49,7 +50,7 @@ def test_enrich_checklist_node_merges_llm_rows():
             {
                 "text": "low back pain",
                 "kind": "ner_entity",
-                "source": "llm",
+                "source": "enricher",
                 "label": "symptom",
             },
         ],
@@ -61,13 +62,13 @@ def test_enrich_checklist_node_merges_llm_rows():
         out = enrich_checklist_node(state)
 
     assert len(out["clinical_checklist"]) == 3
-    assert out["clinical_checklist"][-1]["source"] == "llm"
+    assert out["clinical_checklist"][-1]["source"] == "enricher"
     assert len(out["extraction_history"]) == 1
     record = out["extraction_history"][0]
     assert record["llm_enrichment"]["status"] == "applied"
     assert record["llm_enrichment"]["summary_reason"] == "Confirmed chief complaint."
     assert record["by_source"]["llm"][0]["text"] == "low back pain"
-    assert any(item["source"] == "llm" for item in record["new_items"])
+    assert any(item["source"] == "enricher" for item in record["new_items"])
 
 
 def test_enrich_checklist_node_applies_modify_and_delete():
@@ -107,7 +108,7 @@ def test_enrich_checklist_node_applies_modify_and_delete():
                     "id": "cl_sx",
                     "text": "low back pain",
                     "kind": "ner_entity",
-                    "source": "llm",
+                    "source": "enricher",
                     "label": "symptom",
                     "confirmed": True,
                 },
@@ -133,7 +134,7 @@ def test_enrich_checklist_node_applies_modify_and_delete():
                 "id": "cl_sx",
                 "text": "low back pain",
                 "kind": "ner_entity",
-                "source": "llm",
+                "source": "enricher",
                 "label": "symptom",
                 "confirmed": True,
             }
@@ -188,8 +189,8 @@ def test_enrich_credits_i_dont_know_on_comorbidities_without_llm_ack():
 
     covered = evaluate_coverage_node(out)
     assert covered["comorbidities_acknowledged"] is True
-    planned = plan_question_node(covered)
-    assert planned.get("slot_being_asked") != "comorbidities"
+    planned = supervise_commit(covered, {"question_mode": False})
+    assert planned.slot != "comorbidities"
 
 
 def test_enrich_drops_unusable_age_this_turn():
@@ -232,8 +233,6 @@ def test_enrich_drops_unusable_age_this_turn():
         status="no_changes",
         summary_reason="Age 148 is not usable.",
         slot_reply="unusable",
-        next_slot="age",
-        next_question="How old are you?",
     )
     with patch(
         "app.orchestrator.nodes.propose_checklist_enrichment",

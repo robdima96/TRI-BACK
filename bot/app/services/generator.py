@@ -1,4 +1,4 @@
-"""Draft responses via local Mistral or Vertex Gemini backends."""
+"""Model transport and output hygiene for local Mistral or Vertex Gemini backends."""
 
 from __future__ import annotations
 
@@ -8,17 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from app.config import settings
-from app.schemas import Evidence
 from app.services import generator_backends
-from app.services.generator_backends import (
-    GenerationEmptyError,
-    vertex_location_problem,
-)
+from app.services.generator_backends import vertex_location_problem
 from app.services.vertex_auth import vertex_adc_status
 
 _log = logging.getLogger(__name__)
 
-# Sized to cover Gemini thinking tokens + visible output (see agent.py note).
+# Sized to cover Gemini thinking tokens + visible output.
 DISPOSITION_MAX_NEW_TOKENS = 4096
 DISPOSITION_THINKING_LEVEL = "MINIMAL"
 
@@ -34,20 +30,35 @@ GENERATOR_SYSTEM_FAILURE_REASON = "system_failure:generator_unavailable"
 _tok_gen: Any = None  # tokenizer
 _mdl_gen: Any = None  # model
 
-# Role constraints for the wording model (Vertex system_instruction / local system turn).
-# Native thinking parts are stripped in generator_backends; do not ask for
-# <thinking>/<answer> tags.
+# Shared voice and safety rules for every generator call. The user message sets
+# the task and the output format. Native thinking parts are stripped in
+# generator_backends; do not ask for <thinking>/<answer> tags.
 _SYSTEM_INSTRUCTION = (
-    "You are a helpful, respectful, musculoskeletal health information assistant. "
-    "If the evidence does not cover the question, say you don't have enough information. "
-    "Never diagnose. Never prescribe. "
-    "For disposition turns, give a clear triage recommendation on whether the patient should "
-    "attend the emergency department (ED) now, seek urgent or routine in-person care, or "
-    "manage with self-care while monitoring for red flags. "
-    "Write only the patient-facing recommendation: short paragraphs, no numbered protocol, "
-    "no prompt restatement, no chain-of-thought. "
-    "For all queries, keep in mind that your role is to support the individual's "
-    "capacity to cope with life autonomously — not to provide a formal diagnosis or treatment."
+    "You are TRI-BACK, a musculoskeletal screening assistant for low-back pain. "
+    "You support the person's capacity to navigate and cope - you do not provide "
+    "a formal diagnosis or treatment.\n\n"
+    "The user message sets the task and the output format. Follow it. That may be "
+    "a disposition paragraph, one screening question, a short clarifying answer, a "
+    "JSON object, or an exact short reply such as ok. Do not add prose around JSON. "
+    "Do not restate these instructions. In anything a patient will read, do not show "
+    "chain-of-thought, thinking tags, or a numbered protocol.\n\n"
+    "Never diagnose. Never prescribe. Never invent medications or a self-exam. Give "
+    "a triage recommendation only when the task asks for a disposition: emergency "
+    "department now, urgent care today (an urgent care clinic or a same-day "
+    "appointment), or routine care. Self-care with "
+    "monitoring is routine care, not a separate level. When that task is a "
+    "disposition, write a short empathic reply a clinician would say out loud, "
+    "then the recommendation. More than one sentence is fine. Phrase around the "
+    "brief and do not output the triage level name. "
+    "On every other task, do not recommend the emergency department, urgent care, or "
+    "routine care.\n\n"
+    "In anything a patient will read, do not mention the knowledge graph, a graph, "
+    "or an ontology. Use everyday words. Prefer \"can\" or \"could\" over strong risk "
+    "claims. If you name a concern, use ordinary words and do not use abbreviations "
+    "such as AAA, CES, or DVT. Name at most the one leading concern. Do not list "
+    "other conditions you considered.\n\n"
+    "If the task's evidence does not cover the question, say you do not have enough "
+    "information. Do not invent clinical facts."
 )
 
 _ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNORECASE)
@@ -151,6 +162,10 @@ def looks_like_instruction_echo(text: str) -> bool:
     return not _TRIAGE_SPEECH_RE.search(blob)
 
 
+def is_generator_system_failure(text: str | None) -> bool:
+    return (text or "").strip() == GENERATOR_SYSTEM_FAILURE_TEXT
+
+
 def _generate_local_messages(
     messages: list[dict[str, str]],
     *,
@@ -178,6 +193,19 @@ def _generate_local_messages(
     return _tok_gen.decode(new_tokens, skip_special_tokens=True).strip()
 
 
+def _with_shared_system_instruction(
+    messages: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """One shared system turn, ahead of any system text the caller passed."""
+    if (
+        messages
+        and messages[0].get("role") == "system"
+        and (messages[0].get("content") or "").strip() == _SYSTEM_INSTRUCTION
+    ):
+        return list(messages)
+    return [{"role": "system", "content": _SYSTEM_INSTRUCTION}, *messages]
+
+
 def generate_from_messages(
     messages: list[dict[str, str]],
     *,
@@ -190,8 +218,10 @@ def generate_from_messages(
     """Run the configured generator backend on a pre-built chat message list.
 
     ``thinking_level`` defaults to MINIMAL on the Vertex path. Local Mistral
-    ignores thinking and structured-output kwargs.
+    ignores thinking and structured-output kwargs. The shared system instruction
+    is prepended once, ahead of any system text the caller already passed.
     """
+    messages = _with_shared_system_instruction(messages)
     backend = generator_backend()
     if backend == "local":
         return _generate_local_messages(
@@ -214,7 +244,6 @@ def generate_from_messages(
     )
 
 
-# checks that safetensor LLM files are available
 def _ensure_generator(generator_dir: str) -> bool:
     global _tok_gen, _mdl_gen
     if _mdl_gen is not None and _tok_gen is not None:
@@ -236,161 +265,3 @@ def _ensure_generator(generator_dir: str) -> bool:
         device_map="auto",
     )
     return True
-
-
-def _build_messages_for_chat(
-    query: str,
-    evidence: list[dict[str, Any]],
-    conversation_history: list[dict[str, str]] | None,
-    *,
-    intake_summary: str | None = None,
-    disposition_brief: dict[str, Any] | None = None,
-) -> list[dict[str, str]]:
-    from app.services.disposition_brief import format_brief_for_prompt
-
-    lines = [f"- [{e.get('source', '')}] \"{e.get('snippet', '')}\"" for e in evidence]
-    block = "\n".join(lines) if lines else "No evidence available."
-    intake_block = ""
-    if intake_summary and intake_summary.strip():
-        intake_block = f"Structured intake (from conversation):\n{intake_summary.strip()}\n\n"
-    brief_block = format_brief_for_prompt(disposition_brief)
-    if brief_block:
-        brief_block = f"{brief_block}\n\n"
-    current_content = (
-        f"{intake_block}"
-        f"{brief_block}"
-        f"Evidence:\n{block}\n\n"
-        f"Current user message: {query}"
-    )
-    messages: list[dict[str, str]] = [
-        {"role": "system", "content": _SYSTEM_INSTRUCTION},
-    ]
-    for turn in conversation_history or []:
-        role = turn.get("role", "user")
-        content = turn.get("content", "")
-        if role not in ("user", "assistant"):
-            role = "user"
-        messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": current_content})
-    return messages
-
-
-def is_generator_system_failure(text: str | None) -> bool:
-    return (text or "").strip() == GENERATOR_SYSTEM_FAILURE_TEXT
-
-
-def generate_response(
-    query: str,
-    evidence: list[Evidence],
-    *,
-    conversation_history: list[dict[str, str]] | None = None,
-    intake_summary: str | None = None,
-    disposition_brief: dict[str, Any] | None = None,
-) -> str:
-    """Generate a draft with the configured backend, or a system-failure stub."""
-    text, _kind = generate_response_result(
-        query,
-        evidence,
-        conversation_history=conversation_history,
-        intake_summary=intake_summary,
-        disposition_brief=disposition_brief,
-    )
-    return text
-
-
-def generate_response_result(
-    query: str,
-    evidence: list[Evidence],
-    *,
-    conversation_history: list[dict[str, str]] | None = None,
-    intake_summary: str | None = None,
-    disposition_brief: dict[str, Any] | None = None,
-) -> tuple[str, str | None]:
-    """Like :func:`generate_response`, plus ``generator_failure_kind``.
-
-    Kind is ``None`` on success. Failures are ``empty``, ``echo``, ``error``,
-    or ``not_configured``. Patient-facing copy is always the same stub.
-    """
-    from app.services.disposition_brief import decline_to_advise_text
-
-    canned = decline_to_advise_text(disposition_brief)
-    if canned:
-        return canned, None
-
-    if not generator_model_configured():
-        return (
-            _generator_unavailable_stub(
-                query, evidence, conversation_history, kind="not_configured"
-            ),
-            "not_configured",
-        )
-
-    try:
-        ev: list[dict[str, Any]] = [e.model_dump() for e in evidence]
-        messages = _build_messages_for_chat(
-            query,
-            ev,
-            conversation_history,
-            intake_summary=intake_summary,
-            disposition_brief=disposition_brief,
-        )
-        raw = generate_from_messages(
-            messages,
-            max_new_tokens=DISPOSITION_MAX_NEW_TOKENS,
-            temperature=0.2,
-            thinking_level=DISPOSITION_THINKING_LEVEL,
-        )
-        text = extract_answer_text(raw)
-        if not text.strip():
-            _log.warning("generator returned empty text; treating as system failure")
-            return (
-                _generator_unavailable_stub(
-                    query, evidence, conversation_history, kind="empty"
-                ),
-                "empty",
-            )
-        if looks_like_instruction_echo(text):
-            _log.warning("generator echoed prompt scaffolding; treating as system failure")
-            return (
-                _generator_unavailable_stub(
-                    query, evidence, conversation_history, kind="echo"
-                ),
-                "echo",
-            )
-        return text, None
-    except GenerationEmptyError as e:
-        _log.exception("%s generate empty: %s", generator_backend(), e)
-        return (
-            _generator_unavailable_stub(
-                query, evidence, conversation_history, kind="empty"
-            ),
-            "empty",
-        )
-    except Exception as e:
-        _log.exception("%s generate failed: %s", generator_backend(), e)
-        return (
-            _generator_unavailable_stub(
-                query, evidence, conversation_history, kind="error"
-            ),
-            "error",
-        )
-
-
-def _generator_unavailable_stub(
-    query: str,
-    evidence: list[Evidence],
-    conversation_history: list[dict[str, str]] | None,
-    *,
-    kind: str = "error",
-) -> str:
-    source_label = evidence[0].source if evidence else "no-source"
-    prior_turns = len(conversation_history) if conversation_history else 0
-    _log.warning(
-        "generator unavailable; emitting system-failure copy "
-        "(kind=%s, source=%r, query=%r, prior_turns=%s)",
-        kind,
-        source_label,
-        query[:120],
-        prior_turns,
-    )
-    return GENERATOR_SYSTEM_FAILURE_TEXT

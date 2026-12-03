@@ -106,22 +106,70 @@ DEFAULT_GRAPH_INFERENCE = "heuristic"
 
 
 def _normalize_disposition_mode(raw: str | None) -> str:
-    """Disposition reasoning mode: deterministic traversal vs tool-using agent."""
+    """Disposition reasoning mode inside ``route``: heuristic traversal or Bayesian route.
+
+    ``bayesian`` orders factor questions and builds the disposition brief.
+    It is not an alias of ``TRI_BACK_GRAPH_INFERENCE``.
+    """
     value = (raw or DEFAULT_DISPOSITION_MODE).strip().lower()
     aliases = {
         "det": "deterministic",
         "default": "deterministic",
         "graph": "deterministic",
-        "agent": "agentic",
-        "agentic_graph_rag": "agentic",
+        # Legacy archived sessions and eval configs stamped "agentic"; map cleanly to "deterministic".
+        "agentic": "deterministic",
+        "agent": "deterministic",
+        "agentic_graph_rag": "deterministic",
+        "bn": "bayesian",
+        "probabilistic": "bayesian",
     }
     normalized = aliases.get(value, value)
-    if normalized not in ("deterministic", "agentic"):
+    if normalized not in ("deterministic", "bayesian"):
         raise ValueError(
             f"unsupported TRI_BACK_DISPOSITION_MODE: {raw!r} "
-            "(supported: deterministic, agentic)"
+            "(supported: deterministic, bayesian)"
         )
     return normalized
+
+
+def bind_disposition_mode(state: dict) -> str:
+    """Stamp ``disposition_mode`` on the first turn; later turns keep it.
+
+    An optional request field wins on the first turn. Otherwise the env
+    default is used. A later request cannot change the stamp.
+    """
+    existing = str(state.get("disposition_mode") or "").strip()
+    if existing:
+        mode = _normalize_disposition_mode(existing)
+        state["disposition_mode"] = mode
+        return mode
+    requested = str(state.get("requested_disposition_mode") or "").strip()
+    mode = _normalize_disposition_mode(requested or settings.disposition_mode)
+    state["disposition_mode"] = mode
+    return mode
+
+
+def bind_bundle_red_flag_neighbourhoods(state: dict) -> bool:
+    """Stamp ``bundle_red_flag_neighbourhoods`` on the first turn; later turns keep it."""
+    existing = state.get("bundle_red_flag_neighbourhoods")
+    if isinstance(existing, bool):
+        return existing
+    requested = state.get("requested_bundle_red_flag_neighbourhoods")
+    if isinstance(requested, bool):
+        state["bundle_red_flag_neighbourhoods"] = requested
+        return requested
+    enabled = bool(settings.bundle_red_flag_neighbourhoods)
+    state["bundle_red_flag_neighbourhoods"] = enabled
+    return enabled
+
+
+def bundle_red_flag_neighbourhoods_enabled(state: dict | None = None) -> bool:
+    """Resolve effective red-flag condition neighbourhood bundling flag for ``state``."""
+    if isinstance(state, dict):
+        stamped = state.get("bundle_red_flag_neighbourhoods")
+        if isinstance(stamped, bool):
+            return stamped
+    return bool(settings.bundle_red_flag_neighbourhoods)
 
 
 def _normalize_graph_inference(raw: str | None) -> str:
@@ -137,7 +185,7 @@ def _normalize_graph_inference(raw: str | None) -> str:
 
 class Settings(BaseModel):
     app_name: str = "TRI-BACK"
-    app_version: str = "0.1.1"
+    app_version: str = "0.1.2"
     environment: str = "dev"
     encoder_max_length: int = 256
     # RAG ingest + query embeddings (Clinical_sBERT via sentence-transformers by default).
@@ -167,22 +215,40 @@ class Settings(BaseModel):
     # Path 2: Local graph traversal (checklist→factors; optional chunk seeds when RAG enabled).
     graphrag_load: bool = True
     graph_backend: str = "local"
-    # Disposition reasoning: "deterministic" (traverse → single draft) or
-    # "agentic" (tool-using agent over the same ground-truth graph/RAG).
+    # Clinical reasoner inside route: "deterministic" (heuristic graph scorer + 3-factor bar)
+    # or "bayesian" (Bayesian network factor ordering + posterior brief).
     disposition_mode: str = DEFAULT_DISPOSITION_MODE
-    # Max tool-calling steps for the agentic disposition path before a forced draft.
+    # Legacy setting retained only as a harmless config field if referenced in older setups.
     agentic_max_steps: int = 6
-    # Condition scorer used by deterministic graph traversal.
+    # Route-loop bounds. Printed nowhere and not shown in the study UI.
+    route_max_graph_calls: int = 6
+    route_max_matched_factor_calls: int = 1
+    route_max_touched_condition_calls: int = 1
+    route_max_factor_path_calls: int = 2
+    route_max_condition_evidence_calls: int = 2
+    route_max_brief_calls: int = 1
+    route_max_checklist_write_calls: int = 1
+    route_max_factors_per_path_call: int = 6
+    route_max_paths_per_result: int = 12
+    route_max_distinct_paths: int = 24
+    route_max_model_calls: int = 9
+    route_max_repair_calls: int = 1
+    route_max_observation_chars: int = 1400
+    route_max_notes_chars: int = 1200
+    route_max_reply_chars: int = 1200
+    route_history_turns: int = 4
+    route_timeout_sec: int = 45
+    # Condition scorer used by deterministic graph traversal only.
+    # Independent of disposition_mode. ``bayesian`` here still fails closed.
     graph_inference: str = DEFAULT_GRAPH_INFERENCE
-    # Future Bayesian agent tool registration; off until a model is configured.
-    agentic_bayesian_tool: bool = False
-    # LLM cross-check for unmatched this-turn checklist deltas → Factor mapping.
-    # When off, matching stays fully deterministic (regex / kind / fuzzy only).
-    # Disposition does not rematch old rows with llm_semantic.
-    llm_factor_match: bool = True
-    # Max deterministic intake questions per session before best-effort disposition.
+    # Reviewed Bayesian model file. Empty until a later loader patch.
+    bayesian_model: str | None = None
+    # Max intake questions per session before best-effort disposition.
     # Floor is ~9 slots; 20 leaves ~11 discretionary graph turns.
     max_questions: int = 20
+    # Bundle newly opened red-flag condition neighbourhoods into a single multi-factor turn.
+    # Set TRI_BACK_BUNDLE_RED_FLAG_NEIGHBOURHOODS=0 to revert to one-by-one factor questions.
+    bundle_red_flag_neighbourhoods: bool = True
     # Test/debug: force the next intake question to this canonical Factor name.
     force_factor_ask: str | None = None
     session_store_dir: str = "data/sessions"
@@ -252,12 +318,35 @@ settings = Settings(
         _env_str("TRI_BACK_DISPOSITION_MODE", DEFAULT_DISPOSITION_MODE)
     ),
     agentic_max_steps=_env_int("TRI_BACK_AGENTIC_MAX_STEPS", 6),
+    route_max_graph_calls=_env_int("TRI_BACK_ROUTE_MAX_GRAPH_CALLS", 6),
+    route_max_matched_factor_calls=_env_int("TRI_BACK_ROUTE_MAX_MATCHED_FACTOR_CALLS", 1),
+    route_max_touched_condition_calls=_env_int(
+        "TRI_BACK_ROUTE_MAX_TOUCHED_CONDITION_CALLS", 1
+    ),
+    route_max_factor_path_calls=_env_int("TRI_BACK_ROUTE_MAX_FACTOR_PATH_CALLS", 2),
+    route_max_condition_evidence_calls=_env_int(
+        "TRI_BACK_ROUTE_MAX_CONDITION_EVIDENCE_CALLS", 2
+    ),
+    route_max_brief_calls=_env_int("TRI_BACK_ROUTE_MAX_BRIEF_CALLS", 1),
+    route_max_checklist_write_calls=_env_int("TRI_BACK_ROUTE_MAX_CHECKLIST_WRITE_CALLS", 1),
+    route_max_factors_per_path_call=_env_int("TRI_BACK_ROUTE_MAX_FACTORS_PER_PATH_CALL", 6),
+    route_max_paths_per_result=_env_int("TRI_BACK_ROUTE_MAX_PATHS_PER_RESULT", 12),
+    route_max_distinct_paths=_env_int("TRI_BACK_ROUTE_MAX_DISTINCT_PATHS", 24),
+    route_max_model_calls=_env_int("TRI_BACK_ROUTE_MAX_MODEL_CALLS", 9),
+    route_max_repair_calls=_env_int("TRI_BACK_ROUTE_MAX_REPAIR_CALLS", 1),
+    route_max_observation_chars=_env_int("TRI_BACK_ROUTE_MAX_OBSERVATION_CHARS", 1400),
+    route_max_notes_chars=_env_int("TRI_BACK_ROUTE_MAX_NOTES_CHARS", 1200),
+    route_max_reply_chars=_env_int("TRI_BACK_ROUTE_MAX_REPLY_CHARS", 1200),
+    route_history_turns=_env_int("TRI_BACK_ROUTE_HISTORY_TURNS", 4),
+    route_timeout_sec=_env_int("TRI_BACK_ROUTE_TIMEOUT_SEC", 45),
     graph_inference=_normalize_graph_inference(
         _env_str("TRI_BACK_GRAPH_INFERENCE", DEFAULT_GRAPH_INFERENCE)
     ),
-    agentic_bayesian_tool=_env_bool("TRI_BACK_AGENTIC_BAYESIAN_TOOL", False),
-    llm_factor_match=_env_bool("TRI_BACK_LLM_FACTOR_MATCH", True),
+    bayesian_model=_env_str("TRI_BACK_BAYESIAN_MODEL"),
     max_questions=_env_int("TRI_BACK_MAX_QUESTIONS", 20),
+    bundle_red_flag_neighbourhoods=_env_bool(
+        "TRI_BACK_BUNDLE_RED_FLAG_NEIGHBOURHOODS", True
+    ),
     force_factor_ask=_env_str("TRI_BACK_FORCE_FACTOR_ASK"),
     session_store_dir=_env_str("TRI_BACK_SESSION_STORE_DIR", "data/sessions")
     or "data/sessions",

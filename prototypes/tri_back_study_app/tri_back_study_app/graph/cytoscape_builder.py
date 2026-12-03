@@ -73,7 +73,9 @@ def build_cytoscape_elements(
 
     for node in nodes:
         props = getattr(node, "properties", None) or {}
-        polarity = str(props.get("polarity") or "")
+        polarity = str(props.get("polarity") or "").strip().lower()
+        if node.label == "Factor" and polarity not in {"affirmed", "denied"}:
+            polarity = "unknown"
         ask_target = bool(props.get("ask_target"))
         elements.append(
             {
@@ -83,8 +85,8 @@ def build_cytoscape_elements(
                     "nodeType": node.label,
                     "highlighted": node.id in highlight_nodes,
                     "polarity": polarity,
-                    "askTarget": ask_target,
-                    "dimmed": polarity == "denied",
+                    "askTarget": "yes" if ask_target else "no",
+                    "dimmed": "no",
                 }
             }
         )
@@ -100,7 +102,7 @@ def build_cytoscape_elements(
                     "label": rel,
                     "edgeType": rel,
                     "highlighted": edge.id in highlight_edges,
-                    "confirmAgainst": rel == "CONFIRM_AGAINST",
+                    "confirmAgainst": "yes" if rel == "CONFIRM_AGAINST" else "no",
                 }
             }
         )

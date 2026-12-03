@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}{{ arm_label }} · {{ case_id }}{% endblock %}
+{% block head %}
+  {% if arm == 3 %}
+    <script src="/static/cytoscape-3.30.4.min.js"></script>
+    <script src="/study-assets/tri_back_cytoscape.js"></script>
+  {% endif %}
+{% endblock %}
+{% block body %}
+  <a class="back" href="/runs/{{ run_id }}/metrics">← Metrics</a>
+  <header class="topbar">
+    <div>
+      <p class="brand">{{ arm_label }} transparency</p>
+      <h1>{{ case_id }}</h1>
+      <p class="sub">
+        {% if run_when %}{{ run_when }} · {% endif %}
+        <a href="/runs/{{ run_id }}/{{ case_id }}/arm/1">Low</a>
+        · <a href="/runs/{{ run_id }}/{{ case_id }}/arm/2">Medium</a>
+        · <a href="/runs/{{ run_id }}/{{ case_id }}/arm/3">High</a>
+        {% if session_id %}
+          · <a href="/session/{{ session_id }}">Session log</a>
+        {% endif %}
+        · <a href="/runs/{{ run_id }}/{{ case_id }}/file/arm{{ arm }}_{{ 'low' if arm == 1 else 'med' if arm == 2 else 'high' }}.html">Download HTML</a>
+      </p>
+    </div>
+  </header>
+
+  <div class="metrics-layout">
+  <section>
+  <div class="card chat">
+    {% for turn in turns %}
+      {% if turn.role == 'patient' %}
+        <div class="bubble user">
+          <div class="role">Patient</div>
+          <div class="body">{{ turn.text }}</div>
+        </div>
+      {% else %}
+        <div
+          class="bubble bot"
+          {% if turn.hover %}data-turn-popup data-turn="{{ turn.hover | tojson | forceescape }}"{% endif %}
+        >
+          <div class="role">Chatbot</div>
+          <div class="body">{{ turn.text }}</div>
+          {% if turn.reasoning %}
+            <div class="turn-meta"><strong>Clinical reasoning</strong><div class="body">{{ turn.reasoning }}</div></div>
+          {% endif %}
+          {% if arm == 3 and turn.graph_json %}
+            <div class="turn-meta"><strong>Graph traversal (debug)</strong></div>
+            <div class="traversal-debug"></div>
+            <script type="application/json" class="graph-payload">{{ turn.graph_json | replace("<", "\\u003c") | safe }}</script>
+          {% endif %}
+          {% if turn.hover %}
+            <div class="hover-hint">Hover for checklist + coverage</div>
+          {% endif %}
+        </div>
+      {% endif %}
+    {% else %}
+      <div class="empty-state">No turns recorded.</div>
+    {% endfor %}
+  </div>
+  <div id="turn-popup" role="tooltip" aria-hidden="true"></div>
+  </section>
+  <aside class="card side-card" style="padding:14px">
+    <h2>Metrics</h2>
+    {% if metrics %}
+      <div class="grid-metrics">
+        <div class="metric"><div class="label">Pass</div><div class="value" style="font-size:1rem">{{ "yes" if selected.pass else "no" }}</div></div>
+        <div class="metric"><div class="label">Words</div><div class="value">{{ metrics.words_mean }}</div></div>
+        <div class="metric"><div class="label">Over cap</div><div class="value">{{ metrics.over_cap_share }}</div></div>
+        <div class="metric"><div class="label">Echo</div><div class="value">{{ metrics.echo_rate }}</div></div>
+        <div class="metric"><div class="label">Band</div><div class="value" style="font-size:1rem">{{ metrics.disposition_band or "—" }}</div></div>
+      </div>
+      <p class="sub">Fail {{ metrics.fail_reason or "—" }} · QC {{ "pass" if qc.pass else "check" }}</p>
+    {% else %}
+      <p class="empty">No scored metrics for this card yet.</p>
+    {% endif %}
+    <p class="sub"><a href="/runs/{{ run_id }}/metrics">Edit knobs</a></p>
+  </aside>
+  </div>
+{% endblock %}
+{% block scripts %}
+  <script src="/static/session.js"></script>
+  {% if arm == 3 %}
+    <script>
+      document.querySelectorAll("script.graph-payload").forEach((node) => {
+        const box = node.previousElementSibling;
+        if (box && box.classList.contains("traversal-debug")) {
+          box.setAttribute("data-traversal", node.textContent || "");
+        }
+      });
+    </script>
+    <script src="/study-assets/graph_inline.js"></script>
+  {% endif %}
+{% endblock %}

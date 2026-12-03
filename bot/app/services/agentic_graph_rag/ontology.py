@@ -28,6 +28,7 @@ from app.services.graphrag.csv_rows import (
     load_factor_sheet,
     load_inventory_factors,
 )
+from app.services.graphrag.condition_ranker import is_scoring_relationship
 from app.services.graphrag.neo4j_config import (
     DEFAULT_CSV_PATH,
     DEFAULT_FACTORS_PATH,
@@ -68,6 +69,22 @@ class RedFlagOntology:
     all_factors: tuple[str, ...] = field(default_factory=tuple)
     is_specific_by_factor: dict[str, bool] = field(default_factory=dict)
     factor_specs: dict[str, FactorQuestionSpec] = field(default_factory=dict)
+    scoring_factors_by_condition: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    specific_factors_by_condition: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def scoring_factors_for(self, condition: str) -> tuple[str, ...]:
+        if self.scoring_factors_by_condition:
+            return self.scoring_factors_by_condition.get(condition, ())
+        return self.factors_by_condition.get(condition, ())
+
+    def specific_factors_for(self, condition: str) -> tuple[str, ...]:
+        if self.specific_factors_by_condition:
+            return self.specific_factors_by_condition.get(condition, ())
+        return tuple(
+            f
+            for f in self.factors_by_condition.get(condition, ())
+            if self.factor_is_specific(f)
+        )
 
     def condition_set(self) -> set[str]:
         return set(self.conditions)
@@ -158,6 +175,8 @@ def _load_ontology(
     relations: list[str] = []
     all_factors: list[str] = []
     is_specific_by_factor: dict[str, bool] = {}
+    scoring_factors_by_condition: dict[str, list[str]] = {}
+    specific_factors_by_condition: dict[str, list[str]] = {}
 
     for row in rows:
         condition = row.parent_id.strip()
@@ -167,6 +186,10 @@ def _load_ontology(
             factors_by_condition.setdefault(condition, [])
             if factor:
                 factors_by_condition[condition].append(factor)
+        if condition and factor and is_scoring_relationship(row.edges):
+            scoring_factors_by_condition.setdefault(condition, []).append(factor)
+            if row.is_specific:
+                specific_factors_by_condition.setdefault(condition, []).append(factor)
         if factor:
             all_factors.append(factor)
             if row.is_specific:
@@ -193,6 +216,14 @@ def _load_ontology(
         all_factors=_dedupe_preserve(all_factors),
         is_specific_by_factor=is_specific_by_factor,
         factor_specs=specs,
+        scoring_factors_by_condition={
+            cond: _dedupe_preserve(facs)
+            for cond, facs in scoring_factors_by_condition.items()
+        },
+        specific_factors_by_condition={
+            cond: _dedupe_preserve(facs)
+            for cond, facs in specific_factors_by_condition.items()
+        },
     )
 
 

@@ -83,13 +83,12 @@ def build_disposition_seeds(
 ) -> tuple[TraversalSeeds, dict[str, str], list[FactorMatch]]:
     """Session disposition: synth FactorMatch from interview polarities + chunks.
 
-    Optional regex-only leftover rematch (no current-turn ``source_message``, no
-    ``llm_semantic``) gap-fills names never written during intake.
+    Optional regex-only leftover rematch (no current-turn ``source_message``)
+    gap-fills names never written during intake.
     """
     leftover = match_checklist_to_factors(
         _parse_checklist(checklist or []),
         source_message=None,
-        skip_llm=True,
     )
     filled = gap_fill_factor_states(factor_states, leftover)
     synth = factor_matches_from_states(filled)

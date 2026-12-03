@@ -14,12 +14,11 @@ Project/
 Reports/
 Uncanny Valley/
 data/
-Testing/
+Evaluation/
 /scripts/
 shared/
 Neo4j-*.txt
 *.pptx
-patient_agent/
 plan_2026.9.1/
 prototypes/
 

@@ -67,7 +67,7 @@ class TraversalStep(BaseModel):
     step: int
     action: TraversalAction
     # Dumped checklist rows include bool flags (e.g. confirmed).
-    checklist_item: dict[str, str | bool] | None = None
+    checklist_item: dict[str, str | bool | int | None] | None = None
     factor: str | None = None
     condition: str | None = None
     mediator: str | None = None
@@ -85,6 +85,8 @@ class ConditionRisk(BaseModel):
     condition: str
     risk_score: float = Field(ge=0.0)
     path_count: int = Field(ge=0, default=0)
+    # Kept so Arm 3 parsing does not drop a Bayesian posterior. Not drawn.
+    posterior: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class ConditionTraversal(BaseModel):
@@ -103,9 +105,14 @@ class GraphTraversalTrace(BaseModel):
     trace_id: str
     mode: TraversalMode = "traversal"
     title: str = ""
+    # ``agentic`` means visit order, not a heuristic rank. Empty on older traces.
+    inference: str = ""
     graph_version: str = "red_flags/v1"
     matched_factors: list[str] = Field(default_factory=list)
     candidate_conditions: list[str] = Field(default_factory=list)
+    # Disposition agent's conclusion. Empty on older traces and on walks
+    # that did not record one. Arm 2 names this, not every opened condition.
+    concluded_condition: str = ""
     condition_risks: list[ConditionRisk] = Field(default_factory=list)
     condition_traversals: list[ConditionTraversal] = Field(default_factory=list)
     shared_steps: list[TraversalStep] = Field(default_factory=list)

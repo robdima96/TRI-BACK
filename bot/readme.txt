@@ -42,4 +42,4 @@ PORTS
 RELATED
 -------
 - Study UI:     ../prototypes/tri_back_study_app/readme.txt
-- Session lab:  ../Testing/readme.txt
+- Session lab:  ../Evaluation/readme.txt

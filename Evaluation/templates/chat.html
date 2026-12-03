@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}Manual chat · Session Lab{% endblock %}
+{% block body %}
+  <header class="topbar">
+    <div>
+      <p class="brand">Manual chat</p>
+      <h1>Talk to TRI-BACK</h1>
+      <p class="sub">
+        Each message is <code>POST /api/v1/chat</code>. The saved session stays in the list on
+        <a href="/">Sessions</a>.
+        {% if session_id %}
+          Open the raw log: <a href="/session/{{ session_id }}">{{ session_id }}</a>.
+          {% if activity %} Last activity {{ activity }}.{% endif %}
+        {% endif %}
+      </p>
+    </div>
+  </header>
+
+  <div class="metrics-layout">
+  <section>
+  <div class="card chat" id="chat">
+    {% for t in turns %}
+      {% if t.user is not none %}
+        <div class="bubble user">
+          <div class="role">User · turn {{ t.turn_index }}{% if t.user_timestamp %} · {{ t.user_timestamp | timestamp }}{% endif %}</div>
+          <div class="body">{{ t.user }}</div>
+        </div>
+      {% endif %}
+      {% if t.assistant is not none %}
+        <div class="bubble bot" data-turn-popup data-turn="{{ t | tojson | forceescape }}">
+          <div class="role">Bot · turn {{ t.turn_index }}{% if t.assistant_timestamp %} · {{ t.assistant_timestamp | timestamp }}{% endif %}</div>
+          <div class="body">{{ t.assistant }}</div>
+          <div class="hover-hint">Hover for checklist + coverage</div>
+        </div>
+      {% endif %}
+    {% else %}
+      <div class="empty-state">Send a first message. The bot must be running.</div>
+    {% endfor %}
+  </div>
+  <div id="turn-popup" role="tooltip" aria-hidden="true"></div>
+
+  <form class="composer" method="post" action="/chat">
+    <input type="hidden" name="session_id" value="{{ session_id }}" />
+    <input type="text" name="message" placeholder="Describe the back pain…" autofocus />
+    <button type="submit">Send</button>
+  </form>
+  </section>
+  {% with next="/chat" ~ ("?session_id=" ~ session_id if session_id else "") %}
+    {% include "knobs.html" %}
+  {% endwith %}
+  </div>
+{% endblock %}
+{% block scripts %}
+  <script src="/static/session.js"></script>
+{% endblock %}

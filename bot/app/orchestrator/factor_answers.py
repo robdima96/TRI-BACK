@@ -8,11 +8,14 @@ question (``slot_answers._EMPTY_ANSWER``) and must not reach
 from __future__ import annotations
 
 import re
+from typing import Iterable
 
 from app.services.agentic_graph_rag.ontology import (
     FactorQuestionSpec,
     get_factor_question_spec,
 )
+from app.services.graphrag.schemas import FactorMatch
+from app.services.rag.factor_matcher import apply_neuro_entailment
 from app.services.rag.factor_patterns import (
     _severity_implies_not_severe,
     _severity_implies_severe,
@@ -23,6 +26,7 @@ from app.services.rag.factor_polarity import (
     FACTOR_STATE_DENIED,
     FACTOR_STATE_UNKNOWN,
     FactorPolarity,
+    _word_bounded_pattern,
     polarity_for_span,
 )
 
@@ -41,19 +45,41 @@ _BARE_NO = re.compile(
     re.I,
 )
 
+COMORBIDITY_PROMPT_FACTORS: tuple[str, ...] = (
+    "Diabetes",
+    "Osteoarthritis",
+    "Rheumatoid arthritis",
+)
+
 
 def _synonym_span(message: str, spec: FactorQuestionSpec) -> tuple[int, int] | None:
-    hay = message.casefold()
+    if not message:
+        return None
     needles = (spec.factor, *spec.synonyms)
-    best: tuple[int, int] | None = None
+    polarity_rank = {
+        FACTOR_STATE_AFFIRMED: 2,
+        FACTOR_STATE_DENIED: 1,
+        FACTOR_STATE_UNKNOWN: 0,
+    }
+    best_span: tuple[int, int] | None = None
+    best_key: tuple[int, int, int] | None = None
+    seen_spans: set[tuple[int, int]] = set()
     for needle in needles:
-        n = needle.strip().casefold()
+        n = needle.strip()
         if not n:
             continue
-        idx = hay.find(n)
-        if idx >= 0 and (best is None or idx < best[0]):
-            best = (idx, idx + len(n))
-    return best
+        pat = _word_bounded_pattern(n)
+        for m in pat.finditer(message):
+            span = (m.start(), m.end())
+            if span in seen_spans or span[1] <= span[0]:
+                continue
+            seen_spans.add(span)
+            pol = polarity_for_span(message, span[0], span[1])
+            key = (polarity_rank.get(pol, 0), span[1] - span[0], span[0])
+            if best_key is None or key > best_key:
+                best_key = key
+                best_span = span
+    return best_span
 
 
 def polarity_for_factor_reply(
@@ -94,17 +120,17 @@ def credit_asked_factor_answer(
     """
     out = dict(factor_states or {})
     if not asked_factor:
-        return out
+        return apply_neuro_entailment(out)
     spec = get_factor_question_spec(asked_factor)
     if spec is None or not spec.askable:
-        return out
+        return apply_neuro_entailment(out)
     polarity = polarity_for_factor_reply(message, spec)
     if polarity == FACTOR_STATE_UNKNOWN:
         # Don't clear a sticky affirmed/denied with "not sure".
         out.setdefault(asked_factor, FACTOR_STATE_UNKNOWN)
     else:
         out[asked_factor] = polarity
-    return out
+    return apply_neuro_entailment(out)
 
 
 def apply_asked_factor_reply(
@@ -116,13 +142,80 @@ def apply_asked_factor_reply(
     """Apply the enricher's asked_factor_reply without a heuristic overwrite."""
     out = dict(factor_states or {})
     if not asked_factor:
-        return out
+        return apply_neuro_entailment(out)
     value = (reply or "").strip().casefold()
     if not value or value == ASKED_FACTOR_NOT_ANSWERED:
-        return out
+        return apply_neuro_entailment(out)
     if value == FACTOR_STATE_UNKNOWN:
         out.setdefault(asked_factor, FACTOR_STATE_UNKNOWN)
-        return out
+        return apply_neuro_entailment(out)
     if value in {FACTOR_STATE_AFFIRMED, FACTOR_STATE_DENIED}:
         out[asked_factor] = value
+    return apply_neuro_entailment(out)
+
+
+def credit_comorbidity_denial(
+    factor_states: dict[str, str] | None,
+) -> dict[str, str]:
+    """Record denied for chronic conditions explicitly named in the comorbidities prompt."""
+    out = dict(factor_states or {})
+    for factor in COMORBIDITY_PROMPT_FACTORS:
+        if factor not in out:
+            out[factor] = FACTOR_STATE_DENIED
     return out
+
+
+def credit_asked_factor_bundle(
+    *,
+    message: str,
+    asked_factors: Iterable[str] | None,
+    llm_ran: bool = False,
+    turn_matches: Iterable[FactorMatch] | None = None,
+    enricher_affirmed: Iterable[str] | None = None,
+    factor_states: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Resolve a multi-factor condition bundle: affirmed options stay affirmed; all others become denied.
+
+    When the enricher LLM ran, ``enricher_affirmed`` (plus any positive checklist
+    factor matches) is authoritative; deterministic span matching is only used as
+    an offline fallback when no LLM is configured.
+    """
+    out = dict(factor_states or {})
+    bundle: list[str] = []
+    for raw in asked_factors or ():
+        spec = get_factor_question_spec(str(raw or "").strip())
+        if spec is not None and spec.askable and spec.factor not in bundle:
+            bundle.append(spec.factor)
+    if not bundle:
+        return apply_neuro_entailment(out)
+
+    bundle_set = set(bundle)
+    affirmed: set[str] = set()
+    denied_by_matcher: set[str] = set()
+    for match in turn_matches or ():
+        if match.factor_name in bundle_set:
+            if match.polarity == FACTOR_STATE_AFFIRMED:
+                affirmed.add(match.factor_name)
+            elif match.polarity == FACTOR_STATE_DENIED:
+                denied_by_matcher.add(match.factor_name)
+
+    if llm_ran:
+        for raw in enricher_affirmed or ():
+            spec = get_factor_question_spec(str(raw or "").strip())
+            if spec is not None and spec.factor in bundle_set and spec.factor not in denied_by_matcher:
+                affirmed.add(spec.factor)
+    else:
+        text = (message or "").strip()
+        for factor in bundle:
+            spec = get_factor_question_spec(factor)
+            if spec is None:
+                continue
+            span = _synonym_span(text, spec)
+            if span is not None and polarity_for_span(text, span[0], span[1]) == FACTOR_STATE_AFFIRMED:
+                affirmed.add(factor)
+
+    for factor in bundle:
+        if out.get(factor) == FACTOR_STATE_AFFIRMED:
+            continue
+        out[factor] = FACTOR_STATE_AFFIRMED if factor in affirmed else FACTOR_STATE_DENIED
+    return apply_neuro_entailment(out)

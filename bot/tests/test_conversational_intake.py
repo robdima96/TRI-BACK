@@ -1,7 +1,8 @@
-"""Conversational intake: fast-path polarity, graph-guarded question answers."""
+"""Conversational intake: fast-path polarity, graph-guarded question answers, and route wording checks."""
 
 from __future__ import annotations
 
+import json
 from unittest.mock import patch
 
 import pytest
@@ -9,11 +10,10 @@ import pytest
 from app.orchestrator.nodes import (
     enrich_checklist_node,
     evaluate_coverage_node,
-    generate_question_node,
-    plan_question_node,
 )
 from app.schemas import ChecklistItem
-from app.services.intake_enricher import IntakeEnrichmentResult
+from app.services.agentic_graph_rag.route_loop import run_route_turn
+from app.services.intake_enricher import IntakeEnrichmentResult, UNUSABLE_REPLY_PREFIX
 from app.services.question_brief import (
     CANNED_QUESTION_BRIEF,
     answer_patient_question,
@@ -54,11 +54,22 @@ def _asked_state(message: str, **overrides):
         },
         "risk_hits": [],
         "questions_asked": 3,
-        "pending_intake_question": None,
-        "pending_intake_slot": None,
     }
     state.update(overrides)
     return state
+
+
+def _script(*items: dict):
+    queue = [json.dumps(item) for item in items]
+    return lambda _msgs: queue.pop(0) if queue else ""
+
+
+def _fallback_echo_model(messages: list[dict[str, str]]) -> str:
+    last = messages[-1]["content"] if messages else ""
+    if "Write the reply" in last:
+        # Return empty patient_response so route_loop falls back to _fallback_question!
+        return json.dumps({"patient_response": "What medications are you taking?"})
+    return json.dumps({"question_mode": False})
 
 
 def test_press_on_it_is_question_only_and_reasks_point_tenderness():
@@ -90,62 +101,57 @@ def test_press_on_it_is_question_only_and_reasks_point_tenderness():
     brief = out.get("patient_question_brief") or ""
     assert brief == qa
     assert not brief.startswith(CANNED_QUESTION_BRIEF)
+
     out["force_factor_ask"] = "Point tenderness"
-    planned = plan_question_node(out)
-    gen = generate_question_node(planned)
-    text = gen["final_response"]
-    assert text.startswith(brief)
-    assert gen["asked_factor"] == "Point tenderness"
+    routed = run_route_turn(out, model=_fallback_echo_model)
+    text = routed["draft_response"]
+    assert routed["asked_factor"] == "Point tenderness"
     assert "tender" in text.casefold() or "press" in text.casefold() or "spot" in text.casefold()
 
 
-def test_generate_question_prefixes_canned_sorry_on_unusable():
-    from app.services.intake_enricher import UNUSABLE_REPLY_PREFIX
-
-    gen = generate_question_node(
-        {
-            "next_question": "How old are you?",
-            "slot_being_asked": "age",
-            "slot_reply": "unusable",
-            "intake_ack": "Thanks — I've noted you're 148.",
-            "patient_question_brief": None,
-            "questions_asked": 1,
-        }
+def test_enrich_state_records_unusable_and_patient_question_precedence():
+    """enrich_checklist_node sets slot_reply, keeps intake_ack None (route Step 2 owns acks), and records patient_question_brief."""
+    state_with_qa = _asked_state(
+        "it's dull. is it dangerous?",
+        asked_factor=None,
+        last_asked_slot="symptom_quality",
+        factor_states={},
     )
-    assert gen["final_response"].startswith(UNUSABLE_REPLY_PREFIX)
-    assert "How old are you?" in gen["final_response"]
-    assert "148" not in gen["final_response"]
-    assert gen["questions_asked"] == 2
-
-
-def test_generate_question_prefixes_ack_when_no_patient_question():
-    gen = generate_question_node(
-        {
-            "next_question": "What sex were you assigned at birth?",
-            "slot_being_asked": "sex",
-            "slot_reply": "accepted",
-            "intake_ack": "Thanks — I've noted you're 47.",
-            "patient_question_brief": None,
-            "questions_asked": 1,
-        }
+    enrichment_qa = IntakeEnrichmentResult(
+        status="no_changes",
+        summary_reason="recorded dull",
+        slot_reply="accepted",
+        intake_ack="Thanks — I've noted a dull ache.",
+        patient_answer="I can only use the screening topics in this tool.",
     )
-    assert gen["final_response"].startswith("Thanks — I've noted you're 47.")
-    assert "What sex" in gen["final_response"]
+    with patch(
+        "app.orchestrator.nodes.propose_checklist_enrichment",
+        return_value=enrichment_qa,
+    ):
+        out_qa = enrich_checklist_node(state_with_qa)
+    assert out_qa["patient_question_brief"] == "I can only use the screening topics in this tool."
+    assert out_qa["intake_ack"] is None
 
-
-def test_generate_question_drops_ack_when_answering_patient_question():
-    gen = generate_question_node(
-        {
-            "next_question": "How would you describe your pain?",
-            "slot_being_asked": "symptom_quality",
-            "slot_reply": "accepted",
-            "intake_ack": "Thanks — I've noted a dull ache.",
-            "patient_question_brief": "I can only use the screening topics in this tool.",
-            "questions_asked": 2,
-        }
+    state_ack = _asked_state(
+        "47",
+        asked_factor=None,
+        last_asked_slot="age",
+        factor_states={},
     )
-    assert gen["final_response"].startswith("I can only use the screening topics")
-    assert "I've noted" not in gen["final_response"]
+    enrichment_ack = IntakeEnrichmentResult(
+        status="no_changes",
+        summary_reason="recorded age",
+        slot_reply="accepted",
+    )
+    with patch(
+        "app.orchestrator.nodes.propose_checklist_enrichment",
+        return_value=enrichment_ack,
+    ):
+        out_ack = enrich_checklist_node(state_ack)
+    assert out_ack["patient_question_brief"] is None
+    assert out_ack["intake_ack"] is None
+    assert out_ack["enricher_ran"] is True
+    assert UNUSABLE_REPLY_PREFIX.startswith("Sorry")
 
 
 def test_mixed_severity_and_danger_question_captures_and_prefixes():
@@ -156,7 +162,7 @@ def test_mixed_severity_and_danger_question_captures_and_prefixes():
             ChecklistItem(
                 text="severe",
                 kind="severity",
-                source="llm",
+                source="enricher",
                 label="symptom_severity",
             )
         ],
@@ -170,7 +176,7 @@ def test_mixed_severity_and_danger_question_captures_and_prefixes():
             {
                 "text": "severe",
                 "kind": "severity",
-                "source": "llm",
+                "source": "enricher",
                 "label": "symptom_severity",
             },
         ],
@@ -214,14 +220,12 @@ def test_mixed_severity_and_danger_question_captures_and_prefixes():
     assert "see a surgeon" not in brief.casefold()
 
     covered = evaluate_coverage_node(out)
-    planned = plan_question_node(covered)
-    gen = generate_question_node(planned)
-    text = gen["final_response"]
-    assert text.startswith(brief)
-    assert planned.get("slot_being_asked") != "symptom_severity"
+    routed = run_route_turn(covered, model=_fallback_echo_model)
+    text = routed["draft_response"]
+    assert routed.get("slot_being_asked") != "symptom_severity"
     assert "how severe" not in text.casefold()
     assert out.get("intake_ack") is None
-    assert gen.get("intake_ack") is None
+    assert routed.get("intake_ack") is None
 
 
 def test_unpunctuated_oa_mixed_runs_enricher_on_statement_span():
@@ -241,7 +245,7 @@ def test_unpunctuated_oa_mixed_runs_enricher_on_statement_span():
             ChecklistItem(
                 text="osteoarthritis",
                 kind="comorbidity",
-                source="llm",
+                source="enricher",
                 label="comorbidity",
             )
         ],
@@ -249,7 +253,7 @@ def test_unpunctuated_oa_mixed_runs_enricher_on_statement_span():
             {
                 "text": "osteoarthritis",
                 "kind": "comorbidity",
-                "source": "llm",
+                "source": "enricher",
                 "label": "comorbidity",
             }
         ],
@@ -445,10 +449,9 @@ def test_like_what_after_comorbidities_calls_qa_not_enricher():
     assert brief == qa
     assert not brief.startswith(CANNED_QUESTION_BRIEF)
     assert "diabetes" in brief.casefold()
-    planned = plan_question_node(out)
-    gen = generate_question_node(planned)
-    assert planned.get("slot_being_asked") == "comorbidities"
-    assert gen["final_response"].startswith(qa)
+    routed = run_route_turn(out, model=_fallback_echo_model)
+    assert routed.get("slot_being_asked") == "comorbidities"
+    assert routed["draft_response"]
 
 
 def test_question_packet_includes_point_tenderness_and_comorbidities_slot():
@@ -486,3 +489,87 @@ def test_answer_patient_question_parses_json(mock_cfg, mock_gen):
 def test_question_brief_canned_when_generator_down(mock_cfg):
     brief = answer_patient_question(["what colour is the sky?"], asked_factor=None)
     assert brief == CANNED_QUESTION_BRIEF
+
+
+def test_slot_templates_match_intent_keywords():
+    from app.orchestrator.intake_models import SlotName
+    from app.orchestrator.intake_slots import question_template
+    from app.services.intake_llm import _question_matches_slot
+
+    slots: tuple[SlotName, ...] = (
+        "age",
+        "sex",
+        "comorbidities",
+        "symptom_anchor",
+        "symptom_quality",
+        "symptom_severity",
+        "symptom_duration",
+        "provocative",
+        "palliative",
+    )
+    for slot in slots:
+        assert _question_matches_slot(
+            question_template(slot, display_name="low back pain"),
+            slot,
+        )
+
+
+def test_factor_match_allows_a_sentence_after_the_question():
+    from app.orchestrator.question_planner import _question_matches_factor
+    from app.services.agentic_graph_rag.ontology import get_factor_question_spec
+
+    spec = get_factor_question_spec("Saddle anaesthesia")
+    assert spec is not None
+    composed = f"{spec.fallback} Thanks for telling me."
+    assert _question_matches_factor(composed, spec)
+    assert not _question_matches_factor("Thanks for telling me.", spec)
+
+
+def test_route_question_uses_on_topic_reply_and_rejects_care_or_kg_leak():
+    from app.orchestrator.intake_slots import question_template
+
+    state = _asked_state(
+        "47",
+        asked_factor=None,
+        slot_reply="accepted",
+        intake_ack="Thanks — I've noted you're 47.",
+        questions_asked=1,
+    )
+    good = "I appreciate you sharing that. How old are you in years?"
+    accepted = run_route_turn(
+        dict(state),
+        model=_script(
+            {"question_mode": True, "slot_being_asked": "age"},
+            {"patient_response": good},
+        ),
+    )
+    assert accepted["draft_response"] == good
+    assert accepted["last_asked_slot"] == "age"
+    assert accepted["questions_asked"] == 2
+
+    # Off-topic question falls back to planned question template.
+    off_topic = run_route_turn(
+        dict(state),
+        model=_script(
+            {"question_mode": True, "slot_being_asked": "age"},
+            {"patient_response": "What medications are you taking?"},
+        ),
+    )
+    assert off_topic["draft_response"] == question_template("age")
+    assert "medication" not in off_topic["draft_response"].casefold()
+
+    # Affirmative care sentence and knowledge-graph jargon are rejected by wording checks.
+    for bad in (
+        "How old are you? Please go to the emergency department.",
+        "How old are you? I checked the knowledge graph.",
+    ):
+        blocked = run_route_turn(
+            dict(state),
+            model=_script(
+                {"question_mode": True, "slot_being_asked": "age"},
+                {"patient_response": bad},
+            ),
+        )
+        assert blocked["generator_failed"] is True
+        assert "emergency department" not in (blocked.get("draft_response") or "").casefold()
+        assert "knowledge graph" not in (blocked.get("draft_response") or "").casefold()

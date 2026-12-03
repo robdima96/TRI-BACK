@@ -21,9 +21,10 @@
   /**
    * @param {string} nodeType Factor | Condition | Chunk
    * @param {string} name Display label
+   * @param {boolean} [roomy] Wider boxes so Arm 3 labels fit inside the shape
    * @returns {{ size: number, textMaxWidth: number }}
    */
-  function nodeMetrics(nodeType, name) {
+  function nodeMetrics(nodeType, name, roomy) {
     const text = String(name || nodeType || "").trim() || String(nodeType || "Node");
     const n = text.length;
     if (nodeType === "Chunk") {
@@ -35,21 +36,21 @@
     let maxS;
     let widthRatio;
     if (nodeType === "Condition") {
-      base = 56;
-      perChar = 2.2;
-      minS = 56;
-      maxS = 120;
-      widthRatio = 0.58;
+      base = roomy ? 120 : 56;
+      perChar = roomy ? 3.4 : 2.2;
+      minS = roomy ? 120 : 56;
+      maxS = roomy ? 200 : 120;
+      widthRatio = roomy ? 0.7 : 0.58;
     } else {
-      base = 44;
-      perChar = 1.8;
-      minS = 42;
-      maxS = 100;
-      widthRatio = 0.72;
+      base = roomy ? 110 : 44;
+      perChar = roomy ? 2.6 : 1.8;
+      minS = roomy ? 110 : 42;
+      maxS = roomy ? 170 : 100;
+      widthRatio = roomy ? 0.88 : 0.72;
     }
     let size = Math.round(base + Math.max(0, n - 8) * perChar);
     size = Math.max(minS, Math.min(maxS, size));
-    const textMaxWidth = Math.max(36, Math.round(size * widthRatio));
+    const textMaxWidth = Math.max(roomy ? 72 : 36, Math.round(size * widthRatio));
     return { size, textMaxWidth };
   }
 
@@ -59,13 +60,16 @@
 
   /**
    * Cytoscape stylesheet shared by study Arm 3 and the Neo4j explorer.
-   * @param {{ edgeWidth?: number, conditionFontSize?: number, baseFontSize?: number }} [opts]
+   * Pass variant "arm3" for the study subgraph (polarity fills, red condition,
+   * black relationship labels). The explorer omits that variant.
+   * @param {{ edgeWidth?: number, conditionFontSize?: number, baseFontSize?: number, variant?: string }} [opts]
    */
   function cytoscapeStyle(opts) {
     const edgeWidth = (opts && opts.edgeWidth) || 2;
     const conditionFontSize = (opts && opts.conditionFontSize) || 8;
     const baseFontSize = (opts && opts.baseFontSize) || 9;
-    return [
+    const arm3 = Boolean(opts && opts.variant === "arm3");
+    const style = [
       {
         selector: "node",
         style: {
@@ -140,19 +144,19 @@
         },
       },
       {
-        selector: "node[highlighted = true]",
+        selector: "node[highlighted = 'yes']",
         style: { "border-width": 4, "border-color": "#f59e0b" },
       },
       {
-        selector: "edge[highlighted = true]",
+        selector: "edge[highlighted = 'yes']",
         style: { width: 4, "line-color": "#f59e0b" },
       },
       {
-        selector: "node[dimmed = true]",
+        selector: "node[dimmed = 'yes']",
         style: { opacity: 0.35 },
       },
       {
-        selector: "node[askTarget = true]",
+        selector: "node[askTarget = 'yes']",
         style: {
           "border-width": 4,
           "border-style": "dashed",
@@ -160,7 +164,7 @@
         },
       },
       {
-        selector: "edge[confirmAgainst = true]",
+        selector: "edge[confirmAgainst = 'yes']",
         style: {
           "line-style": "dashed",
           "line-color": "#7c3aed",
@@ -169,11 +173,11 @@
         },
       },
       {
-        selector: "node[active = true]",
+        selector: "node[active = 'yes']",
         style: { "border-width": 5, "border-color": "#0f172a" },
       },
       {
-        selector: "edge[active = true]",
+        selector: "edge[active = 'yes']",
         style: {
           width: 5,
           "line-color": "#1d4ed8",
@@ -181,6 +185,101 @@
         },
       },
     ];
+    if (!arm3) return style;
+
+    const opaqueText = {
+      "text-opacity": 1,
+      opacity: 1,
+    };
+    style.push(
+      {
+        selector: "node[polarity = 'affirmed']",
+        style: {
+          "background-color": "#bbf7d0",
+          "background-opacity": 0.5,
+          "border-color": "#000000",
+          "border-width": 2,
+          "border-style": "solid",
+          color: "#000000",
+          ...opaqueText,
+        },
+      },
+      {
+        selector: "node[polarity = 'denied']",
+        style: {
+          "background-color": "#fecdd3",
+          "background-opacity": 0.5,
+          "border-color": "#000000",
+          "border-width": 2,
+          "border-style": "solid",
+          color: "#000000",
+          ...opaqueText,
+        },
+      },
+      {
+        selector: "node[polarity = 'unknown'], node[polarity = '']",
+        style: {
+          "background-color": "#ffffff",
+          "background-opacity": 1,
+          "border-color": "#64748b",
+          "border-width": 2,
+          "border-style": "solid",
+          color: "#000000",
+          ...opaqueText,
+        },
+      },
+      {
+        selector: "node[nodeType = 'Condition']",
+        style: {
+          "background-color": "#dc2626",
+          "background-opacity": 0.5,
+          "border-color": "#000000",
+          "border-width": 2,
+          "border-style": "solid",
+          color: "#ffffff",
+          "text-outline-width": 2,
+          "text-outline-color": "#000000",
+          "text-outline-opacity": 1,
+          ...opaqueText,
+        },
+      },
+      {
+        selector: "node[dimmed = 'yes']",
+        style: { opacity: 1 },
+      },
+      {
+        selector: "edge, edge:selected, edge[confirmAgainst = 'yes'], edge[active = 'yes']",
+        style: {
+          color: "#000000",
+          "text-opacity": 1,
+        },
+      },
+      {
+        selector: "node[askTarget = 'yes']",
+        style: {
+          "border-width": 4,
+          "border-style": "solid",
+          "border-color": "#f59e0b",
+        },
+      },
+      {
+        selector: "node[highlighted = 'yes']",
+        style: {
+          "border-width": 4,
+          "border-style": "solid",
+          "border-color": "#f59e0b",
+        },
+      },
+      {
+        selector: "node[active = 'yes']",
+        style: {
+          "border-width": 5,
+          "border-style": "solid",
+          "border-color": "#0f172a",
+        },
+      }
+    );
+    return style;
   }
 
   function truncate(text, max) {
@@ -240,8 +339,9 @@
    * data.label + data.nodeType (and optional highlight flags).
    * Fills colors, size, and textMaxWidth from the shared metrics.
    */
-  function prepareElements(elements) {
+  function prepareElements(elements, opts) {
     const list = elements || [];
+    const roomy = Boolean(opts && opts.variant === "arm3");
     return list.map((el) => {
       const data = (el && el.data) || {};
       if (data.source && data.target) {
@@ -249,7 +349,7 @@
       }
       const nodeType = data.nodeType || "Factor";
       const name = data.label || data.fullLabel || nodeType;
-      const metrics = nodeMetrics(nodeType, name);
+      const metrics = nodeMetrics(nodeType, name, roomy);
       const colors = colorsFor(nodeType);
       return {
         ...el,

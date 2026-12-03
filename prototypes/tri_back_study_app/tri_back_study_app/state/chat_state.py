@@ -36,6 +36,33 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def apply_rephrase_result(
+    messages: list[ChatMessageItem],
+    message_id: str,
+    *,
+    response: str,
+    rephrased: bool,
+) -> list[ChatMessageItem]:
+    """Copy the rephrase response onto one bubble.
+
+    ``rephrased`` false keeps the original text available for another try.
+    The button stays enabled while that flag is false.
+    """
+    updated: list[ChatMessageItem] = []
+    for msg in messages:
+        if msg["message_id"] == message_id:
+            updated.append(
+                {
+                    **msg,
+                    "content": response or msg["content"],
+                    "rephrased": bool(rephrased),
+                }
+            )
+        else:
+            updated.append(msg)
+    return updated
+
+
 def _messages_to_session(messages: list[ChatMessageItem]) -> list[dict]:
     out: list[dict] = []
     for m in messages:
@@ -434,19 +461,12 @@ class ChatState(AuthState):
             return
 
         async with self:
-            updated: list[ChatMessageItem] = []
-            for msg in self.messages:
-                if msg["message_id"] == message_id:
-                    updated.append(
-                        {
-                            **msg,
-                            "content": result.response or msg["content"],
-                            "rephrased": True,
-                        }
-                    )
-                else:
-                    updated.append(msg)
-            self.messages = updated
+            self.messages = apply_rephrase_result(
+                list(self.messages),
+                message_id,
+                response=result.response,
+                rephrased=result.rephrased,
+            )
             try:
                 save_session(session_id, messages=_messages_to_session(self.messages))
             except OSError:

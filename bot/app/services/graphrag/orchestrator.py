@@ -235,6 +235,7 @@ def traverse_from_turn(
     trace_id: str | None = None,
     title: str | None = None,
     graph_client: LocalGraphClient | None = None,
+    scorer=None,
 ) -> GraphTraversalTrace:
     """Map checklist + chunk seeds to Conditions via local graph."""
     rows = _checklist_rows(checklist)
@@ -338,6 +339,7 @@ def traverse_from_turn(
         steps=steps,
         nodes=nodes,
         edges=edges,
+        scorer=scorer,
     )
     candidate_conditions = [risk.condition for risk in condition_risks]
 
@@ -390,3 +392,76 @@ def traverse_from_checklist(
         title=title,
         graph_client=graph_client,
     )
+
+
+def attach_structural_trace(
+    state: dict,
+    *,
+    scorer=None,
+    title: str | None = None,
+) -> GraphTraversalTrace | None:
+    """Write the v4 structural trace onto ``state['graph_traversal']``.
+
+    Seeds, denied-factor drop, and the factor-matching audit match the
+    deterministic traversal node. ``inference`` is left unset so a deterministic
+    brief still applies the three-factor bar. Pass ``scorer`` to avoid
+    ``TRI_BACK_GRAPH_INFERENCE`` (agentic and Bayesian drawing use the heuristic
+    scorer). Returns None when GraphRAG is off.
+    """
+    from app.config import settings
+    from app.schemas import ChunkMatch
+    from app.services.graphrag import traverse_from_turn as run_traversal
+    from app.services.rag.factor_matcher import (
+        build_factor_matching_audit,
+        drop_denied_factor_matches,
+    )
+    from app.services.rag.fusion import build_disposition_seeds
+    from app.triage_profiles import graph_client_for_profile, profile_from_state
+
+    if not settings.graphrag_load:
+        return None
+
+    raw_chunks = state.get("chunk_matches") or []
+    chunk_matches = (
+        [ChunkMatch.model_validate(c) for c in raw_chunks]
+        if settings.rag_load
+        else []
+    )
+    seeds, filled_states, leftover = build_disposition_seeds(
+        factor_states=state.get("factor_states"),
+        checklist=state.get("clinical_checklist") or [],
+        chunk_matches=chunk_matches,
+    )
+    state["factor_states"] = filled_states
+    factor_audit = build_factor_matching_audit(leftover)
+    traversal_matches = drop_denied_factor_matches(
+        list(seeds.factor_matches), state.get("factor_states")
+    )
+    _log.info(
+        "factor_matching_audit: matched=%s gaps=%s methods=%s",
+        factor_audit["summary"]["matched_factors"],
+        factor_audit["summary"]["gap_count"],
+        factor_audit["summary"]["methods"],
+    )
+    trace = run_traversal(
+        checklist=state.get("clinical_checklist") or [],
+        chunk_matches=chunk_matches,
+        factor_matches=list(traversal_matches),
+        title=title or f"Chat turn: {state.get('session_id', '')}",
+        graph_client=graph_client_for_profile(profile_from_state(state)),
+        scorer=scorer,
+    )
+    _log.info(
+        "graph_traversal: factors=%s conditions=%s steps=%s",
+        list(trace.matched_factors),
+        list(trace.candidate_conditions)[:8],
+        len(trace.steps),
+    )
+    state["matched_factors"] = list(trace.matched_factors)
+    state["candidate_conditions"] = list(trace.candidate_conditions)
+    state["traversed_chunk_ids"] = seeds.chunk_ids_in_trace(trace)
+    payload = trace.model_dump()
+    payload["factor_matching"] = factor_audit
+    state["graph_traversal"] = payload
+    state["factor_matching_audit"] = factor_audit
+    return trace

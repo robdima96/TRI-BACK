@@ -93,3 +93,85 @@ def test_traversal_step_accepts_confirmed_bool():
         }
     )
     assert trace.steps[0].checklist_item["confirmed"] is False
+
+
+def test_traversal_step_accepts_kg_factors_and_offsets():
+    step = TraversalStep.model_validate(
+        {
+            "step": 1,
+            "action": "checklist_item",
+            "checklist_item": {
+                "text": "pulmonary tuberculosis",
+                "kind": "comorbidity",
+                "source": "slot_answer",
+                "label": "comorbidity",
+                "id": "cl_tb",
+                "start": 0,
+                "end": 24,
+                "kg_factors": "Previous infection",
+            },
+        }
+    )
+    assert step.checklist_item["start"] == 0
+    assert step.checklist_item["end"] == 24
+    assert step.checklist_item["kg_factors"] == "Previous infection"
+    trace = GraphTraversalTrace.model_validate(
+        {
+            "trace_id": "t-kg-factors",
+            "title": "kg-factors",
+            "steps": [step.model_dump()],
+        }
+    )
+    item = trace.steps[0].checklist_item
+    assert item["start"] == 0
+    assert item["end"] == 24
+    assert item["kg_factors"] == "Previous infection"
+
+
+def test_agentic_drawing_validates_as_graph_traversal_trace():
+    trace = GraphTraversalTrace.model_validate(
+        {
+            "trace_id": "agentic-compact",
+            "title": "Chat turn",
+            "inference": "agentic",
+            "nodes": [
+                {
+                    "id": "n-male",
+                    "elementId": "n-male",
+                    "label": "Factor",
+                    "name": "Male sex",
+                }
+            ],
+            "edges": [
+                {
+                    "id": "e-1",
+                    "elementId": "e-1",
+                    "type": "RISK_FACTOR_FOR",
+                    "source": "n-male",
+                    "target": "n-aaa",
+                    "sourceElementId": "n-male",
+                    "targetElementId": "n-aaa",
+                }
+            ],
+            "condition_traversals": [
+                {
+                    "condition": "AAA",
+                    "risk_score": 0.0,
+                    "rank": 1,
+                    "path_count": 1,
+                    "steps": [
+                        {
+                            "step": 1,
+                            "action": "traverse_direct",
+                            "factor": "Male sex",
+                            "condition": "AAA",
+                            "relationship": "RISK_FACTOR_FOR",
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    assert trace.inference == "agentic"
+    assert trace.condition_traversals[0].steps[0].action == "traverse_direct"
+    assert trace.condition_traversals[0].risk_score == 0.0

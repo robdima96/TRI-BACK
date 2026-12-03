@@ -1,10 +1,15 @@
-"""Span-scoped negation / uncertainty for checklist → Factor matching.
+"""Clause-bounded, span-scoped polarity resolution (``affirmed`` | ``denied`` | ``unknown``).
 
-Negation is applied to the window *before* a candidate match, stopping at a
-contrastive clause boundary, so mixed sentences keep their true positives:
+Shared across :mod:`app.services.encoder`, :mod:`app.services.policy`,
+:mod:`app.services.rag.factor_matcher`, :mod:`app.orchestrator.factor_answers`,
+and :mod:`app.services.agentic_graph_rag.route_chart`.
 
-    "my back is killing me but no bowel problems"
-    → deny Bowel dysfunction, do not deny the back-pain span.
+Negation and uncertainty cues are inspected within an 8-token window *before* a
+candidate span, bounded on the left by punctuation or contrastive conjunctions
+(``but``, ``however``, ``although`` — intentionally *not* coordinating ``and`` / ``or``).
+Thus ``"no bladder or bowel problems"`` denies both findings, whereas
+``"my back is killing me, no bowel problems"`` denies ``Bowel dysfunction`` while
+keeping the back-pain clause ``affirmed``.
 """
 
 from __future__ import annotations
@@ -24,7 +29,8 @@ ASKED_FACTOR_NOT_ANSWERED = "not_answered"
 _CLAUSE_BOUNDARY_RE = re.compile(
     r"(?:,|;|:|\.|!|\?|"
     r"\bbut\b|\bhowever\b|\balthough\b|\bthough\b|"
-    r"\bexcept\b|\bwhereas\b|\bwhile\b|\byet\b)",
+    r"\bexcept\b|\bwhereas\b|\bwhile\b|\byet\b|"
+    r"\bactually\b|\binstead\b)",
     re.IGNORECASE,
 )
 
@@ -82,6 +88,12 @@ def polarity_for_span(text: str, start: int, end: int) -> FactorPolarity:
     """Polarity of a match at ``[start, end)`` inside ``text``.
 
     ``"I'm not sure"`` (and similar hedges) stay ``unknown``, never ``denied``.
+
+    Invariant: the early guard returns ``unknown`` only for empty ``text``,
+    ``start < 0``, or ``end < start``. Zero-width ``(0, 0)`` on non-empty text
+    intentionally falls through to ``affirmed`` for whole-item callers; tools
+    requiring a real span hit (e.g. ``route_chart.supported_polarity``) must
+    reject ``end <= start`` before calling this function.
     """
     if not text or start < 0 or end < start:
         return FACTOR_STATE_UNKNOWN
@@ -90,6 +102,8 @@ def polarity_for_span(text: str, start: int, end: int) -> FactorPolarity:
     window = _window(clause_prefix)
     span = text[start:end]
 
+    # Check uncertainty before generic negation because phrases like "not sure"
+    # and "don't know" contain negation tokens that would otherwise read as denied.
     if _UNCERTAINTY_RE.search(window) or _UNCERTAINTY_RE.search(span):
         return FACTOR_STATE_UNKNOWN
     if _NEGATION_RE.search(window):
@@ -100,25 +114,77 @@ def polarity_for_span(text: str, start: int, end: int) -> FactorPolarity:
     return FACTOR_STATE_AFFIRMED
 
 
+def _word_bounded_pattern(needle: str) -> re.Pattern[str]:
+    escaped = re.escape(needle)
+    prefix = r"\b" if needle and re.match(r"\w", needle[0]) else ""
+    suffix = r"\b" if needle and re.match(r"\w", needle[-1]) else ""
+    return re.compile(rf"{prefix}{escaped}{suffix}", re.IGNORECASE)
+
+
+def _clause_bounds(text: str, pos: int) -> tuple[int, int]:
+    left = 0
+    for m in _CLAUSE_BOUNDARY_RE.finditer(text[: max(0, pos)]):
+        left = m.end()
+    right_match = _CLAUSE_BOUNDARY_RE.search(text, max(0, pos))
+    right = right_match.start() if right_match else len(text)
+    return left, right
+
+
+def _context_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]+", text.casefold()) if len(t) > 2}
+
+
 def map_span_into_message(
     item_text: str,
     start: int,
     end: int,
     source_message: str | None,
 ) -> tuple[str, int, int]:
-    """If the checklist row is a substring of the user message, score polarity there.
+    """If the checklist row is grounded in the user message, score polarity there.
 
     Encoder / NER rows often drop the leading "no", which is how a denial
-    becomes a false affirm. The raw message still has the cue.
+    becomes a false affirm. Scanning all word-bounded occurrences avoids
+    anchoring a generic word (e.g. "pain" or "numb") to an earlier negated
+    clause when a later clause affirms it.
     """
     if not source_message or not item_text:
         return item_text, start, end
     msg = source_message
-    needle = item_text.casefold()
-    hay = msg.casefold()
-    idx = hay.find(needle)
-    if idx < 0:
+    pat = _word_bounded_pattern(item_text)
+    matches = list(pat.finditer(msg))
+    if not matches:
         return item_text, start, end
+    if len(matches) == 1:
+        idx = matches[0].start()
+        return msg, idx + start, idx + end
+
+    # Invariant: when a checklist token (e.g. "pain" or "numbness") appears in multiple
+    # clauses ("no leg pain, just severe back pain"), rank occurrences by surrounding
+    # checklist-token overlap and affirmed > unknown > denied polarity rather than
+    # anchoring blindly to str.find()'s first negated substring.
+    extra_context = (item_text[: max(0, start)] + " " + item_text[max(0, end) :]).strip()
+    want_tokens = _context_tokens(extra_context) if extra_context else set()
+    polarity_rank = {
+        FACTOR_STATE_AFFIRMED: 2,
+        FACTOR_STATE_UNKNOWN: 1,
+        FACTOR_STATE_DENIED: 0,
+    }
+    best_match = matches[0]
+    best_key: tuple[int, int, int] | None = None
+    for order, m in enumerate(matches):
+        cand_start = m.start() + start
+        cand_end = m.start() + end
+        overlap = 0
+        if want_tokens:
+            c_left, c_right = _clause_bounds(msg, cand_start)
+            clause_toks = _context_tokens(msg[c_left:c_right])
+            overlap = len(want_tokens & clause_toks)
+        pol = polarity_for_span(msg, cand_start, cand_end)
+        key = (overlap, polarity_rank.get(pol, 0), order)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_match = m
+    idx = best_match.start()
     return msg, idx + start, idx + end
 
 

@@ -1,34 +1,55 @@
-"""Factor-question plumbing (Phase 2): asked_factor credit via the test hook."""
+"""Factor-question plumbing: asked_factor credit and forced factor ask via route."""
 
 from __future__ import annotations
 
 from unittest.mock import patch
 
 from app.orchestrator.factor_answers import credit_asked_factor_answer
-from app.orchestrator.nodes import (
-    enrich_checklist_node,
-    generate_question_node,
-    plan_question_node,
-)
-from app.orchestrator.question_planner import plan_forced_factor_question
+from app.orchestrator.nodes import enrich_checklist_node
 from app.orchestrator.slot_answers import credit_asked_slot_answer
+from app.services.agentic_graph_rag.route_loop import run_route_turn
+from app.services.agentic_graph_rag.route_supervisor import supervise_commit
 from app.services.intake_enricher import IntakeEnrichmentResult
 
 
 def test_force_hook_rejects_non_askable():
-    assert plan_forced_factor_question("Endothelial injury") is None
-    assert plan_forced_factor_question("Hypercoagulability") is None
-    assert plan_forced_factor_question("not a factor") is None
+    cov = {
+        "session_complete": False,
+        "symptoms_complete": False,
+        "ready_for_disposition": False,
+        "missing_slots": [{"slot": "age", "satisfied": False}],
+        "active_symptom_id": None,
+        "symptom_instances": [],
+    }
+    for name in ("Endothelial injury", "Hypercoagulability", "not a factor"):
+        decision = supervise_commit(
+            {"coverage": cov, "force_factor_ask": name, "questions_asked": 0},
+            {"question_mode": False},
+        )
+        assert decision.asked_factor is None
+        assert decision.slot == "age"
 
 
 def test_force_hook_returns_saddle_fallback():
-    planned = plan_forced_factor_question("Saddle anaesthesia")
-    assert planned is not None
-    question, reason, factor = planned
-    assert factor == "Saddle anaesthesia"
-    assert reason == "force_factor_ask:Saddle anaesthesia"
-    assert "saddle" in question.casefold() or "groin" in question.casefold()
-    assert question.endswith("?")
+    cov = {
+        "session_complete": False,
+        "symptoms_complete": False,
+        "ready_for_disposition": False,
+        "missing_slots": [{"slot": "age", "satisfied": False}],
+        "active_symptom_id": None,
+        "symptom_instances": [],
+    }
+    decision = supervise_commit(
+        {"coverage": cov, "force_factor_ask": "Saddle anaesthesia", "questions_asked": 0},
+        {"question_mode": False},
+    )
+    assert decision.asked_factor == "Saddle anaesthesia"
+    assert decision.question_reason == "route:force:Saddle anaesthesia"
+    assert (
+        "saddle" in decision.planned_text.casefold()
+        or "groin" in decision.planned_text.casefold()
+    )
+    assert decision.planned_text.endswith("?")
 
 
 def test_credit_press_on_it_is_not_a_false_affirm():
@@ -94,8 +115,6 @@ def test_bare_no_to_factor_is_not_credited_to_slot():
         factor_states={},
     )
     assert states["Saddle anaesthesia"] == "denied"
-    # A slot "no" closes that floor slot as N/A. The live path never calls this
-    # while a graph factor is asked (last_asked_slot is parked to None).
     assert (
         credit_asked_slot_answer(
             message="no",
@@ -123,8 +142,6 @@ def _plan_state(**overrides):
         "clinical_checklist": [],
         "messages": [],
         "message_normalized": "",
-        "pending_intake_question": None,
-        "pending_intake_slot": None,
         "last_asked_slot": "palliative",
         "force_factor_ask": "Saddle anaesthesia",
     }
@@ -132,24 +149,40 @@ def _plan_state(**overrides):
     return state
 
 
-def test_forced_factor_ask_parks_last_asked_slot():
-    state = plan_question_node(_plan_state())
-    assert state["question_mode"] is True
-    assert state["slot_being_asked"] is None
-    assert state["asked_factor"] == "Saddle anaesthesia"
-    assert state["force_factor_ask"] is None
-    assert "saddle" in (state["next_question"] or "").casefold() or "groin" in (
-        (state["next_question"] or "").casefold()
-    )
+def _run_forced_ask(**overrides):
+    import json
 
-    out = generate_question_node(state)
+    from app.config import settings
+
+    state = _plan_state(**overrides)
+    replies = [
+        json.dumps({"question_mode": False}),
+        json.dumps({"patient_response": "What medications do you take?"}),
+    ]
+    with (
+        patch.object(settings, "rag_load", False),
+        patch.object(settings, "graphrag_load", False),
+    ):
+        out = run_route_turn(state, model=lambda _msgs: replies.pop(0) if replies else "")
+    out["force_factor_ask"] = None
+    return out
+
+
+def test_forced_factor_ask_parks_last_asked_slot():
+    out = _run_forced_ask()
+    assert out["question_mode"] is True
+    assert out["slot_being_asked"] is None
     assert out["last_asked_slot"] is None
     assert out["asked_factor"] == "Saddle anaesthesia"
+    assert out["force_factor_ask"] is None
     assert out["questions_asked"] == 1
+    assert "saddle" in (out["draft_response"] or "").casefold() or "groin" in (
+        (out["draft_response"] or "").casefold()
+    )
 
 
 def test_forced_factor_ask_round_trip_no_does_not_fill_slot():
-    asked = generate_question_node(plan_question_node(_plan_state()))
+    asked = _run_forced_ask()
     asked["message"] = "no"
     asked["message_normalized"] = "no"
     asked["turn_start_checklist"] = []
@@ -177,7 +210,7 @@ def test_forced_factor_ask_round_trip_no_does_not_fill_slot():
 def test_forced_factor_ask_round_trip_yes_and_not_sure():
     enrichment = IntakeEnrichmentResult(status="unavailable", summary_reason="skipped")
 
-    yes_state = generate_question_node(plan_question_node(_plan_state()))
+    yes_state = _run_forced_ask()
     yes_state.update(
         {
             "message": "yes",
@@ -196,7 +229,7 @@ def test_forced_factor_ask_round_trip_yes_and_not_sure():
         yes_out = enrich_checklist_node(yes_state)
     assert yes_out["factor_states"]["Saddle anaesthesia"] == "affirmed"
 
-    unsure_state = generate_question_node(plan_question_node(_plan_state()))
+    unsure_state = _run_forced_ask()
     unsure_state.update(
         {
             "message": "not sure",

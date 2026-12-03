@@ -34,6 +34,7 @@ def hide_participant_graphs(state: dict[str, Any]) -> bool:
     return bool(
         state.get("question_mode")
         or state.get("canned_dormant")
+        or state.get("closing_prompt")
         or state.get("generator_failed")
     )
 
@@ -43,7 +44,29 @@ def skip_disposition_record(state: dict[str, Any]) -> bool:
 
     Failed generate still writes an audit row; canned dormant and questions do not.
     """
-    return bool(state.get("question_mode") or state.get("canned_dormant"))
+    return bool(
+        state.get("question_mode")
+        or state.get("canned_dormant")
+        or state.get("closing_prompt")
+    )
+
+
+def is_disposition_turn(state: dict[str, Any]) -> bool:
+    """True when this turn is the clinical advice itself.
+
+    Hard-risk escalation, intake questions, the post-advice canned reply, and
+    generator-failure stubs are not advice turns. ``session_phase`` is dormant
+    on the advice turn; ``escalated`` keeps a hard-risk turn out.
+    """
+    if (
+        state.get("question_mode")
+        or state.get("canned_dormant")
+        or state.get("closing_prompt")
+        or state.get("generator_failed")
+        or state.get("escalated")
+    ):
+        return False
+    return (state.get("session_phase") or "") == "dormant"
 
 
 def exposed_chat_graph_fields(
@@ -58,6 +81,16 @@ def exposed_chat_graph_fields(
         graph if isinstance(graph, dict) else None,
         intake if isinstance(intake, dict) else None,
     )
+
+
+def _clean_slot_names(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item and item not in out:
+            out.append(item)
+    return out
 
 
 def _now_iso() -> str:
@@ -75,13 +108,24 @@ def _item_key(d: dict[str, Any]) -> tuple[str, str, str, str]:
 
 def checklist_item_dict(item: ChecklistItem | dict[str, Any]) -> dict[str, Any]:
     if isinstance(item, ChecklistItem):
-        return item.model_dump()
+        dumped = item.model_dump()
+        if not str(dumped.get("verbatim") or "").strip():
+            dumped.pop("verbatim", None)
+        if not str(dumped.get("kg_factors") or "").strip():
+            dumped.pop("kg_factors", None)
+        return dumped
     out: dict[str, Any] = {
         "text": str(item.get("text", "")),
         "kind": str(item.get("kind", "")),
         "source": str(item.get("source", "")),
         "label": str(item.get("label", "")),
     }
+    verbatim = str(item.get("verbatim") or "").strip()
+    if verbatim:
+        out["verbatim"] = verbatim
+    kg_factors = str(item.get("kg_factors") or "").strip()
+    if kg_factors:
+        out["kg_factors"] = kg_factors
     raw_id = str(item.get("id") or "").strip()
     if raw_id:
         out["id"] = raw_id
@@ -93,6 +137,10 @@ def checklist_item_dict(item: ChecklistItem | dict[str, Any]) -> dict[str, Any]:
             out["confirmed"] = confirmed.strip().casefold() in {"true", "1", "yes"}
         else:
             out["confirmed"] = bool(confirmed)
+    for bound in ("start", "end"):
+        value = item.get(bound)
+        if isinstance(value, int) and not isinstance(value, bool):
+            out[bound] = value
     return out
 
 
@@ -128,6 +176,7 @@ def build_turn_extraction_record(
     timestamp: str | None = None,
     llm_enrichment: dict[str, Any] | None = None,
     factor_matching: list[dict[str, Any]] | None = None,
+    llm_factor_grounding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Per-turn extraction snapshot.
 
@@ -135,6 +184,8 @@ def build_turn_extraction_record(
     (``clinical_checklist``). Each history row keeps ``new_items`` + ``by_source``
     so the session checklist can be reconstructed turn-by-turn without tripling
     the full list inside extraction / graph payloads.
+    ``llm_factor_grounding`` is stored only when the KG factor grounder ran
+    (including a no-op log). Omitted when the grounder was not invoked.
     """
     by_source = split_checklist_by_source(turn_items)
     if llm_enrichment:
@@ -160,6 +211,8 @@ def build_turn_extraction_record(
         record["llm_enrichment"] = llm_enrichment
     if factor_matching:
         record["factor_matching"] = list(factor_matching)
+    if llm_factor_grounding is not None:
+        record["llm_factor_grounding"] = llm_factor_grounding
     return record
 
 
@@ -294,7 +347,19 @@ def build_orchestrator_snapshot(state: dict[str, Any], *, turn_index: int) -> di
         "questions_asked": int(state.get("questions_asked") or 0),
         "question_reason": state.get("question_reason"),
         "slot_being_asked": state.get("slot_being_asked"),
+        "slots_being_asked": _clean_slot_names(state.get("slots_being_asked")),
+        "last_asked_slots": _clean_slot_names(state.get("last_asked_slots")),
         "asked_factor": state.get("asked_factor"),
+        "asked_factors": _clean_slot_names(state.get("asked_factors")),
+        "asked_bundle_condition": state.get("asked_bundle_condition"),
+        "pending_condition_bundles": dict(state.get("pending_condition_bundles") or {}),
+        "bundled_conditions": _clean_slot_names(state.get("bundled_conditions")),
+        "bundle_red_flag_neighbourhoods": (
+            state.get("bundle_red_flag_neighbourhoods")
+            if isinstance(state.get("bundle_red_flag_neighbourhoods"), bool)
+            else bool(settings.bundle_red_flag_neighbourhoods)
+        ),
+        "topic_choice": state.get("topic_choice"),
         "slot_reply": state.get("slot_reply"),
         "intake_ack": state.get("intake_ack"),
         "last_rank_topic": state.get("last_rank_topic"),
@@ -303,10 +368,16 @@ def build_orchestrator_snapshot(state: dict[str, Any], *, turn_index: int) -> di
         "coverage": slim_coverage(coverage if isinstance(coverage, dict) else None),
         "generator_failed": bool(state.get("generator_failed")),
         "generator_failure_kind": state.get("generator_failure_kind"),
+        "wording_check": state.get("wording_check"),
         "comorbidities_acknowledged": bool(state.get("comorbidities_acknowledged")),
+        "enricher_ran": bool(state.get("enricher_ran")),
         "session_phase": state.get("session_phase") or "intake",
+        "awaiting_closing_symptoms": bool(state.get("awaiting_closing_symptoms")),
         "triage_profile_id": state.get("triage_profile_id") or "low_back",
+        "disposition_mode": state.get("disposition_mode") or settings.disposition_mode,
         "factor_states": dict(state.get("factor_states") or {}),
+        "agent_trace": state.get("agent_trace"),
+        "checklist_notes": state.get("checklist_notes") or "",
         "intake_traversal": compact_graph_for_session(
             state.get("intake_traversal") if isinstance(state.get("intake_traversal"), dict) else None
         )
@@ -388,6 +459,7 @@ def build_disposition_record(
         "factor_matching_audit": audit,
         "agent_trace": agent,
         "disposition_brief": state.get("disposition_brief"),
+        "wording_check": state.get("wording_check"),
         "graph_traversal": compact_graph_for_session(graph if isinstance(graph, dict) else None),
         "intake_traversal": compact_graph_for_session(
             state.get("intake_traversal") if isinstance(state.get("intake_traversal"), dict) else None
@@ -397,6 +469,7 @@ def build_disposition_record(
         "escalated": bool(state.get("escalated")),
         "safety_reason": state.get("safety_reason"),
         "risk_hits": list(state.get("risk_hits") or []),
+        "question_reason": state.get("question_reason"),
     }
 
 
@@ -411,12 +484,19 @@ def build_intake_record(
     intake = state.get("intake_traversal")
     if not (intake or state.get("asked_factor") or state.get("question_reason")):
         return None
+    slots = _clean_slot_names(state.get("slots_being_asked"))
     return {
         "turn_index": turn_index,
         "timestamp": _now_iso(),
         "question_reason": state.get("question_reason"),
         "asked_factor": state.get("asked_factor"),
+        "asked_factors": _clean_slot_names(state.get("asked_factors")),
+        "asked_bundle_condition": state.get("asked_bundle_condition"),
         "slot_being_asked": state.get("slot_being_asked"),
+        "slots_being_asked": slots,
+        "last_asked_slots": _clean_slot_names(state.get("last_asked_slots")) or list(slots),
+        "topic_choice": state.get("topic_choice"),
+        "agent_trace": state.get("agent_trace"),
         "factor_states": dict(state.get("factor_states") or {}),
         "intake_traversal": compact_graph_for_session(
             intake if isinstance(intake, dict) else None
@@ -427,6 +507,7 @@ def build_intake_record(
 def default_session_fields(session_id: str) -> dict[str, Any]:
     return {
         "session_id": session_id,
+        "next_turn_id_seq": 0,
         "clinical_checklist": [],
         "messages": [],
         "extraction_history": [],
@@ -437,6 +518,7 @@ def default_session_fields(session_id: str) -> dict[str, Any]:
         "intake_history": [],
         "matched_factors": [],
         "factor_states": {},
+        "checklist_notes": "",
         "candidate_conditions": [],
         "traversed_chunk_ids": [],
         "factor_matching_audit": None,

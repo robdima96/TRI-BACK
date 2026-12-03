@@ -159,6 +159,7 @@ body {
 
 .bubble-user .rt-Text {
   color: var(--text-on-light);
+  white-space: pre-wrap;
 }
 
 .bubble-assistant {
@@ -174,6 +175,7 @@ body {
 
 .bubble-assistant .rt-Text {
   color: var(--text-on-light);
+  white-space: pre-wrap;
 }
 
 /* Smartphone-style "bot is typing" bubble */
@@ -362,6 +364,58 @@ body {
   grid-template-columns: minmax(0, 1.2fr) minmax(220px, 0.8fr);
   gap: 0.65rem;
   min-height: 280px;
+}
+
+.traversal-graph-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 0.35rem;
+}
+
+.traversal-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem 0.9rem;
+  font-size: 0.75rem;
+  color: var(--text-on-light);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 0.85rem;
+  height: 0.85rem;
+  border: 2px solid #000000;
+  box-sizing: border-box;
+}
+
+.legend-condition {
+  width: 0.7rem;
+  height: 0.7rem;
+  background: rgba(220, 38, 38, 0.5);
+  transform: rotate(45deg);
+}
+
+.legend-affirmed {
+  background: rgba(187, 247, 208, 0.5);
+  border-radius: 50%;
+}
+
+.legend-denied {
+  background: rgba(254, 205, 211, 0.5);
+  border-radius: 50%;
+}
+
+.legend-unasked {
+  background: #ffffff;
+  border-color: #64748b;
+  border-radius: 50%;
 }
 
 .traversal-graph {

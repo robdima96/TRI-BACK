@@ -184,3 +184,43 @@ def test_gliner_symptom_duration_entity_satisfies_slot():
     missing = {(m["slot"], m.get("symptom_id")) for m in report["missing_slots"]}
     assert ("symptom_duration", report["symptom_instances"][0]["symptom_id"]) not in missing
 
+
+def test_unconfirmed_gliner_attribute_ignored_when_enricher_ran():
+    unconfirmed = [
+        _row("low back pain", "ner_entity", "symptom", "profile"),
+        {
+            "text": "30 year old",
+            "kind": "ner_entity",
+            "label": "symptom duration",
+            "source": "gliner",
+            "confirmed": False,
+        },
+    ]
+    report, _, _ = evaluate_checklist_coverage(
+        checklist=unconfirmed,
+        comorbidities_acknowledged=True,
+        require_confirmed_gliner=True,
+    )
+    sid = report["symptom_instances"][0]["symptom_id"]
+    missing = {(m["slot"], m.get("symptom_id")) for m in report["missing_slots"]}
+    assert ("symptom_duration", sid) in missing
+
+    confirmed = [
+        unconfirmed[0],
+        {
+            "text": "yesterday",
+            "kind": "ner_entity",
+            "label": "symptom duration",
+            "source": "gliner",
+            "confirmed": True,
+        },
+    ]
+    report_ok, _, _ = evaluate_checklist_coverage(
+        checklist=confirmed,
+        comorbidities_acknowledged=True,
+        require_confirmed_gliner=True,
+    )
+    missing_ok = {(m["slot"], m.get("symptom_id")) for m in report_ok["missing_slots"]}
+    assert ("symptom_duration", sid) not in missing_ok
+
+

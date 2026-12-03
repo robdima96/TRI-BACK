@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}New run · Session Lab{% endblock %}
+{% block body %}
+  <a class="back" href="/runs">← Runs</a>
+  <header class="topbar">
+    <div>
+      <p class="brand">Patient dialogues</p>
+      <h1>New run</h1>
+      <p class="sub">
+        Point at the OSCE cards on the left and set the knobs on the right. Create and run starts one dialogue per card.
+      </p>
+    </div>
+  </header>
+
+  {% if not patient_ready %}
+    <div class="card empty-state">
+      The patient agent is not present on this machine. You can still open this page; a run cannot start.
+    </div>
+  {% endif %}
+
+  <form class="metrics-layout" method="post" action="/runs/new">
+    <div class="card stack-field" style="padding:16px">
+      <label>
+        Card paths
+        <textarea name="cards" rows="8" placeholder="C:\path\to\cards">cards</textarea>
+      </label>
+      <p class="sub">
+        "cards" is the cards folder next to this app. For one file, write cards/name.json.
+      </p>
+      <p class="sub">Bot: {{ bot_url }}</p>
+      <label style="margin-top:10px">
+        <span><input type="checkbox" name="allow_stub" value="on" /> Smoke test (allow stub cards)</span>
+      </label>
+      <div class="actions">
+        <button type="submit">Create and run</button>
+      </div>
+    </div>
+    {% with embedded=true %}
+      {% include "knobs.html" %}
+    {% endwith %}
+  </form>
+{% endblock %}

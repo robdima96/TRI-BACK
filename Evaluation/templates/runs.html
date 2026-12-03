@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Patient dialogues · Session Lab{% endblock %}
+{% block body %}
+  <header class="topbar">
+    <div>
+      <p class="brand">Patient dialogues</p>
+      <h1>Evaluation runs</h1>
+      <p class="sub">
+        One captured bot log, rendered as the three study arms. Manual chat stays on its own page.
+      </p>
+    </div>
+    <div class="top-actions">
+      <form method="post" action="/runs/validated">
+        <button class="meta-pill" type="submit" {% if not patient_ready or busy or not validated_ready %}disabled{% endif %}>Validated suite</button>
+      </form>
+      <a class="meta-pill" href="/runs/new">New run</a>
+    </div>
+  </header>
+
+  {% if not patient_ready %}
+    <div class="card empty-state">
+      The patient agent is not present on this machine. Manual chat and the session list still work.
+    </div>
+  {% endif %}
+
+  <div class="metrics-layout">
+    <section>
+      {% if not runs %}
+        <div class="card empty-state">No runs yet.</div>
+      {% else %}
+        <div class="session-list">
+          {% for run in runs %}
+            <a class="session-row" href="/runs/{{ run.run_id }}/metrics">
+              <div class="sid">{{ run.run_id }}</div>
+              <div class="when">{{ run.when or "—" }}{% if run.message %} · {{ run.message }}{% endif %}</div>
+              <div class="stats">
+                <span class="chip">{{ run.state }}</span>
+                <span class="chip">{{ run.cases }} cases</span>
+              </div>
+            </a>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </section>
+    {% with next="/runs" %}
+      {% include "knobs.html" %}
+    {% endwith %}
+  </div>
+{% endblock %}

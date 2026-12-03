@@ -16,6 +16,8 @@ class ChatTurnResult:
     question_mode: bool = False
     questions_asked: int = 0
     coverage_ready: bool = False
+    disposition_turn: bool = False
+    closing_prompt: bool = False
     graph_traversal: dict[str, Any] | None = None
     intake_traversal: dict[str, Any] | None = None
     matched_factors: list[str] = field(default_factory=list)
@@ -28,6 +30,7 @@ class ChatTurnResult:
     graph_json: str | None = None
     has_graph: bool = False
     round_trip_ms: float = 0.0
+    rephrased: bool = True
 
 
 class ChatbotAdapter(Protocol):

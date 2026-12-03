@@ -196,13 +196,13 @@ def run_full_pipeline_trace(
     from app.orchestrator.nodes import (
         encode_input_node,
         evaluate_coverage_node,
-        generate_draft_node,
         ingest_input_node,
-        plan_question_node,
         policy_gate_node,
         preprocess_input_node,
-        retrieve_evidence_node,
     )
+    from app.services.agentic_graph_rag.route_loop import _build_route_brief, run_route_turn
+    from app.services.agentic_graph_rag.route_supervisor import supervise_commit
+    from app.services.generator import GENERATOR_SYSTEM_FAILURE_TEXT, generator_model_configured
 
     state: dict = {
         "session_id": session_id,
@@ -259,14 +259,11 @@ def run_full_pipeline_trace(
     sections.extend(_format_coverage(coverage))
     sections.append("")
 
-    state = plan_question_node(state)  # type: ignore[arg-type]
-    natural_mode = bool(state.get("question_mode"))
-    natural_question = state.get("next_question")
-    natural_reason = state.get("question_reason")
-    natural_slot = state.get("slot_being_asked")
-
-    if bypass_intake:
-        state["question_mode"] = False
+    decision = supervise_commit(state, {"question_mode": False})
+    natural_mode = bool(decision.question_mode)
+    natural_question = decision.planned_text or None
+    natural_reason = decision.question_reason or None
+    natural_slot = decision.slot
 
     sections.extend(
         _format_planner(
@@ -279,12 +276,23 @@ def run_full_pipeline_trace(
     )
     sections.append("")
 
-    state = retrieve_evidence_node(state)  # type: ignore[arg-type]
+    if bypass_intake:
+        _build_route_brief(state)
+        if generator_model_configured():
+            force_state = dict(state)
+            force_state["questions_asked"] = int(settings.max_questions)
+            state = run_route_turn(force_state)
+        else:
+            state["draft_response"] = GENERATOR_SYSTEM_FAILURE_TEXT
+            state["generator_failed"] = True
+            state["question_mode"] = False
+    else:
+        state = run_route_turn(state)
+
     evidence = state.get("evidence") or []
     sections.extend(_format_evidence(evidence))
     sections.append("")
 
-    state = generate_draft_node(state)  # type: ignore[arg-type]
     sections.extend(
         [
             "=== Generator (draft) ===",

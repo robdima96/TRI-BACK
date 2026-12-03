@@ -1,0 +1,304 @@
+{% extends "base.html" %}
+{% block title %}Metrics · {{ run_id }}{% endblock %}
+{% block head %}{% endblock %}
+{% block body %}
+  <a class="back" href="/runs">← Runs</a>
+  <header class="topbar">
+    <div>
+      <p class="brand">Run {{ run_id }}</p>
+      <h1>Metrics and knobs</h1>
+      <p class="sub">
+        Status: {{ status.state or "idle" }}
+        {% if run_when %} · {{ run_when }}{% endif %}
+        {% if status.message %} · {{ status.message }}{% endif %}
+        {% if bank_id %} · bank {{ bank_id }} written{% endif %}
+      </p>
+    </div>
+  </header>
+
+  {% if not patient_ready %}
+    <div class="card empty-state">The patient agent is not present on this machine.</div>
+  {% endif %}
+
+  {% if status.state == "done" and suite %}
+  <section class="card suite-board" style="padding:14px; margin-bottom:18px">
+        <h2>Suite</h2>
+          <p class="sub">
+            {{ suite.n }} dialogues.
+            {{ suite.n_scored }} finished
+            · {{ suite.n_incomplete }} incomplete.
+            Accuracy and macro-F1 use the finished dialogues only.
+          </p>
+          <div class="suite-headlines">
+            <div class="suite-headline">
+              <span>Leading condition accuracy</span>
+              <strong>{% if suite.condition.accuracy is not none %}{{ "%.3f"|format(suite.condition.accuracy) }}{% else %}—{% endif %}</strong>
+              <span>macro-F1 {% if suite.condition.macro_f1 is not none %}{{ "%.3f"|format(suite.condition.macro_f1) }}{% else %}—{% endif %}</span>
+            </div>
+            <div class="suite-headline">
+              <span>Disposition accuracy</span>
+              <strong>{% if suite.disposition.accuracy is not none %}{{ "%.3f"|format(suite.disposition.accuracy) }}{% else %}—{% endif %}</strong>
+              <span>macro-F1 {% if suite.disposition.macro_f1 is not none %}{{ "%.3f"|format(suite.disposition.macro_f1) }}{% else %}—{% endif %}</span>
+            </div>
+            <div class="suite-headline">
+              <span>Questions</span>
+              <strong>{% if suite.questions.mean is not none %}{{ "%.2f"|format(suite.questions.mean) }}{% else %}—{% endif %}</strong>
+              <span>mean per dialogue</span>
+            </div>
+            <div class="suite-headline">
+              <span>Duration</span>
+              <strong>{% if suite.duration_sec.mean is not none %}{{ "%.1f"|format(suite.duration_sec.mean) }} s{% else %}—{% endif %}</strong>
+              <span>mean per dialogue</span>
+            </div>
+            <div class="suite-headline">
+              <span>API tokens</span>
+              <strong>{% if suite.tokens.mean is not none %}{{ "%.0f"|format(suite.tokens.mean) }}{% else %}—{% endif %}</strong>
+              <span>
+                bot {% if suite.tokens.mean_bot is not none %}{{ "%.0f"|format(suite.tokens.mean_bot) }}{% else %}—{% endif %}
+                · patient {% if suite.tokens.mean_patient is not none %}{{ "%.0f"|format(suite.tokens.mean_patient) }}{% else %}—{% endif %}
+              </span>
+            </div>
+          </div>
+          <div class="suite-matrices">
+            <figure id="suite-condition" class="suite-figure">
+              <figcaption>Leading condition</figcaption>
+              <div class="suite-plot"></div>
+              {% if suite.condition.classes %}
+                <table class="metrics suite-classes">
+                  <thead><tr><th>Class</th><th>Precision</th><th>Recall</th><th>F1</th><th>Support</th></tr></thead>
+                  <tbody>
+                    {% for row in suite.condition.classes %}
+                      <tr>
+                        <td>{{ row.label }}</td>
+                        <td>{{ "%.3f"|format(row.precision) }}</td>
+                        <td>{{ "%.3f"|format(row.recall) }}</td>
+                        <td>{{ "%.3f"|format(row.f1) }}</td>
+                        <td>{{ row.support }}</td>
+                      </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              {% endif %}
+            </figure>
+            <figure id="suite-disposition" class="suite-figure">
+              <figcaption>Disposition</figcaption>
+              <div class="suite-plot"></div>
+              {% if suite.disposition.classes %}
+                <table class="metrics suite-classes">
+                  <thead><tr><th>Class</th><th>Precision</th><th>Recall</th><th>F1</th><th>Support</th></tr></thead>
+                  <tbody>
+                    {% for row in suite.disposition.classes %}
+                      <tr>
+                        <td>{{ row.label }}</td>
+                        <td>{{ "%.3f"|format(row.precision) }}</td>
+                        <td>{{ "%.3f"|format(row.recall) }}</td>
+                        <td>{{ "%.3f"|format(row.f1) }}</td>
+                        <td>{{ row.support }}</td>
+                      </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              {% endif %}
+            </figure>
+          </div>
+          <div class="suite-dists">
+            <figure id="suite-questions" class="suite-figure">
+              <figcaption>Questions</figcaption>
+              <div class="suite-plot"></div>
+            </figure>
+            <figure id="suite-duration" class="suite-figure">
+              <figcaption>Duration</figcaption>
+              <div class="suite-plot"></div>
+            </figure>
+            <figure id="suite-tokens" class="suite-figure">
+              <figcaption>API tokens</figcaption>
+              <div class="suite-plot"></div>
+              {% if suite.tokens.n_untracked %}
+                <p class="sub">{{ suite.tokens.n_untracked }} {{ "dialogue has" if suite.tokens.n_untracked == 1 else "dialogues have" }} no token count.</p>
+              {% endif %}
+            </figure>
+          </div>
+          <script id="suite-data" type="application/json">{{ suite | tojson }}</script>
+          <script src="/static/suite_charts.js"></script>
+  </section>
+  {% endif %}
+
+  <div class="metrics-layout">
+    <section>
+      {% if status.state == "running" or not cases %}
+      <div class="card" style="padding:14px; overflow:auto">
+        <h2>This run</h2>
+          {% if status.state != "running" %}
+            <p class="empty">No transcript yet. Press Run to play one dialogue for each card.</p>
+          {% endif %}
+        {% if status.state == "running" %}
+          {% if not cases %}
+            <p class="empty">Dialogue in progress. This page refreshes until the transcript is ready.</p>
+          {% endif %}
+          {% set done = status.done|default(0)|int %}
+          {% set total = status.total|default(0)|int %}
+          {% set pct = ((done * 100) // total) if total else 0 %}
+          <div
+            id="run-progress"
+            class="run-progress"
+            data-status-url="/runs/{{ run_id }}/status"
+          >
+            <div
+              class="run-progress-track"
+              role="progressbar"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="{{ pct }}"
+              aria-label="Dialogue progress"
+            >
+              <div
+                class="run-progress-fill{% if pct == 0 %} indeterminate{% endif %}"
+                style="width: {{ pct }}%"
+              ></div>
+            </div>
+            <p class="run-progress-label">{{ done }} of {{ total }}{% if status.message %} · {{ status.message }}{% endif %}</p>
+            <p class="run-warning">Do not leave this page until the run is finished.</p>
+          </div>
+          <script>
+            (function () {
+              var root = document.getElementById("run-progress");
+              if (!root) return;
+              var url = root.getAttribute("data-status-url");
+              var fill = root.querySelector(".run-progress-fill");
+              var label = root.querySelector(".run-progress-label");
+              var bar = root.querySelector(".run-progress-track");
+              var reloading = false;
+              function tick() {
+                fetch(url, { cache: "no-store" })
+                  .then(function (response) { return response.json(); })
+                  .then(function (status) {
+                    var state = status.state || "";
+                    var done = Number(status.done || 0);
+                    var total = Number(status.total || 0);
+                    var pct = total > 0 ? Math.round((done / total) * 100) : 0;
+                    if (state === "done" || state === "error") {
+                      if (!reloading) {
+                        reloading = true;
+                        fill.style.width = "100%";
+                        fill.classList.remove("indeterminate");
+                        window.location.reload();
+                      }
+                      return;
+                    }
+                    if (pct > 0) {
+                      fill.classList.remove("indeterminate");
+                      fill.style.width = pct + "%";
+                    } else {
+                      fill.classList.add("indeterminate");
+                    }
+                    bar.setAttribute("aria-valuenow", String(pct));
+                    var note = status.message ? " · " + status.message : "";
+                    label.textContent = done + " of " + total + note;
+                    window.setTimeout(tick, 1000);
+                  })
+                  .catch(function () { window.setTimeout(tick, 2000); });
+              }
+              window.setTimeout(tick, 1000);
+            })();
+          </script>
+        {% endif %}
+      </div>
+      {% endif %}
+
+      <form class="card" method="post" action="/runs/{{ run_id }}/cards" enctype="multipart/form-data" style="padding:14px; margin-top:14px">
+        <h2>OSCE cards</h2>
+        <p class="sub">Upload one or more card files. The run plays one dialogue for each card.</p>
+        {% if card_files %}
+          <ul>
+            {% for name in card_files %}
+              <li>{{ name }}</li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p class="empty">No cards uploaded yet.</p>
+        {% endif %}
+        <p>
+          <input type="file" name="cards" accept=".json,application/json" multiple required />
+        </p>
+        <div class="actions"><button type="submit">Upload cards</button></div>
+      </form>
+    </section>
+
+    <form class="card side-card" id="knobs" method="post" action="/runs/{{ run_id }}/again" style="padding:14px">
+      <h2>Prompt and knobs</h2>
+      <p class="sub">This is the copy for this run. Save prompt file is what writes the source prompt.</p>
+      <textarea class="prompt" name="prompt">{{ prompt }}</textarea>
+      {% include "knob_fields.html" %}
+      <div class="actions">
+        <button type="submit" name="action" value="again">{{ "Run again" if cases else "Run" }}</button>
+        <button type="submit" name="action" value="save_prompt" class="secondary">Save prompt file</button>
+      </div>
+    </form>
+  </div>
+
+  {% if cases %}
+    <section class="card case-sheet" style="padding:14px; margin-top:14px; overflow:auto">
+      <h2>Cases</h2>
+      <p class="sub">One row per dialogue. Arm 3 is clickable, so a person may take longer than a word estimate.</p>
+      <table class="metrics case-table">
+        <thead>
+          <tr>
+            <th>Case</th>
+            <th>Pass</th>
+            <th>Gold condition</th>
+            <th>Predicted condition</th>
+            <th>Gold disposition</th>
+            <th>Predicted disposition</th>
+            <th>Questions</th>
+            <th>Seconds</th>
+            <th>Tokens</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for case in cases %}
+            {% set outcome = case.metrics.get("suite") if case.metrics else none %}
+            <tr>
+              <td>
+                {{ case.case_id }}
+                <div class="arm-links">
+                  <a href="/runs/{{ run_id }}/{{ case.case_id }}/arm/1">Low</a>
+                  <a href="/runs/{{ run_id }}/{{ case.case_id }}/arm/2">Medium</a>
+                  <a href="/runs/{{ run_id }}/{{ case.case_id }}/arm/3">High</a>
+                </div>
+              </td>
+              <td>{{ "yes" if case.pass else "no" }}</td>
+              <td>{{ outcome.gold_condition if outcome and outcome.gold_condition else "—" }}</td>
+              <td>{{ outcome.predicted_condition if outcome and outcome.predicted_condition else "—" }}</td>
+              <td>{{ outcome.gold_disposition if outcome and outcome.gold_disposition else "—" }}</td>
+              <td>
+                {{ outcome.predicted_disposition if outcome and outcome.predicted_disposition else "—" }}
+                {% if outcome %}
+                  <div class="sub">
+                    floor: {{ outcome.graph_disposition if outcome.graph_disposition else "—" }}
+                    · agent: {{ outcome.agent_disposition if outcome.agent_disposition else "—" }}
+                  </div>
+                  {% if outcome.triage_escalated_by_agent %}
+                    <span class="chip">escalated</span>
+                  {% endif %}
+                  {% if outcome.stop_reason and ("specific_factor_converged" in outcome.stop_reason or "time_critical_converged" in outcome.stop_reason) %}
+                    <span class="chip">specific early-stop</span>
+                  {% endif %}
+                {% endif %}
+              </td>
+              <td>{{ outcome.questions_asked if outcome and outcome.questions_asked is not none else "—" }}</td>
+              <td>{{ "%.1f"|format(outcome.duration_sec) if outcome and outcome.duration_sec is not none else "—" }}</td>
+              <td>
+                {% if outcome and outcome.tokens and outcome.tokens.total is not none %}
+                  {{ outcome.tokens.total }}
+                  <div class="sub">bot {{ outcome.tokens.bot if outcome.tokens.bot is not none else "—" }} · patient {{ outcome.tokens.patient if outcome.tokens.patient is not none else "—" }}</div>
+                {% else %}
+                  —
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+  {% endif %}
+{% endblock %}

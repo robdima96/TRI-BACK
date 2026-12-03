@@ -1,12 +1,14 @@
-"""LLM intake question generation."""
+"""Intake question validation and rephrase helpers."""
 
 from unittest.mock import patch
 
 from app.orchestrator.intake_models import CoverageReport
-from app.orchestrator.intake_slots import question_template, select_next_missing_slot
+from app.orchestrator.intake_slots import select_next_missing_slot
 from app.services.intake_llm import (
+    _question_matches_slot,
+    _rephrase_prompt,
     _sanitize_question,
-    generate_intake_question,
+    rephrase_assistant_text,
 )
 
 
@@ -33,29 +35,25 @@ def test_select_promotes_comorbidities_over_symptom_slots():
             {"slot": "symptom_duration", "satisfied": False, "symptom_id": "s1"},
         ],
     )
-    slot, sid = select_next_missing_slot(cov, comorbidities_acknowledged=False)
+    slot, _sid = select_next_missing_slot(cov, comorbidities_acknowledged=False)
     assert slot == "comorbidities"
 
 
-@patch("app.services.intake_llm.generate_from_messages")
-def test_intake_llm_rejects_off_topic_medication_question(mock_gen):
-    mock_gen.return_value = "What other medical conditions or medications do you have?"
-    cov = _coverage(
-        symptom_instances=[
-            {"symptom_id": "s1", "display_name": "low back pain", "checklist_keys": []}
-        ],
-        active_symptom_id="s1",
+def test_question_matches_slot_rejects_off_topic_medication_question():
+    assert (
+        _question_matches_slot(
+            "How long have you had this pain, and what medications do you take?",
+            "symptom_duration",
+        )
+        is False
     )
-    question, reason = generate_intake_question(
-        checklist=[],
-        conversation_history=[],
-        coverage=cov,
-        latest_user_message="I fell yesterday",
-        slot="symptom_duration",
-        active_symptom_id="s1",
+    assert (
+        _question_matches_slot(
+            "How long have you had this low back pain?",
+            "symptom_duration",
+        )
+        is True
     )
-    assert question == question_template("symptom_duration", display_name="low back pain")
-    assert reason.startswith("template_fallback:")
 
 
 def test_sanitize_question_prefers_longest_complete_line():
@@ -77,22 +75,39 @@ def test_sanitize_question_strips_cot_tags():
     assert _sanitize_question(raw) == "How long have you had your back pain?"
 
 
+@patch("app.services.intake_llm.generator_model_configured", return_value=True)
 @patch("app.services.intake_llm.generate_from_messages")
-def test_intake_llm_falls_back_on_truncated_model_output(mock_gen):
-    mock_gen.return_value = "How would"
-    cov = _coverage(
-        symptom_instances=[
-            {"symptom_id": "s1", "display_name": "pain", "checklist_keys": []}
-        ],
-        active_symptom_id="s1",
-    )
-    question, reason = generate_intake_question(
-        checklist=[],
-        conversation_history=[],
-        coverage=cov,
-        latest_user_message="I fell yesterday",
-        slot="symptom_quality",
-        active_symptom_id="s1",
-    )
-    assert question == question_template("symptom_quality", display_name="pain")
-    assert reason.startswith("template_fallback:")
+def test_rephrase_assistant_text_retries_when_identical(mock_gen, _mock_cfg):
+    mock_gen.side_effect = [
+        '{"text": "How old are you in years?"}',
+        '{"text": "Could you share your age in years?"}',
+    ]
+    out = rephrase_assistant_text("How old are you in years?", topic="the patient's age")
+    assert out == "Could you share your age in years?"
+    assert mock_gen.call_count == 2
+    first_prompt = mock_gen.call_args_list[0].args[0][0]["content"]
+    second_prompt = mock_gen.call_args_list[1].args[0][0]["content"]
+    assert "Required topic: the patient's age" in first_prompt
+    assert "Required topic: the patient's age" in second_prompt
+
+
+def test_question_matches_slot_accepts_expanded_synonyms():
+    assert _question_matches_slot("What is your date of birth?", "age") is True
+    assert _question_matches_slot("What year were you born?", "age") is True
+    assert _question_matches_slot("How bad is the pain right now?", "symptom_severity") is True
+    assert _question_matches_slot("How strong is your back pain?", "symptom_severity") is True
+    assert _question_matches_slot("How much does it hurt?", "symptom_severity") is True
+    assert _question_matches_slot("What is the pain like?", "symptom_quality") is True
+    assert _question_matches_slot("What kind of pain is it?", "symptom_quality") is True
+    assert _question_matches_slot("What sort of discomfort is it?", "symptom_quality") is True
+
+
+def test_rephrase_prompt_includes_wording_rules_with_and_without_topic():
+    with_topic = _rephrase_prompt("How old are you?", topic="the patient's age")
+    assert "Required topic: the patient's age" in with_topic
+    assert "medications unless the original already asks about them" in with_topic
+    assert "short preamble then a question, keep that shape" in with_topic
+
+    without_topic = _rephrase_prompt("How old are you?")
+    assert "Required topic:" not in without_topic
+    assert "ask the same thing as the original" in without_topic

@@ -17,6 +17,14 @@ class ChatState(TypedDict):
     triage_profile_id: NotRequired[str]
     # Incoming request id (not persisted as the session contract).
     requested_triage_profile_id: NotRequired[str]
+    # Stamped on first ingest from the request or TRI_BACK_DISPOSITION_MODE.
+    # Later turns keep this even if the request omits it.
+    disposition_mode: NotRequired[str]
+    # Incoming request value (not the session contract).
+    requested_disposition_mode: NotRequired[str]
+    # Stamped on first ingest from the request or TRI_BACK_BUNDLE_RED_FLAG_NEIGHBOURHOODS.
+    bundle_red_flag_neighbourhoods: NotRequired[bool]
+    requested_bundle_red_flag_neighbourhoods: NotRequired[bool | None]
     # First-class chat transcript; add_messages merges incremental updates per turn.
     messages: Annotated[list[AnyMessage], add_messages]
     # Latest raw user text (set in preprocess from trailing HumanMessage).
@@ -28,7 +36,10 @@ class ChatState(TypedDict):
     extraction_history: NotRequired[list[dict]]
     # Transient per-turn fields (set in encode_input, consumed in enrich_checklist)
     turn_start_checklist: NotRequired[list[ChecklistItemDump]]
+    turn_start_factor_states: NotRequired[dict[str, str]]
     encoder_turn_items: NotRequired[list[ChecklistItemDump]]
+    # GliNER spans held off the checklist until the enricher accepts or denies them.
+    suggested_spans: NotRequired[list[dict]]
     # Named policy ids from :data:`app.services.policy.RISK_CATALOG`
     risk_hits: list[str]
     encoder_entities: list[dict[str, str]]
@@ -44,6 +55,10 @@ class ChatState(TypedDict):
     # True only on the canned post-disposition reply this turn (not the
     # disposition turn that first set session_phase=dormant).
     canned_dormant: NotRequired[bool]
+    # True on the fixed pre-disposition "anything else?" turn.
+    closing_prompt: NotRequired[bool]
+    # Set by that turn; cleared when symptoms change or the recommendation is issued.
+    awaiting_closing_symptoms: NotRequired[bool]
 
     # --- conversational intake (coverage + question loop) ---
     symptom_instances: NotRequired[list[SymptomInstance]]
@@ -56,19 +71,30 @@ class ChatState(TypedDict):
     questions_asked: NotRequired[int]
     last_asked_slot: NotRequired[SlotName | None]
     slot_being_asked: NotRequired[SlotName | None]
+    # Multi-slot symptom bubble. Singular slot_being_asked stays the first slot.
+    slots_being_asked: NotRequired[list[str]]
+    last_asked_slots: NotRequired[list[str]]
+    # Chief complaint whose display name was new on this coverage pass.
+    newly_elicited_symptom_id: NotRequired[str | None]
+    # Topic-mode audit: suggestion list, ordering, pick, accept or fallback.
+    topic_choice: NotRequired[dict | None]
     # intake until a disposition/escalation is issued; then dormant until symptoms change.
     session_phase: NotRequired[str]
     symptoms_changed: NotRequired[bool]
     # Canonical Factor name last asked (parallel to last_asked_slot). None on slot turns.
     asked_factor: NotRequired[str | None]
+    # Multi-factor condition neighbourhood bundle (singular asked_factor stays first item).
+    asked_factors: NotRequired[list[str]]
+    asked_bundle_condition: NotRequired[str | None]
+    # Newly opened red-flag condition -> seed factor name awaiting a bundle turn.
+    pending_condition_bundles: NotRequired[dict[str, str]]
+    # Red-flag conditions whose neighbourhood bundle has already been asked/resolved.
+    bundled_conditions: NotRequired[list[str]]
     # Coherence guard: previous ranker topic + tier (survives question turns).
     last_rank_topic: NotRequired[str | None]
     last_rank_tier: NotRequired[int | None]
     # Test/debug hook: force the next question to be this Factor (consumed once).
     force_factor_ask: NotRequired[str | None]
-    # Draft question from the combined enrich+question LLM call (consumed by planner).
-    pending_intake_question: NotRequired[str | None]
-    pending_intake_slot: NotRequired[SlotName | None]
 
     # --- graph traversal (local v1 CSV) ---
     chunk_matches: NotRequired[list[dict[str, str | float]]]
@@ -88,8 +114,11 @@ class ChatState(TypedDict):
     patient_question_brief: NotRequired[str | None]
     # Per-turn intake enricher judgment of the last asked floor slot.
     slot_reply: NotRequired[str | None]
-    # LLM acknowledgement after a usable slot answer (null when answering a Q).
+    # Deprecated legacy acknowledgement key (kept None; route Step 2 owns acknowledgements).
     intake_ack: NotRequired[str | None]
+    # Sticky True once the LLM enricher has run in this session so unconfirmed GliNER
+    # attribute spans cannot close floor slots.
+    enricher_ran: NotRequired[bool]
     candidate_conditions: NotRequired[list[str]]
     traversed_chunk_ids: NotRequired[list[str]]
     # Per-item factor matcher decisions + coverage gaps (also nested under graph_traversal).
@@ -98,3 +127,8 @@ class ChatState(TypedDict):
     agent_trace: NotRequired[dict | None]
     # Authoritative graph rank + factor provenance for disposition generation.
     disposition_brief: NotRequired[dict | None]
+    # Slice 1c advice check for this turn. Not a ChatResponse field.
+    wording_check: NotRequired[dict | None]
+    # Read-only chart rebuilt each turn from coverage and factor states.
+    # A stored packet is not the current chart; resume rebuilds it.
+    checklist_notes: NotRequired[str | None]

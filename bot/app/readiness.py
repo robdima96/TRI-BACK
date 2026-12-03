@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+
 from app.config import settings
 from app.orchestrator.checkpointing import get_checkpointer
 from app.services.encoder import encoder_is_available, encoder_status_detail
@@ -24,9 +28,19 @@ def probe_rag() -> tuple[bool, str]:
 
 def probe_checkpointer() -> tuple[bool, str]:
     try:
-        saver = get_checkpointer()
-        saver.conn.execute("BEGIN IMMEDIATE")
-        saver.conn.commit()
+        get_checkpointer()
+        raw_path = str(settings.checkpoint_sqlite_path or "").strip()
+        if raw_path == ":memory:":
+            with closing(sqlite3.connect(":memory:", timeout=5.0)) as conn:
+                row = conn.execute("SELECT 1").fetchone()
+        else:
+            db_path = Path(raw_path).resolve()
+            uri = f"{db_path.as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                conn.execute("PRAGMA busy_timeout=5000;")
+                row = conn.execute("SELECT 1").fetchone()
+        if not row or row[0] != 1:
+            return False, "unexpected SELECT 1 result"
         return True, "ok"
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"

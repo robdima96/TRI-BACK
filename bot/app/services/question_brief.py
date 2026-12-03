@@ -1,4 +1,8 @@
-"""Graph-guarded patient-question answers (Vertex, packet-constrained)."""
+"""Graph-guarded patient-question answers (Vertex, packet-constrained).
+
+The packet names factors, intents, and graph links
+(``factor -[RELATION]-> condition``). It does not paste source paragraphs.
+"""
 
 from __future__ import annotations
 
@@ -32,8 +36,6 @@ PATIENT_ANSWER_SCHEMA: dict[str, Any] = {
     "required": ["answer"],
 }
 
-_FIRST_SENTENCE = re.compile(r"[^.!?]+[.!?]?")
-_WS = re.compile(r"\s+")
 _JSON_FENCE_RE = re.compile(
     r"```(?:json)?\s*([\s\S]*?)\s*```",
     re.IGNORECASE,
@@ -62,15 +64,7 @@ _ANSWER_RULES = (
 )
 
 
-def _first_sentence(text: str, *, limit: int = 280) -> str:
-    raw = _WS.sub(" ", (text or "").strip())
-    if not raw:
-        return ""
-    match = _FIRST_SENTENCE.search(raw)
-    snippet = (match.group(0) if match else raw).strip()
-    if len(snippet) > limit:
-        snippet = snippet[: limit - 1].rstrip() + "…"
-    return snippet
+_MAX_PATHS_PER_FACTOR = 4
 
 
 def _ontology_names() -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -109,7 +103,6 @@ def _match_question_factors(question: str) -> list[str]:
                     label="question",
                 )
             ],
-            skip_llm=True,
         )
         names.extend(h.factor_name for h in hits if h.factor_name)
     except Exception as exc:  # noqa: BLE001
@@ -128,31 +121,21 @@ def _match_question_factors(question: str) -> list[str]:
     return out
 
 
-def _chroma_snippet(question: str) -> str | None:
-    if not settings.rag_load:
-        return None
-    try:
-        from app.services.rag.chunk_retrieval import retrieve_rag_chunk_matches
-    except Exception:
-        return None
-    try:
-        matches = retrieve_rag_chunk_matches(question, None, [], top_k=1)
-    except Exception as exc:  # noqa: BLE001
-        _log.debug("question brief Chroma lookup failed: %s", exc)
-        return None
-    if not matches:
-        return None
-    snippet = str(matches[0].snippet or "").strip()
-    if not snippet:
-        return None
-    factors, conditions = _ontology_names()
-    grounded = _names_mentioned(snippet, factors) or _names_mentioned(snippet, conditions)
-    if not grounded:
-        return None
-    return _first_sentence(snippet)
+def _path_line(seg: Any) -> str:
+    """One graph link. Source paragraph text is not included."""
+    factor = getattr(seg, "factor", "") or ""
+    condition = getattr(seg, "condition", "") or ""
+    relationship = getattr(seg, "relationship", "") or ""
+    if not factor or not condition or not relationship:
+        return ""
+    mediator = getattr(seg, "mediator", None)
+    if getattr(seg, "via_mediation", False) and mediator:
+        return f"{factor} -[{relationship}]-> {mediator} -> {condition}"
+    return f"{factor} -[{relationship}]-> {condition}"
 
 
-def _factor_path_sentence(factor: str) -> str:
+def _factor_path_lines(factor: str) -> str:
+    """Unique path lines for one factor, capped so the packet stays short."""
     if not settings.graphrag_load:
         return ""
     try:
@@ -162,11 +145,17 @@ def _factor_path_sentence(factor: str) -> str:
     except Exception as exc:  # noqa: BLE001
         _log.debug("question packet graph lookup failed for %s: %s", factor, exc)
         return ""
+    lines: list[str] = []
+    seen: set[str] = set()
     for seg in segs:
-        chunk = _first_sentence(getattr(seg, "chunk_string", "") or "")
-        if chunk:
-            return chunk
-    return ""
+        line = _path_line(seg)
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        lines.append(line)
+        if len(lines) >= _MAX_PATHS_PER_FACTOR:
+            break
+    return "; ".join(lines)
 
 
 def _slot_question(slot: str | None) -> str:
@@ -193,15 +182,35 @@ def _inventory_block() -> str:
     return "\n".join(lines)
 
 
+def _normalize_asked_factors(
+    asked_factor: str | None,
+    asked_factors: list[str] | tuple[str, ...] | None,
+) -> list[str]:
+    out: list[str] = []
+    for raw in asked_factors or ():
+        name = str(raw or "").strip()
+        if name and name not in out:
+            out.append(name)
+    if asked_factor:
+        single = asked_factor.strip()
+        if single and single not in out:
+            out.insert(0, single)
+    return out
+
+
 def _current_topic_block(
     *,
     asked_factor: str | None,
+    asked_factors: list[str] | tuple[str, ...] | None = None,
     last_asked_slot: str | None,
 ) -> str:
     lines: list[str] = []
-    if asked_factor:
-        spec = get_factor_question_spec(asked_factor)
-        lines.append(f"Current graph factor: {asked_factor}")
+    targets = _normalize_asked_factors(asked_factor, asked_factors)
+    if len(targets) > 1:
+        lines.append("Current graph factor bundle: " + ", ".join(targets))
+    for target in targets:
+        spec = get_factor_question_spec(target)
+        lines.append(f"Current graph factor: {target}")
         if spec:
             if spec.intent:
                 lines.append(f"Intent: {spec.intent.strip()}")
@@ -209,9 +218,9 @@ def _current_topic_block(
                 lines.append(f"Fallback question: {spec.fallback.strip()}")
             if spec.synonyms:
                 lines.append("Synonyms: " + "; ".join(spec.synonyms))
-        path = _factor_path_sentence(asked_factor)
+        path = _factor_path_lines(target)
         if path:
-            lines.append(f"Graph evidence: {path}")
+            lines.append(f"Graph links: {path}")
     if last_asked_slot:
         lines.append(f"Current intake slot: {last_asked_slot}")
         template = _slot_question(last_asked_slot)
@@ -226,32 +235,33 @@ def build_question_graph_packet(
     question_spans: list[str],
     *,
     asked_factor: str | None = None,
+    asked_factors: list[str] | tuple[str, ...] | None = None,
     last_asked_slot: str | None = None,
     query_embedding: list[float] | None = None,
 ) -> str:
     """Compact knowledge-graph context the generator may use to answer."""
     del query_embedding
     question = " ".join(s.strip() for s in question_spans if s and s.strip()).strip()
+    targets = _normalize_asked_factors(asked_factor, asked_factors)
     parts = [
         _current_topic_block(
             asked_factor=asked_factor,
+            asked_factors=targets,
             last_asked_slot=last_asked_slot,
         ),
         _inventory_block(),
     ]
     matched = _match_question_factors(question) if question else []
-    if asked_factor and asked_factor not in matched:
-        matched = [asked_factor, *matched]
-    extra_paths = [
-        f"- {name}: {_factor_path_sentence(name)}"
-        for name in matched[:4]
-        if _factor_path_sentence(name)
-    ]
+    for target in reversed(targets):
+        if target not in matched:
+            matched = [target, *matched]
+    extra_paths: list[str] = []
+    for name in matched[: max(4, len(targets))]:
+        lines = _factor_path_lines(name)
+        if lines:
+            extra_paths.append(f"- {name}: {lines}")
     if extra_paths:
-        parts.append("Matched factor evidence:\n" + "\n".join(extra_paths))
-    chroma = _chroma_snippet(question) if question else None
-    if chroma:
-        parts.append(f"Chroma snippet: {chroma}")
+        parts.append("Matched factor links:\n" + "\n".join(extra_paths))
     return "\n\n".join(parts)
 
 
@@ -295,6 +305,7 @@ def answer_patient_question(
     question_spans: list[str],
     *,
     asked_factor: str | None = None,
+    asked_factors: list[str] | tuple[str, ...] | None = None,
     last_asked_slot: str | None = None,
     query_embedding: list[float] | None = None,
     packet: str | None = None,
@@ -308,6 +319,7 @@ def answer_patient_question(
     graph_packet = packet or build_question_graph_packet(
         question_spans,
         asked_factor=asked_factor,
+        asked_factors=asked_factors,
         last_asked_slot=last_asked_slot,
         query_embedding=query_embedding,
     )
@@ -330,6 +342,7 @@ def build_question_brief(
     question_spans: list[str],
     *,
     asked_factor: str | None = None,
+    asked_factors: list[str] | tuple[str, ...] | None = None,
     last_asked_slot: str | None = None,
     query_embedding: list[float] | None = None,
 ) -> str:
@@ -337,6 +350,7 @@ def build_question_brief(
     return answer_patient_question(
         question_spans,
         asked_factor=asked_factor,
+        asked_factors=asked_factors,
         last_asked_slot=last_asked_slot,
         query_embedding=query_embedding,
     )

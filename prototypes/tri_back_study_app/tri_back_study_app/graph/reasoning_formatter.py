@@ -124,6 +124,33 @@ def format_reasoning_steps(
         return []
 
     steps: list[str] = []
+    concluded = str(getattr(trace, "concluded_condition", "") or "").strip()
+    traversals = sorted(
+        trace.condition_traversals or [],
+        key=lambda t: (t.rank, -t.risk_score),
+    )
+    if concluded:
+        match = next((t for t in traversals if t.condition == concluded), None)
+        support = [f for f in (match.supporting_factors if match else []) if f]
+        if support:
+            steps.append(
+                f"From what you shared, these factors support {concluded}: "
+                f"{_join_and(support)}."
+            )
+        else:
+            steps.append(f"The conclusion is {concluded}.")
+        if match and (match.steps or match.supporting_factors):
+            steps.append(_condition_rationale(match))
+        else:
+            steps.append(
+                "No other graph factors on this chart supported a different condition."
+            )
+        steps.append(
+            "This reasoning supports the triage recommendation above and is not "
+            "a diagnosis."
+        )
+        return steps
+
     factors = [f for f in (trace.matched_factors or []) if f]
     if factors:
         steps.append(
@@ -136,12 +163,16 @@ def format_reasoning_steps(
             "to look for urgent triage concerns."
         )
 
-    traversals = sorted(
-        trace.condition_traversals or [],
-        key=lambda t: (t.rank, -t.risk_score),
-    )[:_MAX_CONDITIONS]
+    traversals = traversals[:_MAX_CONDITIONS]
 
-    if traversals:
+    if traversals and (getattr(trace, "inference", "") or "") == "agentic":
+        names = _join_and([t.condition for t in traversals])
+        steps.append(
+            "Conditions inspected, in the order they were opened, were "
+            f"{names}."
+        )
+        steps.append(_condition_rationale(traversals[0]))
+    elif traversals:
         top = traversals[0]
         steps.append(
             f"The leading triage concern is {top.condition}. "

@@ -111,3 +111,84 @@ def test_unilateral_sensory_does_not_rank_ces():
     payload = trace.to_visualization_payload()
     assert payload["conditionTraversals"]
     assert payload["conditionRisks"]
+
+
+def test_provenance_trace_stamps_factor_polarity(monkeypatch):
+    from app.services.graphrag.condition_traversals import build_agent_provenance_trace
+    from app.services.graphrag.elements import safe_element_id
+    from app.services.graphrag.schemas import GraphEdge, GraphNode
+
+    def _node(element_id: str, label: str, name: str) -> GraphNode:
+        return GraphNode(
+            id=safe_element_id(element_id),
+            elementId=element_id,
+            label=label,
+            name=name,
+        )
+
+    def _edge(element_id: str, source: str, target: str) -> GraphEdge:
+        return GraphEdge(
+            id=safe_element_id(element_id),
+            elementId=element_id,
+            type="RISK_FACTOR_FOR",
+            source=safe_element_id(source),
+            target=safe_element_id(target),
+            sourceElementId=source,
+            targetElementId=target,
+        )
+
+    class _Client:
+        def paths_for_factors(self, factors):
+            return [
+                _segment(factor="Smoking", condition="Fracture"),
+                _segment(factor="Osteoporosis", condition="Fracture"),
+                _segment(factor="Unasked neighbor", condition="Fracture"),
+            ]
+
+        def build_subgraph(self, segments):
+            return (
+                [
+                    _node("factor:Smoking", "Factor", "Smoking"),
+                    _node("factor:Osteoporosis", "Factor", "Osteoporosis"),
+                    _node("factor:Unasked neighbor", "Factor", "Unasked neighbor"),
+                    _node("condition:Fracture", "Condition", "Fracture"),
+                ],
+                [
+                    _edge("rel:Smoking:Fracture", "factor:Smoking", "condition:Fracture"),
+                    _edge(
+                        "rel:Osteoporosis:Fracture",
+                        "factor:Osteoporosis",
+                        "condition:Fracture",
+                    ),
+                    _edge(
+                        "rel:Unasked neighbor:Fracture",
+                        "factor:Unasked neighbor",
+                        "condition:Fracture",
+                    ),
+                ],
+            )
+
+    monkeypatch.setattr(
+        "app.services.graphrag.local_graph.get_graph_client",
+        lambda: _Client(),
+    )
+    trace = build_agent_provenance_trace(
+        checklist=[],
+        used_factors=["Smoking", "Osteoporosis", "Unasked neighbor"],
+        used_conditions=["Fracture"],
+        factors_by_condition={
+            "Fracture": ("Smoking", "Osteoporosis", "Unasked neighbor")
+        },
+        title="polarity",
+        factor_states={"Smoking": "affirmed", "Osteoporosis": "denied"},
+    )
+    by_name = {node.name: node for node in trace.nodes}
+    assert by_name["Smoking"].properties["polarity"] == "affirmed"
+    assert by_name["Osteoporosis"].properties["polarity"] == "denied"
+    assert by_name["Unasked neighbor"].properties["polarity"] == "unknown"
+    assert "polarity" not in (by_name["Fracture"].properties or {})
+    fracture = next(item for item in trace.condition_traversals if item.condition == "Fracture")
+    sliced = {node.name: node for node in fracture.nodes}
+    assert sliced["Smoking"].properties["polarity"] == "affirmed"
+    assert sliced["Osteoporosis"].properties["polarity"] == "denied"
+    assert sliced["Unasked neighbor"].properties["polarity"] == "unknown"

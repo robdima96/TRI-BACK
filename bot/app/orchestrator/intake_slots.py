@@ -19,6 +19,11 @@ _SYMPTOM_SLOT_ORDER: tuple[SlotName, ...] = (
     "palliative",
     "symptom_duration",
 )
+ALL_FLOOR_SLOTS: tuple[SlotName, ...] = (
+    "symptom_anchor",
+    *_SESSION_ORDER,
+    *_SYMPTOM_SLOT_ORDER,
+)
 
 
 def question_template(
@@ -30,7 +35,7 @@ def question_template(
         return "How old are you in years?"
     if slot == "sex":
         return (
-            "What biologicalsex were you assigned at birth "
+            "What biological sex were you assigned at birth "
             "(male or female)?"
         )
     if slot == "comorbidities":
@@ -79,6 +84,50 @@ def slot_intake_brief(slot: SlotName, *, display_name: str = "your symptom") -> 
     if slot == "palliative":
         return f"what helps {display_name} feel better"
     return "their symptoms"
+
+
+def floor_slot_definition(
+    slot: SlotName,
+    *,
+    display_name: str = "this symptom",
+) -> str:
+    """Short definition of a floor slot for the intake enricher open-slot card."""
+    if slot == "age":
+        return "patient's age in years (about 1–120); N/A means unknown or declined."
+    if slot == "sex":
+        return "patient's biological sex or gender identity; N/A means unknown or declined."
+    if slot == "comorbidities":
+        return (
+            "other ongoing health conditions (for example diabetes, arthritis, or prior cancer); "
+            "N/A means none or unknown."
+        )
+    if slot == "symptom_anchor":
+        return "main symptom or body area of concern right now."
+    if slot == "symptom_duration":
+        return f"how long the patient has had {display_name}; N/A means unknown."
+    if slot == "symptom_severity":
+        return (
+            f"how severe {display_name} is (for example 0–10 scale or mild/moderate/severe); "
+            "N/A means unknown."
+        )
+    if slot == "symptom_quality":
+        return (
+            f"sensory character of {display_name} (sharp, dull, aching, burning, throbbing, "
+            "stabbing, cramping, etc. — not severity or time-of-day course); "
+            "N/A means unknown."
+        )
+    if slot == "provocative":
+        return (
+            f"what makes {display_name} worse or when it flares up (activities, movements, "
+            "positions, or time of day); N/A means nothing makes it worse."
+        )
+    if slot == "palliative":
+        return (
+            f"what makes {display_name} better, eases it, or when it improves (rest, "
+            "movement, heat/medication, or easing over the day); "
+            "N/A means nothing makes it better."
+        )
+    return "symptom detail."
 
 
 def _first_missing_for_symptom(

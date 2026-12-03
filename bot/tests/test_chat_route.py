@@ -66,3 +66,41 @@ def test_chat_endpoint_rejects_blank_session_id():
         json={"session_id": "   ", "message": "hello"},
     )
     assert response.status_code == 400
+
+
+def test_lifespan_caches_probe_graph_for_chat_while_ready_probes_live(monkeypatch):
+    import app.main as main_mod
+    import app.readiness as readiness_mod
+
+    monkeypatch.setattr("app.services.warmup.warmup_runtime", lambda: None)
+    calls = {"startup_or_chat": 0, "ready": 0}
+
+    def counted_main_probe():
+        calls["startup_or_chat"] += 1
+        return True, "ok (cached)"
+
+    def counted_ready_probe():
+        calls["ready"] += 1
+        return True, "ok (live)"
+
+    monkeypatch.setattr(main_mod, "_default_probe_graph", counted_main_probe)
+    monkeypatch.setattr(main_mod, "probe_graph", counted_main_probe)
+    monkeypatch.setattr(readiness_mod, "probe_graph", counted_ready_probe)
+
+    with TestClient(app) as scoped_client:
+        assert calls["startup_or_chat"] == 1
+        r1 = scoped_client.post(
+            "/api/v1/chat",
+            json={"session_id": "s-cache-1", "message": "I have low back pain."},
+        )
+        r2 = scoped_client.post(
+            "/api/v1/chat",
+            json={"session_id": "s-cache-2", "message": "I have low back pain."},
+        )
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert calls["startup_or_chat"] == 1
+
+        scoped_client.get("/ready")
+        scoped_client.get("/ready")
+        assert calls["ready"] == 2

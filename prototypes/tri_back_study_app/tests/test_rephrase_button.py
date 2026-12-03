@@ -43,6 +43,41 @@ def test_chat_state_has_rephrase_handler():
     assert hasattr(ChatState, "rephrase_message")
 
 
+def test_rephrase_false_leaves_button_available():
+    from tri_back_study_app.adapters.base import ChatTurnResult
+    from tri_back_study_app.state.chat_state import apply_rephrase_result
+
+    msg = empty_message(
+        message_id="msg_000",
+        role="assistant",
+        content="How old are you?",
+        timestamp="",
+        question_mode=True,
+    )
+    result = ChatTurnResult(
+        session_id="admin_1",
+        response="How old are you?",
+        question_mode=True,
+        rephrased=False,
+    )
+    updated = apply_rephrase_result(
+        [msg],
+        "msg_000",
+        response=result.response,
+        rephrased=result.rephrased,
+    )
+    assert updated[0]["content"] == "How old are you?"
+    assert updated[0]["question_mode"] is True
+    assert updated[0]["rephrased"] is False
+    import tri_back_study_app.state.chat_state as chat_state_mod
+
+    handler = inspect.getsource(chat_state_mod)
+    assert "rephrased=result.rephrased" in handler
+    assert 'self.error = ""' in handler
+    row = inspect.getsource(feedback_mod.feedback_row)
+    assert "disabled=rx.cond(rephrased" in row
+
+
 def test_rephrase_http_error_is_api_detail_without_url():
     resp = MagicMock()
     resp.status_code = 404

@@ -1,4 +1,4 @@
-"""Generator backend selection and routing."""
+"""Generator backend selection, transport, and output hygiene."""
 
 from unittest.mock import MagicMock, patch
 
@@ -8,12 +8,13 @@ from app.config import settings
 from app.services.generator import (
     DISPOSITION_THINKING_LEVEL,
     GENERATOR_SYSTEM_FAILURE_TEXT,
-    _generator_unavailable_stub,
+    _SYSTEM_INSTRUCTION,
+    extract_answer_text,
     generate_from_messages,
-    generate_response,
-    generate_response_result,
     generator_model_configured,
     generator_status_detail,
+    is_generator_system_failure,
+    looks_like_instruction_echo,
 )
 from app.services.generator_backends import (
     DEFAULT_THINKING_LEVEL,
@@ -25,7 +26,6 @@ from app.services.generator_backends import (
     vertex_location_is_regional,
     vertex_location_problem,
 )
-from app.schemas import Evidence
 
 
 @pytest.fixture
@@ -102,56 +102,43 @@ def test_generate_from_messages_rejects_unknown_backend(monkeypatch: pytest.Monk
         )
 
 
-def test_generator_unavailable_stub_is_non_clinical_system_failure():
-    from app.services.generator import GENERATOR_SYSTEM_FAILURE_TEXT
+def test_generator_system_failure_copy_is_non_clinical():
+    assert is_generator_system_failure(GENERATOR_SYSTEM_FAILURE_TEXT) is True
+    assert is_generator_system_failure("Please go to urgent care.") is False
+    assert "emergency department" not in GENERATOR_SYSTEM_FAILURE_TEXT.lower()
+    assert "[source:" not in GENERATOR_SYSTEM_FAILURE_TEXT
+    assert DISPOSITION_THINKING_LEVEL == "MINIMAL"
 
-    evidence = [
-        Evidence(source="title: Example paper", snippet="snippet", score=0.9),
-    ]
-    text = _generator_unavailable_stub(
-        "pain is 7/10",
-        evidence,
-        [{"role": "user", "content": "hello"}],
+
+@patch("app.services.generator_backends.generate_vertex")
+def test_generate_from_messages_prepends_shared_system_instruction(
+    mock_vertex, vertex_settings
+):
+    mock_vertex.return_value = "ok"
+    generate_from_messages(
+        [
+            {"role": "system", "content": "Caller task rules."},
+            {"role": "user", "content": "hello"},
+        ]
     )
-    assert text == GENERATOR_SYSTEM_FAILURE_TEXT
-    assert "emergency department" not in text.lower()
-    assert "[source:" not in text
-    assert "Query summary" not in text
-    assert "prior turns" not in text
-    assert "generator unavailable" not in text
+    sent = mock_vertex.call_args.args[0]
+    assert sent[0]["role"] == "system"
+    assert sent[0]["content"] == _SYSTEM_INSTRUCTION
+    assert "knowledge graph" in sent[0]["content"]
+    assert "<thinking>" not in sent[0]["content"]
+    assert "Write only the patient-facing recommendation" not in sent[0]["content"]
+    assert "only when the task asks for a disposition" in sent[0]["content"]
+    assert "same-day appointment" in sent[0]["content"]
+    assert sent[1] == {"role": "system", "content": "Caller task rules."}
+    assert sent[2] == {"role": "user", "content": "hello"}
 
-
-def test_build_messages_includes_disposition_brief():
-    from app.services.generator import _build_messages_for_chat
-
-    brief = {
-        "authoritative_summary": "Graph rank #1 is Fracture.",
-        "primary_condition": "Fracture",
-        "primary_score": 8.5,
-        "minimum_triage_level": "urgent_care",
-        "insufficient_evidence": False,
-        "ranked_conditions": [{"condition": "Fracture", "score": 8.5}],
-        "matched_factors": ["Recent trauma"],
-        "evidence_factors": [],
-    }
-    messages = _build_messages_for_chat(
-        "What should I do?",
-        [{"source": "paper", "snippet": "seek care"}],
-        None,
-        disposition_brief=brief,
-    )
-    assert messages[0]["role"] == "system"
-    assert "<thinking>" not in messages[0]["content"]
-    user_content = messages[-1]["content"]
-    assert "Graph disposition brief (AUTHORITATIVE" in user_content
-    assert "Primary condition: Fracture" in user_content
-    assert "Evidence:" in user_content
-    assert "<thinking>" not in user_content
+    generate_from_messages(sent)
+    again = mock_vertex.call_args.args[0]
+    assert again[0]["content"] == _SYSTEM_INSTRUCTION
+    assert again[1]["content"] != _SYSTEM_INSTRUCTION
 
 
 def test_extract_answer_text_unclosed_answer_and_echo_guard():
-    from app.services.generator import extract_answer_text, looks_like_instruction_echo
-
     leaked = (
         "`.\n2.  **Accuracy:** Strictly follow the `graph disposition brief`.\n"
         "</thinking>\n<answer>\nPlease go to the emergency department now."
@@ -312,15 +299,6 @@ def test_generate_vertex_thinking_config_and_no_temperature(vertex_settings, mon
     assert "top_p" not in captured["config"]
     assert captured["config"]["max_output_tokens"] == 64
     assert captured["config"]["system_instruction"] == "sys"
-
-
-@patch("app.services.generator.generate_from_messages")
-def test_generate_response_requests_minimal_thinking(mock_gen, vertex_settings):
-    mock_gen.return_value = "Please go to urgent care."
-    text = generate_response("back pain", [])
-    assert text == "Please go to urgent care."
-    assert mock_gen.call_args.kwargs["thinking_level"] == DISPOSITION_THINKING_LEVEL
-    assert DISPOSITION_THINKING_LEVEL == "MINIMAL"
 
 
 def test_vertex_location_rejects_cloud_run_regions():
@@ -528,43 +506,3 @@ def test_generate_vertex_does_not_retry_404(vertex_settings, monkeypatch):
             max_new_tokens=64,
             thinking_level="MINIMAL",
         )
-
-
-@patch("app.services.generator.generate_from_messages")
-def test_generate_response_result_kinds(mock_gen, vertex_settings):
-    mock_gen.return_value = "Please go to urgent care."
-    text, kind = generate_response_result("back pain", [])
-    assert text == "Please go to urgent care."
-    assert kind is None
-
-    mock_gen.return_value = ""
-    text, kind = generate_response_result("back pain", [])
-    assert text == GENERATOR_SYSTEM_FAILURE_TEXT
-    assert kind == "empty"
-
-    mock_gen.return_value = (
-        "Strictly follow the graph disposition brief. **Accuracy** is required."
-    )
-    text, kind = generate_response_result("back pain", [])
-    assert text == GENERATOR_SYSTEM_FAILURE_TEXT
-    assert kind == "echo"
-
-    mock_gen.side_effect = GenerationEmptyError(
-        "generation_empty: finish_reason=unknown"
-    )
-    text, kind = generate_response_result("back pain", [])
-    assert text == GENERATOR_SYSTEM_FAILURE_TEXT
-    assert kind == "empty"
-
-    mock_gen.side_effect = RuntimeError("404 NOT_FOUND")
-    text, kind = generate_response_result("back pain", [])
-    assert text == GENERATOR_SYSTEM_FAILURE_TEXT
-    assert kind == "error"
-
-
-def test_generate_response_result_not_configured(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(settings, "generator_backend", "vertex")
-    monkeypatch.setattr(settings, "vertex_project_id", None)
-    text, kind = generate_response_result("back pain", [])
-    assert text == GENERATOR_SYSTEM_FAILURE_TEXT
-    assert kind == "not_configured"

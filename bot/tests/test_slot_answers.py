@@ -1,13 +1,12 @@
 """Deterministic credit for direct answers to the asked intake slot."""
 
 from app.orchestrator.coverage import evaluate_checklist_coverage
-from app.orchestrator.question_planner import plan_next_question
 from app.orchestrator.slot_answers import (
-    close_provocative_if_severity_severe,
     credit_asked_slot_answer,
     credit_volunteered_slots,
 )
 from app.orchestrator.checklist import merge_checklist_items
+from app.services.agentic_graph_rag.route_supervisor import supervise_commit
 
 
 def test_credits_bare_exercise_after_palliative_ask():
@@ -150,8 +149,9 @@ def test_empty_dont_know_fills_comorbidities_as_na():
     report, _, ack = evaluate_checklist_coverage(checklist=checklist)
     assert ack is True
     assert "comorbidities" not in {m["slot"] for m in report["missing_slots"]}
-    planned = plan_next_question(
-        report, risk_hits=[], questions_asked=1, comorbidities_acknowledged=ack
+    planned = supervise_commit(
+        {"coverage": report, "questions_asked": 1, "comorbidities_acknowledged": ack},
+        {"question_mode": False},
     )
     assert planned.slot != "comorbidities"
 
@@ -232,8 +232,9 @@ def test_volunteered_60m_does_not_reask_sex():
     missing = {m["slot"] for m in report["missing_slots"]}
     assert "age" not in missing
     assert "sex" not in missing
-    planned = plan_next_question(
-        report, risk_hits=[], questions_asked=1, comorbidities_acknowledged=False
+    planned = supervise_commit(
+        {"coverage": report, "questions_asked": 1, "comorbidities_acknowledged": False},
+        {"question_mode": False},
     )
     assert planned.slot != "sex"
 
@@ -255,57 +256,16 @@ def _symptom_with_severity(text: str) -> list[dict[str, str]]:
     ]
 
 
-def test_severe_numeric_closes_provocative_as_na():
-    for rating in ("7/10", "10/10"):
-        closed = close_provocative_if_severity_severe(_symptom_with_severity(rating))
-        provoc = [r for r in closed if r.get("label") == "provocative"]
-        assert len(provoc) == 1
-        assert provoc[0]["text"] == "N/A"
-        assert provoc[0]["source"] == "rule"
+def test_severe_severity_does_not_auto_close_provocative():
+    """Severity alone must not synthesize provocative='N/A' (e.g. 'severe in the morning')."""
+    for rating in ("7/10", "10/10", "severe"):
+        checklist = _symptom_with_severity(rating)
         report, _, _ = evaluate_checklist_coverage(
-            checklist=closed,
+            checklist=checklist,
             comorbidities_acknowledged=True,
         )
         missing = {m["slot"] for m in report["missing_slots"]}
-        assert "provocative" not in missing
-        planned = plan_next_question(
-            report, risk_hits=[], questions_asked=1, comorbidities_acknowledged=True
-        )
-        assert planned.slot != "provocative"
-
-
-def test_severe_word_closes_provocative_as_na():
-    closed = close_provocative_if_severity_severe(_symptom_with_severity("severe"))
-    provoc = [r for r in closed if r.get("label") == "provocative"]
-    assert len(provoc) == 1
-    assert provoc[0]["text"] == "N/A"
-    report, _, _ = evaluate_checklist_coverage(
-        checklist=closed,
-        comorbidities_acknowledged=True,
-    )
-    missing = {m["slot"] for m in report["missing_slots"]}
-    assert "provocative" not in missing
-
-
-def test_mild_or_six_does_not_close_provocative():
-    for rating in ("6/10", "mild"):
-        closed = close_provocative_if_severity_severe(_symptom_with_severity(rating))
-        assert not any(r.get("label") == "provocative" for r in closed)
-
-
-def test_existing_provocative_kept_when_severity_severe():
-    checklist = _symptom_with_severity("8/10") + [
-        {
-            "text": "worse when sitting",
-            "kind": "provocative",
-            "source": "pattern",
-            "label": "provocative",
-        },
-    ]
-    closed = close_provocative_if_severity_severe(checklist)
-    provoc = [r for r in closed if r.get("label") == "provocative"]
-    assert len(provoc) == 1
-    assert provoc[0]["text"] == "worse when sitting"
+        assert "provocative" in missing
 
 
 def test_drop_this_turn_age_row_leaves_prior_rows():

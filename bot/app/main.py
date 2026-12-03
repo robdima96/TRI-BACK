@@ -5,21 +5,30 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from langchain_core.messages import HumanMessage
 
+from typing import Any
+
 from app.config import settings
 from app.config import validate_retrieval_paths
-from app.readiness import probe_graph, readiness_payload
+from app.readiness import probe_graph as _default_probe_graph, readiness_payload
 from app.orchestrator.checkpointing import close_checkpointer, get_checkpointer
 from app.orchestrator.graph import build_chat_graph
 from app.orchestrator.messages import transcript_from_messages, user_message_count
 from app.schemas import ChatRequest, ChatResponse, RephraseRequest, RephraseResponse
+from app.services.generator_backends import (
+    add_usage,
+    begin_turn_usage,
+    current_turn_usage,
+    end_turn_usage,
+)
 from app.session_enrichment import (
     build_disposition_record,
     build_intake_record,
     build_orchestrator_snapshot,
     exposed_chat_graph_fields,
     hide_participant_graphs,
+    is_disposition_turn,
 )
-from app.session_store import save_session
+from app.session_store import load_session, save_session
 from app.orchestrator.session_resume import maybe_resume_from_session
 from app.services.public_host.api_auth import (
     enforce_chat_rate_limit,
@@ -28,6 +37,56 @@ from app.services.public_host.api_auth import (
 
 _log = logging.getLogger(__name__)
 _CHAT_FAILURE_DETAIL_MAX = 400
+probe_graph = _default_probe_graph
+_cached_graph_probe: tuple[bool, str] | None = None
+_cached_graph_probe_fn: Any = None
+
+
+def chat_outcome_fields(state: dict[str, Any], usage: dict[str, int] | None) -> dict[str, Any]:
+    """Labels from the disposition brief, plus the session token total.
+
+    Question turns keep the labels empty. ``usage`` is still returned so the
+    tokens from that call stay on the running total.
+    """
+    primary = ""
+    triage = ""
+    graph_floor = ""
+    agent_triage = ""
+    triage_escalated = False
+    agent_triage_reason = ""
+    if is_disposition_turn(state):
+        brief = state.get("disposition_brief")
+        if isinstance(brief, dict):
+            primary = str(brief.get("primary_condition") or "")
+            triage = str(brief.get("minimum_triage_level") or "")
+            graph_floor = str(brief.get("graph_minimum_triage_level") or "")
+            raw_agent = brief.get("agent_triage_level")
+            agent_triage = "" if raw_agent is None else str(raw_agent)
+            triage_escalated = bool(brief.get("triage_escalated_by_agent"))
+            agent_triage_reason = str(brief.get("agent_triage_reason") or "")
+    question_reason = str(state.get("question_reason") or "")
+    return {
+        "primary_condition": primary,
+        "triage_level": triage,
+        "graph_minimum_triage_level": graph_floor,
+        "agent_triage_level": agent_triage,
+        "triage_escalated_by_agent": triage_escalated,
+        "agent_triage_reason": agent_triage_reason,
+        "question_reason": question_reason,
+        "usage": usage,
+    }
+
+
+def _session_usage(session_id: str) -> dict[str, Any] | None:
+    try:
+        existing = load_session(session_id)
+    except Exception:
+        _log.exception("chat usage load failed session=%s", session_id)
+        return None
+    if not isinstance(existing, dict):
+        return None
+    stored = existing.get("api_usage")
+    return stored if isinstance(stored, dict) else None
 
 
 def _chat_failure_detail(message: str) -> str:
@@ -37,16 +96,35 @@ def _chat_failure_detail(message: str) -> str:
     return text[: _CHAT_FAILURE_DETAIL_MAX - 3].rstrip() + "..."
 
 
+def _chat_graph_ready() -> tuple[bool, str]:
+    """Return startup-cached graph readiness, respecting test monkeypatches."""
+    global _cached_graph_probe, _cached_graph_probe_fn
+    if _cached_graph_probe is not None and _cached_graph_probe_fn is probe_graph:
+        return _cached_graph_probe
+    result = probe_graph()
+    if probe_graph is _default_probe_graph:
+        _cached_graph_probe = result
+        _cached_graph_probe_fn = probe_graph
+    return result
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _cached_graph_probe, _cached_graph_probe_fn
     validate_retrieval_paths()
     # Pay GliNER / optional embedding / Vertex handshake cost at process start
     # so the first real chat turn is not a 20–40s cold start.
     from app.services.warmup import warmup_runtime
 
     warmup_runtime()
-    yield
-    close_checkpointer()
+    _cached_graph_probe = probe_graph()
+    _cached_graph_probe_fn = probe_graph
+    try:
+        yield
+    finally:
+        _cached_graph_probe = None
+        _cached_graph_probe_fn = None
+        close_checkpointer()
 
 # Create FastAPI instance
 # build the chat graph and get the SQLite checkpointer
@@ -80,7 +158,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
 
     sid = req.session_id.strip()
     enforce_chat_rate_limit(request, sid)
-    graph_ok, graph_detail = probe_graph()
+    graph_ok, graph_detail = _chat_graph_ready()
     if not graph_ok:
         _log.error("chat refused session=%s graph not ready: %s", sid, graph_detail)
         raise HTTPException(
@@ -89,6 +167,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         )
 
     config = {"configurable": {"thread_id": sid}} # LangGraph thread_id maps to chat session_id
+    begin_turn_usage()
     try:
         maybe_resume_from_session(chat_graph, config, sid)
         state = chat_graph.invoke( # invoke the chat graph with the session_id and the user message
@@ -97,12 +176,16 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
                 "session_id": req.session_id,
                 "messages": [HumanMessage(content=req.message)],
                 "requested_triage_profile_id": (req.triage_profile_id or "").strip(),
+                "requested_disposition_mode": (req.disposition_mode or "").strip(),
+                "requested_bundle_red_flag_neighbourhoods": req.bundle_red_flag_neighbourhoods,
             },
             config,
         )
     except HTTPException:
+        end_turn_usage()
         raise
     except Exception as exc:
+        end_turn_usage()
         _log.exception("chat failed session=%s", sid)
         raise HTTPException(
             status_code=503,
@@ -129,6 +212,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         "extraction_history": extraction_history,
         "orchestrator": orchestrator,
         "factor_states": dict(state.get("factor_states") or {}),
+        "checklist_notes": state.get("checklist_notes") or "",
         "session_phase": state.get("session_phase") or "intake",
         "triage_profile_id": state.get("triage_profile_id") or "low_back",
         "generator_backend": settings.generator_backend,
@@ -138,6 +222,10 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         save_kwargs["disposition"] = disposition
     if intake is not None:
         save_kwargs["intake"] = intake
+    usage = add_usage(_session_usage(sid), current_turn_usage())
+    end_turn_usage()
+    if usage is not None:
+        save_kwargs["api_usage"] = usage
     try:
         save_session(sid, **save_kwargs)
     except Exception as exc:
@@ -157,6 +245,8 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         question_mode=bool(state.get("question_mode")),
         questions_asked=int(state.get("questions_asked", 0)),
         coverage_ready=bool(coverage.get("ready_for_disposition")),
+        disposition_turn=is_disposition_turn(state),
+        closing_prompt=bool(state.get("closing_prompt")),
         graph_traversal=graph_trace,
         intake_traversal=intake_trace,
         matched_factors=[] if hide_graphs else list(state.get("matched_factors") or []),
@@ -166,6 +256,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         clinical_checklist=list(state.get("clinical_checklist") or []),
         extraction_history=extraction_history,
         turn_extraction=turn_extraction,
+        **chat_outcome_fields(state, usage),
     )
 
 
@@ -193,6 +284,15 @@ def rephrase(req: RephraseRequest, request: Request) -> RephraseResponse:
         raise HTTPException(status_code=409, detail="message already rephrased")
     if outcome.status == "not_question":
         raise HTTPException(status_code=400, detail="only intake questions can be rephrased")
+    if outcome.status == "rejected":
+        return RephraseResponse(
+            session_id=sid,
+            message_id=req.message_id.strip(),
+            response=outcome.response,
+            questions_asked=outcome.questions_asked,
+            question_mode=outcome.question_mode,
+            rephrased=False,
+        )
     if outcome.status != "ok":
         raise HTTPException(status_code=503, detail="rephrase unavailable")
     return RephraseResponse(

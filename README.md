@@ -8,7 +8,7 @@ Three apps in one project:
 |-----|--------|------|
 | **Bot backend** | [`bot/`](bot/) | FastAPI + LangGraph chatbot API |
 | **Study prototype** | [`prototypes/tri_back_study_app/`](prototypes/tri_back_study_app/) | Reflex UI (login, chat, admin) |
-| **Session lab** | [`Testing/`](Testing/) | Local browser for session JSON |
+| **Session lab** | [`Evaluation/`](Evaluation/) | Local browser for session JSON |
 
 Each app has a **`readme.txt`** with local run details. Environment variables use the `TRI_BACK_*` prefix.
 
@@ -20,7 +20,7 @@ Each app has a **`readme.txt`** with local run details. Environment variables us
 4. Start the **study prototype** (see `prototypes/tri_back_study_app/readme.txt`) — UI **3000**.
 5. Open http://localhost:3000 and sign in on the **Admin** tab (username `admin`, password from your `.env`).
 
-The study app creates an empty local database on first start. Optional: **Session lab** on port **8765** (`Testing/readme.txt`).
+The study app creates an empty local database on first start. Optional: **Session lab** on port **8765** (`Evaluation/readme.txt`).
 
 ## License
 

@@ -5,15 +5,14 @@ from dataclasses import replace
 from app.orchestrator.coverage import evaluate_checklist_coverage
 from app.orchestrator.intake_slots import question_template
 from app.orchestrator.nodes import ingest_input_node
-from app.orchestrator.question_planner import plan_next_question
 from app.services.agentic_graph_rag.ontology import load_ontology
+from app.services.agentic_graph_rag.route_supervisor import supervise_commit
 from app.services.graphrag.local_graph import get_graph_client
 from app.services.graphrag.neo4j_config import (
     DEFAULT_CSV_PATH,
     DEFAULT_FACTORS_PATH,
     DEFAULT_INVENTORY_PATH,
 )
-from app.services.intake_enricher import _next_intake_slot_rules
 from app.triage_profiles import (
     DEFAULT_PROFILE_ID,
     LOW_BACK_INTRO_MESSAGE,
@@ -115,18 +114,18 @@ def test_seeded_planner_skips_symptom_anchor():
         checklist=state["clinical_checklist"],
         preferred_body_parts=get_triage_profile().preferred_body_parts,
     )
-    planned = plan_next_question(
-        report,
-        risk_hits=[],
-        questions_asked=0,
-        comorbidities_acknowledged=False,
-        profile=get_triage_profile(),
+    planned = supervise_commit(
+        {
+            "coverage": report,
+            "questions_asked": 0,
+            "comorbidities_acknowledged": False,
+            "triage_profile_id": get_triage_profile().id,
+        },
+        {"question_mode": False},
     )
     assert planned.question_mode is True
     assert planned.slot != "symptom_anchor"
-    assert planned.question_reason is None or "rank:t0:symptom_anchor" not in (
-        planned.question_reason or ""
-    )
+    assert "rank:t0:symptom_anchor" not in planned.question_reason
     assert planned.slot == "age"
 
 
@@ -140,18 +139,20 @@ def test_quality_template_uses_low_back_pain_display_name():
         checklist=checklist,
         comorbidities_acknowledged=True,
     )
-    planned = plan_next_question(
-        report,
-        risk_hits=[],
-        questions_asked=3,
-        comorbidities_acknowledged=True,
-        profile=get_triage_profile(),
+    planned = supervise_commit(
+        {
+            "coverage": report,
+            "questions_asked": 3,
+            "comorbidities_acknowledged": True,
+            "triage_profile_id": get_triage_profile().id,
+        },
+        {"question_mode": False},
     )
     assert planned.slot == "symptom_quality"
-    assert planned.next_question == question_template(
+    assert planned.planned_text == question_template(
         "symptom_quality", display_name="low back pain"
     )
-    assert "low back pain" in (planned.next_question or "")
+    assert "low back pain" in planned.planned_text
 
 
 def test_pack_helpers_thread_profile_paths():
@@ -165,13 +166,3 @@ def test_pack_helpers_thread_profile_paths():
     assert ont is via_paths
     client = graph_client_for_profile(profile)
     assert client is get_graph_client(csv_path=profile.graph_csv)
-
-
-def test_enricher_hint_skips_anchor_when_complaint_is_assumed():
-    rules = _next_intake_slot_rules(get_triage_profile())
-    assert "already assumed" in rules
-    assert "symptom_anchor →" not in rules
-    assert "low back pain" in rules
-    bare = replace(get_triage_profile(), symptom_text="")
-    fallback = _next_intake_slot_rules(bare)
-    assert "symptom_anchor →" in fallback

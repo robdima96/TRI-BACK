@@ -114,6 +114,8 @@ class ConditionRisk(BaseModel):
     condition: str
     risk_score: float = Field(ge=0.0)
     path_count: int = Field(ge=0, default=0)
+    # Bayesian posterior in [0, 1]. Heuristic and agentic traces leave this null.
+    posterior: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class ConditionTraversal(BaseModel):
@@ -124,6 +126,9 @@ class ConditionTraversal(BaseModel):
     rank: int = Field(ge=1, default=1)
     path_count: int = Field(ge=0, default=0)
     supporting_factors: list[str] = Field(default_factory=list)
+    # Unique affirmed factors on scoring edges, and the subset with is_specific.
+    scoring_factors: list[str] = Field(default_factory=list)
+    specific_factors: list[str] = Field(default_factory=list)
     steps: list[TraversalStep] = Field(default_factory=list)
     highlight: GraphHighlight = Field(default_factory=GraphHighlight)
     nodes: list[GraphNode] = Field(default_factory=list)
@@ -141,6 +146,9 @@ class GraphTraversalTrace(BaseModel):
     matched_factors: list[str] = Field(default_factory=list)
     unmatched_items: list[ChecklistItemDump] = Field(default_factory=list)
     candidate_conditions: list[str] = Field(default_factory=list)
+    # The condition the disposition agent concluded. Empty when the trace is
+    # a walk or a heuristic rank rather than that conclusion.
+    concluded_condition: str = ""
     condition_risks: list[ConditionRisk] = Field(default_factory=list)
     condition_traversals: list[ConditionTraversal] = Field(default_factory=list)
     shared_steps: list[TraversalStep] = Field(default_factory=list)
@@ -166,6 +174,8 @@ class GraphTraversalTrace(BaseModel):
                     "rank": traversal.rank,
                     "pathCount": traversal.path_count,
                     "supportingFactors": traversal.supporting_factors,
+                    "scoringFactors": traversal.scoring_factors,
+                    "specificFactors": traversal.specific_factors,
                     "steps": [step.model_dump() for step in traversal.steps],
                     "highlight": {
                         "nodeIds": traversal.highlight.node_ids,

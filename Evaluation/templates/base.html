@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{% block title %}TRI-BACK Session Lab{% endblock %}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/app.css?v=suite" />
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <div class="shell">
+    <nav class="mode-switch">
+      <a href="/" class="{{ 'on' if request.url.path == '/' or request.url.path.startswith('/session') else '' }}">Sessions</a>
+      <a href="/chat" class="{{ 'on' if request.url.path.startswith('/chat') else '' }}">Manual chat</a>
+      <a href="/runs" class="{{ 'on' if request.url.path.startswith('/runs') else '' }}">Patient dialogues</a>
+    </nav>
+    {% block body %}{% endblock %}
+  </div>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

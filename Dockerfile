@@ -16,9 +16,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TRI_BACK_LOAD_RAG=0 \
     TRI_BACK_GENERATOR_BACKEND=vertex \
     TRI_BACK_GLINER_MODEL_DIR=/mnt/tri-back/models/gliner \
-    TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v4/red_flags_edges_v4_2026.9.10.csv \
-    TRI_BACK_GRAPH_FACTORS=/mnt/tri-back/graph/v4/red_flags_factors_v4_2026.9.10.csv \
-    TRI_BACK_GRAPH_INVENTORY=/mnt/tri-back/graph/v4/red_flags_inventory_v4_2026.9.10.json \
+    TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v5/red_flags_edges_v5_2026.12.2.csv \
+    TRI_BACK_GRAPH_FACTORS=/mnt/tri-back/graph/v5/red_flags_factors_v5_2026.12.2.csv \
+    TRI_BACK_GRAPH_INVENTORY=/mnt/tri-back/graph/v5/red_flags_inventory_v5_2026.12.2.json \
     TRI_BACK_SESSION_STORE_DIR=/mnt/tri-back/sessions \
     TRI_BACK_CHECKPOINT_SQLITE=/tmp/langgraph_checkpoints.sqlite
 

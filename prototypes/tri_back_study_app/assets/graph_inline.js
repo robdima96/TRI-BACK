@@ -16,12 +16,12 @@
     const nodeSet = new Set(nodeIds || []);
     const edgeSet = new Set(edgeIds || []);
     cy.nodes().forEach((node) => {
-      node.data("highlighted", nodeSet.has(node.id()));
-      node.data("active", false);
+      node.data("highlighted", nodeSet.has(node.id()) ? "yes" : "no");
+      node.data("active", "no");
     });
     cy.edges().forEach((edge) => {
-      edge.data("highlighted", edgeSet.has(edge.id()));
-      edge.data("active", false);
+      edge.data("highlighted", edgeSet.has(edge.id()) ? "yes" : "no");
+      edge.data("active", "no");
     });
   }
 
@@ -30,10 +30,10 @@
     const nodeSet = new Set(step.nodeIds || []);
     const edgeSet = new Set(step.edgeIds || []);
     cy.nodes().forEach((node) => {
-      node.data("active", nodeSet.has(node.id()));
+      node.data("active", nodeSet.has(node.id()) ? "yes" : "no");
     });
     cy.edges().forEach((edge) => {
-      edge.data("active", edgeSet.has(edge.id()));
+      edge.data("active", edgeSet.has(edge.id()) ? "yes" : "no");
     });
   }
 
@@ -48,17 +48,27 @@
       return null;
     }
     container.innerHTML = "";
-    const prepared = Cy.prepareElements(elements || []);
+    const prepared = Cy.prepareElements(elements || [], { variant: "arm3" });
     const cy = cytoscape({
       container,
       elements: prepared,
-      style: Cy.cytoscapeStyle(),
+      style: Cy.cytoscapeStyle({
+        variant: "arm3",
+        conditionFontSize: 13,
+        baseFontSize: 12,
+      }),
       minZoom: 0.2,
       maxZoom: 3,
       wheelSensitivity: 0.2,
       layout: { name: "breadthfirst", directed: true, padding: 16 },
     });
     cy.fit(undefined, 20);
+    // A wide condition (many factors into one node) otherwise shrinks until
+    // the labels cannot be read. Keep a readable zoom and let the chart pan.
+    if (cy.zoom() < 0.9) {
+      cy.zoom(0.9);
+      cy.center();
+    }
     return cy;
   }
 
@@ -217,7 +227,14 @@
       state.cy.destroy();
       state.cy = null;
     }
-    state.cy = mountGraph(state.graphEl, condition.elements);
+    const elements = condition.elements || [];
+    if (!elements.length) {
+      state.graphEl.innerHTML = "";
+      state.graphEl.classList.add("traversal-graph-empty");
+    } else {
+      state.graphEl.classList.remove("traversal-graph-empty");
+      state.cy = mountGraph(state.graphEl, elements);
+    }
     if (state.cy) {
       applyHighlight(
         state.cy,
@@ -235,7 +252,7 @@
         (condition.highlight && condition.highlight.edgeIds) || []
       );
       applyStepFocus(state.cy, step);
-      state.cy.fit(state.cy.elements().filter("[active = true]"), 30);
+      state.cy.fit(state.cy.elements().filter("[active = 'yes']"), 30);
     });
   }
 
@@ -268,7 +285,15 @@
         <div class="traversal-shared" data-view-index="${viewIdx}"></div>
         <div class="traversal-tabs" data-view-index="${viewIdx}"></div>
         <div class="traversal-body">
-          <div class="traversal-graph" data-view-index="${viewIdx}"></div>
+          <div class="traversal-graph-wrap">
+            <div class="traversal-legend">
+              <span class="legend-item"><span class="legend-swatch legend-condition"></span>this condition</span>
+              <span class="legend-item"><span class="legend-swatch legend-affirmed"></span>affirmed</span>
+              <span class="legend-item"><span class="legend-swatch legend-denied"></span>denied</span>
+              <span class="legend-item"><span class="legend-swatch legend-unasked"></span>not asked</span>
+            </div>
+            <div class="traversal-graph" data-view-index="${viewIdx}"></div>
+          </div>
           <div class="traversal-steps" data-view-index="${viewIdx}"></div>
         </div>
       </div>

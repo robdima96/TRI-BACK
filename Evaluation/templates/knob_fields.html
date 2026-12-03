@@ -1,0 +1,21 @@
+<div class="knob-grid" style="margin-top:12px">
+  <label>Backend
+    <select name="backend">
+      {% for option in ["echo", "vertex", "openai", "local"] %}
+        <option value="{{ option }}" {{ "selected" if cfg.backend == option else "" }}>{{ option }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Model <input name="model" value="{{ cfg.model }}" /></label>
+  <label>Seed <input name="seed" value="{{ cfg.seed or '' }}" /></label>
+  <label>Thinking level <input name="thinking_level" value="{{ cfg.thinking_level }}" /></label>
+  <label>Max output tokens <input name="max_output_tokens" value="{{ cfg.max_output_tokens }}" /></label>
+  <label>Max turns <input name="max_turns" value="{{ cfg.max_turns }}" /></label>
+  <label>Disposition mode
+    <select name="disposition_mode">
+      {% for option in ["deterministic", "bayesian"] %}
+        <option value="{{ option }}" {{ "selected" if cfg.disposition_mode == option else "" }}>{{ option }}</option>
+      {% endfor %}
+    </select>
+  </label>
+</div>

@@ -144,9 +144,13 @@ def _annotate_nodes(
     nodes: list[GraphNode],
     *,
     factor_states: dict[str, str] | None,
-    ask_target: str | None,
+    ask_target: str | None = None,
+    ask_targets: frozenset[str] | None = None,
     ontology: RedFlagOntology,
 ) -> list[GraphNode]:
+    targets = set(ask_targets or ())
+    if ask_target:
+        targets.add(ask_target)
     out: list[GraphNode] = []
     for node in nodes:
         props = dict(node.properties or {})
@@ -154,7 +158,7 @@ def _annotate_nodes(
             canonical = _canonical(node.name, ontology) or node.name
             polarity = _state_of(factor_states, canonical)
             spec = ontology.get_factor_question_spec(canonical)
-            is_target = bool(ask_target and canonical == ask_target)
+            is_target = canonical in targets
             if is_target and polarity == FACTOR_STATE_UNKNOWN:
                 polarity = FACTOR_STATE_UNKNOWN
             props["polarity"] = polarity
@@ -261,6 +265,7 @@ def build_intake_gap_trace(
     *,
     factor_states: dict[str, str] | None,
     asked_factor: str | None,
+    asked_factors: list[str] | tuple[str, ...] | None = None,
     question_reason: str | None,
     slot_being_asked: str | None = None,
     title: str = "Intake planner slice",
@@ -270,13 +275,24 @@ def build_intake_gap_trace(
     """Build the accumulating planner subgraph for a question turn."""
     ont = ontology or load_ontology()
     affirmed, denied = _factors_by_polarity(factor_states, ontology=ont)
-    ask_target = _canonical(asked_factor or "", ont) if asked_factor else None
-    if ask_target:
-        spec = ont.get_factor_question_spec(ask_target)
-        if spec is None or not spec.askable:
-            ask_target = None
+    raw_targets: list[str] = []
+    for item in asked_factors or ():
+        if item and str(item).strip() and str(item).strip() not in raw_targets:
+            raw_targets.append(str(item).strip())
+    if asked_factor and asked_factor.strip() not in raw_targets:
+        raw_targets.insert(0, asked_factor.strip())
+    ask_targets: list[str] = []
+    for raw in raw_targets:
+        canon = _canonical(raw, ont)
+        if not canon or canon in ask_targets:
+            continue
+        spec = ont.get_factor_question_spec(canon)
+        if spec is not None and spec.askable:
+            ask_targets.append(canon)
+    ask_target = ask_targets[0] if ask_targets else None
+    ask_target_set = frozenset(ask_targets)
 
-    seed_names = list(dict.fromkeys([*affirmed, *denied, *([ask_target] if ask_target else [])]))
+    seed_names = list(dict.fromkeys([*affirmed, *denied, *ask_targets]))
     client = get_graph_client(csv_path=graph_csv)
     segments: list[PathSegment] = []
     if seed_names:
@@ -289,6 +305,7 @@ def build_intake_gap_trace(
         all_nodes,
         factor_states=factor_states,
         ask_target=ask_target,
+        ask_targets=ask_target_set,
         ontology=ont,
     )
 
@@ -323,19 +340,20 @@ def build_intake_gap_trace(
         shared.append(step)
 
     reason = (question_reason or "").strip()
-    if ask_target:
-        step_num += 1
-        node = next((n for n in all_nodes if n.label == "Factor" and n.name == ask_target), None)
-        refs = [_node_ref("Factor", ask_target, node.elementId if node else None)]
-        step = TraversalStep(
-            step=step_num,
-            action="ask_factor",
-            factor=ask_target,
-            node_refs=refs,
-            note=reason or f"Ask factor '{ask_target}'",
-        )
-        steps.append(step)
-        shared.append(step)
+    if ask_targets:
+        for target in ask_targets:
+            step_num += 1
+            node = next((n for n in all_nodes if n.label == "Factor" and n.name == target), None)
+            refs = [_node_ref("Factor", target, node.elementId if node else None)]
+            step = TraversalStep(
+                step=step_num,
+                action="ask_factor",
+                factor=target,
+                node_refs=refs,
+                note=reason or f"Ask factor '{target}'",
+            )
+            steps.append(step)
+            shared.append(step)
     elif slot_being_asked or reason:
         step_num += 1
         step = TraversalStep(
@@ -374,7 +392,7 @@ def build_intake_gap_trace(
             {
                 s.factor
                 for s in cond_segments
-                if s.factor in set(affirmed) or s.factor == ask_target
+                if s.factor in set(affirmed) or s.factor in ask_target_set
             }
         )
         cond_nodes, cond_edges = _filter_subgraph(
@@ -431,6 +449,7 @@ def intake_trace_from_state(state: dict[str, Any]) -> GraphTraversalTrace:
     return build_intake_gap_trace(
         factor_states=state.get("factor_states"),
         asked_factor=state.get("asked_factor"),
+        asked_factors=state.get("asked_factors"),
         question_reason=state.get("question_reason"),
         slot_being_asked=state.get("slot_being_asked"),
         title=f"Intake planner: {state.get('session_id', '')}",

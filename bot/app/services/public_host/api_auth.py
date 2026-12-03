@@ -36,6 +36,18 @@ def _prune(window: deque[float], now: float, window_sec: float) -> None:
         window.popleft()
 
 
+def _prune_hit_map(
+    hits: dict[str, deque[float]],
+    now: float,
+    window_sec: float,
+) -> None:
+    for key in list(hits):
+        window = hits[key]
+        _prune(window, now, window_sec)
+        if not window:
+            del hits[key]
+
+
 def enforce_chat_rate_limit(request: Request, session_id: str) -> None:
     """Per-session and per-IP sliding windows for ``POST /api/v1/chat``."""
     limit = int(settings.chat_rate_limit)
@@ -47,15 +59,15 @@ def enforce_chat_rate_limit(request: Request, session_id: str) -> None:
     sid = (session_id or "").strip() or "_empty"
     client = request.client.host if request.client else "unknown"
 
-    sess_q = _session_hits[sid]
-    _prune(sess_q, now, window_sec)
-    if len(sess_q) >= limit:
+    _prune_hit_map(_session_hits, now, window_sec)
+    sess_q = _session_hits.get(sid)
+    if sess_q is not None and len(sess_q) >= limit:
         raise HTTPException(status_code=429, detail="Rate limit exceeded for session")
-    sess_q.append(now)
+    _session_hits[sid].append(now)
 
-    ip_q = _ip_hits[client]
-    _prune(ip_q, now, window_sec)
+    _prune_hit_map(_ip_hits, now, window_sec)
+    ip_q = _ip_hits.get(client)
     # Slightly looser IP bucket (3x session) so multi-tab admin is not blocked.
-    if len(ip_q) >= limit * 3:
+    if ip_q is not None and len(ip_q) >= limit * 3:
         raise HTTPException(status_code=429, detail="Rate limit exceeded for client")
-    ip_q.append(now)
+    _ip_hits[client].append(now)

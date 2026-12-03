@@ -8,7 +8,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from app.services.graphrag.neo4j_config import DEFAULT_INVENTORY_PATH
+from app.services.graphrag.csv_rows import load_factor_sheet
+from app.services.graphrag.neo4j_config import (
+    DEFAULT_FACTORS_PATH,
+    DEFAULT_INVENTORY_PATH,
+)
 
 _WS = re.compile(r"\s+")
 
@@ -32,7 +36,7 @@ _KIND_LABEL_FACTORS: dict[tuple[str, str], str] = {
     ("symptom_quality", "night_pain"): "Night pain",
     ("symptom_quality", "weight_loss"): "Unexplained weight loss",
     ("provocative", "weight_bearing"): "Pain weight-bearing",
-    ("palliative", "rest"): "Constant pain",
+    ("palliative", "rest"): "Pain relieved by rest",
 }
 
 # Kind-gated text aliases. Do not put these tokens in _TEXT_ALIASES — a
@@ -71,6 +75,7 @@ _TEXT_ALIASES: dict[str, str] = {
     "over 50": "Age over 50",
     "over fifty": "Age over 50",
     "iv drug": "IV drug user",
+    "iv drugs": "IV drug user",
     "immunosuppressed": "Immunosuppression",
     "immunosuppression": "Immunosuppression",
     "steroids": "Corticosteroids",
@@ -80,6 +85,12 @@ _TEXT_ALIASES: dict[str, str] = {
     "pain with movement": "Movement-related pain",
     "pain with bending": "Movement-related pain",
     "worse with movement": "Movement-related pain",
+    "worse when i move": "Movement-related pain",
+    "better when i move": "Movement-related pain",
+    "better once i get moving": "Movement-related pain",
+    "once i get moving": "Movement-related pain",
+    "changes with movement": "Movement-related pain",
+    "pain changes with movement": "Movement-related pain",
     "changes with activity": "Movement-related pain",
     "mechanical pain": "Movement-related pain",
     "pain relieved by rest": "Pain relieved by rest",
@@ -112,6 +123,11 @@ _TEXT_ALIASES: dict[str, str] = {
     "comes and goes": "Fluctuating pain",
     "waxing and waning": "Fluctuating pain",
     "varies through the day": "Fluctuating pain",
+    "fluctuates throughout the day": "Fluctuating pain",
+    "gets better throughout the day": "Fluctuating pain",
+    "better throughout the day": "Fluctuating pain",
+    "eases throughout the day": "Fluctuating pain",
+    "fades as the day progresses": "Fluctuating pain",
     "pain fluctuates": "Fluctuating pain",
     "improves with conservative care": "Improves with conservative care",
     "better with physio": "Improves with conservative care",
@@ -143,26 +159,49 @@ _TEXT_ALIASES: dict[str, str] = {
     "heavy lifting": "Heavy lifting",
     "lifting heavy": "Heavy lifting",
     "heavy loads": "Heavy lifting",
-    # Colloquial / clinical synonyms for inventory Factors that previously
-    # matched only on the canonical name. Prefer phrases over bare tokens
-    # except where GliNER often extracts a single body-part span (stomach/belly).
-    "stomach": "Abdominal pain",
-    "belly": "Abdominal pain",
-    "abdomen": "Abdominal pain",
+    # Colloquial / clinical synonyms for inventory Factors. Abdominal pain
+    # requires explicit pain/ache/discomfort/pulsation qualifiers so posture
+    # phrases ("I sleep on my stomach", "lying on my belly") do not affirm AAA.
+    "abdominal pain": "Abdominal pain",
     "stomach pain": "Abdominal pain",
     "belly pain": "Abdominal pain",
     "stomach ache": "Abdominal pain",
+    "stomachache": "Abdominal pain",
     "belly ache": "Abdominal pain",
+    "bellyache": "Abdominal pain",
+    "abdominal ache": "Abdominal pain",
     "stomach hurts": "Abdominal pain",
     "belly hurts": "Abdominal pain",
     "abdomen hurts": "Abdominal pain",
     "stomach really hurts": "Abdominal pain",
     "belly really hurts": "Abdominal pain",
+    "abdomen really hurts": "Abdominal pain",
     "pain in my stomach": "Abdominal pain",
     "pain in my belly": "Abdominal pain",
     "pain in my abdomen": "Abdominal pain",
     "pain in the stomach": "Abdominal pain",
     "pain in the belly": "Abdominal pain",
+    "pain in the abdomen": "Abdominal pain",
+    "ache in my stomach": "Abdominal pain",
+    "ache in my abdomen": "Abdominal pain",
+    "ache in my belly": "Abdominal pain",
+    "throbbing in my stomach": "Abdominal pain",
+    "throbbing in my abdomen": "Abdominal pain",
+    "throbbing in my belly": "Abdominal pain",
+    "pulsing in my stomach": "Abdominal pain",
+    "pulsing in my abdomen": "Abdominal pain",
+    "pulsing in my belly": "Abdominal pain",
+    "abdominal discomfort": "Abdominal pain",
+    "stomach discomfort": "Abdominal pain",
+    "belly discomfort": "Abdominal pain",
+    "stomach cramp": "Abdominal pain",
+    "stomach cramps": "Abdominal pain",
+    "abdominal cramp": "Abdominal pain",
+    "abdominal cramps": "Abdominal pain",
+    "groin pain": "Abdominal pain",
+    "pain in my groin": "Abdominal pain",
+    "pain in the groin": "Abdominal pain",
+    "pain going into the groin": "Abdominal pain",
     "flank pain": "Abdominal pain",
     "heavy drinking": "Alcohol",
     "alcoholic": "Alcohol",
@@ -423,11 +462,11 @@ def _name_pattern(factor_name: str) -> re.Pattern[str]:
 
 
 def _alias_pattern(alias: str) -> re.Pattern[str]:
-    """Compile checklist aliases; word-bound single tokens to avoid substring hits."""
+    """Compile checklist aliases with word boundaries on leading/trailing word chars."""
     escaped = re.escape(alias)
-    if " " in alias:
-        return re.compile(escaped, re.IGNORECASE)
-    return re.compile(rf"\b{escaped}\b", re.IGNORECASE)
+    prefix = r"\b" if alias and re.match(r"\w", alias[0]) else ""
+    suffix = r"\b" if alias and re.match(r"\w", alias[-1]) else ""
+    return re.compile(rf"{prefix}{escaped}{suffix}", re.IGNORECASE)
 
 
 # Organ / region tokens that only map to a Factor when a symptom cue is nearby.
@@ -466,8 +505,17 @@ def _cooccur_pattern(anchor: str, cue: str) -> re.Pattern[str]:
     )
 
 
-@lru_cache(maxsize=4)
-def build_factor_patterns(inventory_path: str) -> tuple[FactorPattern, ...]:
+# CSV synonyms must not bypass the numeric/word predicates for these factors.
+THRESHOLD_GATED_FACTORS: frozenset[str] = frozenset(
+    {"Age over 50", "Male sex", "Female sex", "Severe pain"}
+)
+
+
+@lru_cache(maxsize=8)
+def build_factor_patterns(
+    inventory_path: str,
+    factors_path: str | None = None,
+) -> tuple[FactorPattern, ...]:
     factors = load_factor_names(inventory_path)
     factor_set = set(factors)
     patterns: list[FactorPattern] = []
@@ -497,12 +545,28 @@ def build_factor_patterns(inventory_path: str) -> tuple[FactorPattern, ...]:
         )
 
     alias_by_factor: dict[str, list[re.Pattern[str]]] = {}
+    seen_norm: dict[str, set[str]] = {}
     for alias, factor in _TEXT_ALIASES.items():
         if factor in factor_set:
             alias_by_factor.setdefault(factor, []).append(_alias_pattern(alias))
+            seen_norm.setdefault(factor, set()).add(_norm(alias))
     for anchor, factor, cue in _COOCCUR_ALIASES:
         if factor in factor_set:
             alias_by_factor.setdefault(factor, []).append(_cooccur_pattern(anchor, cue))
+
+    sheet_path = Path(factors_path) if factors_path is not None else DEFAULT_FACTORS_PATH
+    for row in load_factor_sheet(sheet_path):
+        factor = row.source_nodes
+        if factor not in factor_set or factor in THRESHOLD_GATED_FACTORS:
+            continue
+        seen = seen_norm.setdefault(factor, set())
+        compiled = alias_by_factor.setdefault(factor, [])
+        for syn in row.synonyms:
+            key = _norm(syn)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            compiled.append(_alias_pattern(syn))
 
     for factor in factors:
         pats = [_name_pattern(factor)]

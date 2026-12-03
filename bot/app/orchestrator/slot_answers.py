@@ -102,18 +102,34 @@ _LEADING_AGE = re.compile(r"^\s*(\d{1,3})\b")
 
 
 def _has_kind_label(
-    checklist: list[dict[str, str]], *, kind: str, label: str
+    checklist: list[dict[str, str]],
+    *,
+    kind: str,
+    label: str,
+    require_confirmed_gliner: bool = False,
 ) -> bool:
     want = label.casefold()
     for row in checklist:
         if row.get("kind") != kind:
             continue
-        if (row.get("label") or "").casefold() == want:
-            return True
+        if (row.get("label") or "").casefold() != want:
+            continue
+        if (
+            require_confirmed_gliner
+            and str(row.get("source") or "") == "gliner"
+            and not bool(row.get("confirmed"))
+        ):
+            continue
+        return True
     return False
 
 
-def _slot_already_filled(checklist: list[dict[str, str]], slot: SlotName) -> bool:
+def _slot_already_filled(
+    checklist: list[dict[str, str]],
+    slot: SlotName,
+    *,
+    require_confirmed_gliner: bool = False,
+) -> bool:
     kind_label = _SLOT_KIND_LABEL.get(slot)
     if not kind_label:
         return False
@@ -121,23 +137,16 @@ def _slot_already_filled(checklist: list[dict[str, str]], slot: SlotName) -> boo
     if _has_kind_label(checklist, kind=kind, label=label):
         return True
     for gliner_label in _GLINER_LABELS.get(slot, frozenset()):
-        if _has_kind_label(checklist, kind="ner_entity", label=gliner_label):
+        if _has_kind_label(
+            checklist,
+            kind="ner_entity",
+            label=gliner_label,
+            require_confirmed_gliner=require_confirmed_gliner,
+        ):
             return True
     if slot == "symptom_anchor":
         return any(r.get("kind") == "symptom" for r in checklist)
     return False
-
-
-def _severity_row_texts(checklist: list[dict[str, str]]) -> list[str]:
-    texts: list[str] = []
-    for row in checklist:
-        kind = str(row.get("kind") or "")
-        label = str(row.get("label") or "").casefold()
-        if kind == "severity" and label == "symptom_severity":
-            texts.append(str(row.get("text") or ""))
-        elif kind == "ner_entity" and label == "symptom severity":
-            texts.append(str(row.get("text") or ""))
-    return texts
 
 
 def _row_fills_slot(row: dict[str, str], slot: SlotName) -> bool:
@@ -194,24 +203,6 @@ def drop_this_turn_rows_for_slot(
         elif not row_id and key in prior_keys:
             kept.append(item)
     return kept
-
-
-def close_provocative_if_severity_severe(
-    checklist: list[dict[str, str]],
-) -> list[dict[str, str]]:
-    """If pain is already severe (7+ or severe wording), close provocative as N/A."""
-    from app.orchestrator.checklist import merge_checklist_items
-    from app.services.rag.factor_patterns import _severity_implies_severe
-
-    working = [dict(row) for row in checklist]
-    if _slot_already_filled(working, "provocative"):
-        return working
-    if not any(_severity_implies_severe(text) for text in _severity_row_texts(working)):
-        return working
-    row = _row_for_slot("provocative", NA_SLOT_TEXT, source="rule")
-    if row is None:
-        return working
-    return merge_checklist_items(working, [row])
 
 
 def _snippet(text: str) -> str:
@@ -356,25 +347,39 @@ def credit_volunteered_slots(
     message: str,
     last_asked_slot: SlotName | None,
     checklist: list[dict[str, str]],
+    last_asked_slots: list[str] | None = None,
 ) -> list[ChecklistItem]:
-    """Credit the asked slot plus any other missing slots the message answers."""
+    """Deterministically credit bare empty tokens or regex-matched floor slots.
+
+    Whole-utterance free-text stuffing onto ``last_asked_slot`` is intentionally
+    excluded here so the LLM enricher sees an unpolluted checklist; offline mode
+    calls :func:`credit_asked_slot_answer` only when the enricher is unavailable.
+    """
     text = (message or "").strip()
     if not text:
         return []
 
+    bundled = [slot for slot in (last_asked_slots or []) if isinstance(slot, str) and slot]
+    if len(bundled) > 1:
+        return _credit_bundled_slots(message=text, slots=bundled, checklist=checklist)
+
     out: list[ChecklistItem] = []
     working = list(checklist)
 
-    asked = credit_asked_slot_answer(
-        message=text,
-        last_asked_slot=last_asked_slot,
-        checklist=working,
-    )
-    for item in asked:
-        out.append(item)
-        working.append(item.model_dump())
-
-    if is_empty_slot_answer(text):
+    if last_asked_slot and last_asked_slot in _CREDITABLE_SLOTS:
+        if is_empty_slot_answer(text):
+            if not _slot_already_filled(working, last_asked_slot):
+                row = _row_for_slot(last_asked_slot, NA_SLOT_TEXT)
+                if row is not None:
+                    out.append(row)
+            return out
+        if not _slot_already_filled(working, last_asked_slot):
+            for item in _independent_items(last_asked_slot, text):
+                if _slot_already_filled(working, last_asked_slot):
+                    break
+                out.append(item)
+                working.append(item.model_dump())
+    elif is_empty_slot_answer(text):
         return out
 
     for slot in (
@@ -394,6 +399,51 @@ def credit_volunteered_slots(
         if _slot_already_filled(working, slot):
             continue
         extra = _independent_items(slot, text)
+        for item in extra:
+            if _slot_already_filled(working, slot):
+                break
+            out.append(item)
+            working.append(item.model_dump())
+    return out
+
+
+def _credit_bundled_slots(
+    *,
+    message: str,
+    slots: list[str],
+    checklist: list[dict[str, str]],
+) -> list[ChecklistItem]:
+    """Independent spans only. An unmatched bundled slot stays empty."""
+    out: list[ChecklistItem] = []
+    working = list(checklist)
+    bundled = set(slots)
+    for slot in slots:
+        if slot not in _CREDITABLE_SLOTS or _slot_already_filled(working, slot):  # type: ignore[arg-type]
+            continue
+        for item in _independent_items(slot, message):  # type: ignore[arg-type]
+            if _slot_already_filled(working, slot):  # type: ignore[arg-type]
+                break
+            out.append(item)
+            working.append(item.model_dump())
+
+    if is_empty_slot_answer(message):
+        return out
+
+    for slot in (
+        "age",
+        "sex",
+        "symptom_anchor",
+        "symptom_quality",
+        "symptom_severity",
+        "symptom_duration",
+        "provocative",
+        "palliative",
+    ):
+        if slot in bundled or slot not in _CREDITABLE_SLOTS:
+            continue
+        if _slot_already_filled(working, slot):
+            continue
+        extra = _independent_items(slot, message)
         for item in extra:
             if _slot_already_filled(working, slot):
                 break

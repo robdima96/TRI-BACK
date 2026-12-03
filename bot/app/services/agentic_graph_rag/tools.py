@@ -148,36 +148,71 @@ def tool_get_factor_paths(ctx: ToolContext, factors: list[str] | None = None, **
     valid = [f for f in requested if f in known]
     unknown = [f for f in requested if f not in known]
 
+    from app.services.graphrag.graph_client_protocol import format_path_segment
+
     client = get_graph_client()
     segments = client.paths_for_factors(valid) if valid else []
     paths: list[dict[str, Any]] = []
     chunk_ids: list[str] = []
     conditions: list[str] = []
+    matched = set(ctx.precomputed_matched_factors or [])
     for seg in segments:
-        if seg.via_mediation and seg.mediator:
-            desc = f"{seg.factor} -[{seg.relationship}]-> {seg.mediator} -> {seg.condition}"
-        else:
-            desc = f"{seg.factor} -[{seg.relationship}]-> {seg.condition}"
-        paths.append({"path": desc, "chunk_id": seg.chunk_id, "is_specific": seg.is_specific})
+        desc = format_path_segment(seg)
+        paths.append(
+            {
+                "path": desc,
+                "chunk_id": seg.chunk_id,
+                "is_specific": seg.is_specific,
+                "factor": seg.factor,
+                "condition": seg.condition,
+                "relationship": seg.relationship,
+                "mediator": seg.mediator,
+            }
+        )
         if seg.chunk_id:
             chunk_ids.append(seg.chunk_id)
         conditions.append(seg.condition)
 
-    obs = {"paths": paths[:20]}
+    if ctx.precomputed_matched_factors is None:
+        present = list(valid)
+        unmatched: list[str] = []
+        result_factors = valid
+    else:
+        present = [factor for factor in valid if factor in matched]
+        unmatched = [factor for factor in valid if factor not in matched]
+        result_factors = present
+    data = {
+        "paths": paths[:20],
+        "present_factors": present,
+        "unmatched_graph_factors": unmatched,
+    }
     if unknown:
-        obs["ignored_unknown_factors"] = unknown
+        data["ignored_unknown_factors"] = unknown
+    observation = {
+        "paths": [
+            {"path": row["path"], "chunk_id": row["chunk_id"]} for row in paths[:20]
+        ],
+        "present_factors": present,
+        "unmatched_graph_factors": unmatched,
+    }
+    if unknown:
+        observation["ignored_unknown_factors"] = unknown
     return ToolResult(
         name="get_factor_paths",
-        observation=_clip(json.dumps(obs, ensure_ascii=False)),
-        data=obs,
-        factors=valid,
+        observation=_clip(json.dumps(observation, ensure_ascii=False)),
+        data=data,
+        factors=result_factors,
         conditions=list(dict.fromkeys(conditions)),
         chunk_ids=list(dict.fromkeys(chunk_ids)),
     )
 
 
 def tool_get_condition_evidence(ctx: ToolContext, condition: str | None = None, **_: Any) -> ToolResult:
-    """All ground-truth paths + chunk snippets that point at one Condition."""
+    """Ground-truth paths that point at one Condition.
+
+    The model sees path lines and one chunk id per path. Source paragraphs stay
+    out of this observation. ``chunk_ids`` on the result still cite the rows.
+    """
     from app.services.graphrag import get_graph_client
 
     if not condition or not isinstance(condition, str):
@@ -198,31 +233,66 @@ def tool_get_condition_evidence(ctx: ToolContext, condition: str | None = None, 
             ),
         )
 
+    from app.services.graphrag.graph_client_protocol import format_path_segment
+
     factors = ctx.ontology.factors_by_condition.get(condition, ())
     client = get_graph_client()
     segments = client.paths_for_factors(list(factors))
     paths: list[dict[str, Any]] = []
     chunk_ids: list[str] = []
+    seen_paths: set[str] = set()
     for seg in segments:
         if seg.condition != condition:
             continue
-        if seg.via_mediation and seg.mediator:
-            desc = f"{seg.factor} -[{seg.relationship}]-> {seg.mediator} -> {seg.condition}"
-        else:
-            desc = f"{seg.factor} -[{seg.relationship}]-> {seg.condition}"
-        entry: dict[str, Any] = {"path": desc, "chunk_id": seg.chunk_id}
-        if seg.chunk_string:
-            entry["snippet"] = seg.chunk_string[:_MAX_SNIPPET_CHARS]
-        paths.append(entry)
+        desc = format_path_segment(seg)
+        if desc in seen_paths:
+            if seg.chunk_id:
+                chunk_ids.append(seg.chunk_id)
+            continue
+        seen_paths.add(desc)
+        paths.append(
+            {
+                "path": desc,
+                "chunk_id": seg.chunk_id,
+                "factor": seg.factor,
+                "condition": seg.condition,
+                "relationship": seg.relationship,
+                "mediator": seg.mediator,
+            }
+        )
         if seg.chunk_id:
             chunk_ids.append(seg.chunk_id)
 
-    obs = {"condition": condition, "supporting_factors": list(factors), "paths": paths[:16]}
+    supporting = list(factors)
+    if ctx.precomputed_matched_factors is None:
+        present = list(supporting)
+        unmatched: list[str] = []
+        result_factors = list(supporting)
+    else:
+        matched = set(ctx.precomputed_matched_factors)
+        present = [factor for factor in supporting if factor in matched]
+        unmatched = [factor for factor in supporting if factor not in matched]
+        result_factors = present
+    data = {
+        "condition": condition,
+        "supporting_factors": supporting,
+        "present_factors": present,
+        "unmatched_graph_factors": unmatched,
+        "paths": paths[:16],
+    }
+    observation = {
+        "condition": condition,
+        "present_factors": present,
+        "unmatched_graph_factors": unmatched,
+        "paths": [
+            {"path": row["path"], "chunk_id": row["chunk_id"]} for row in paths[:16]
+        ],
+    }
     return ToolResult(
         name="get_condition_evidence",
-        observation=_clip(json.dumps(obs, ensure_ascii=False)),
-        data=obs,
-        factors=list(factors),
+        observation=_clip(json.dumps(observation, ensure_ascii=False)),
+        data=data,
+        factors=result_factors,
         conditions=[condition],
         chunk_ids=list(dict.fromkeys(chunk_ids)),
     )
@@ -263,20 +333,6 @@ def tool_search_evidence(ctx: ToolContext, query: str | None = None, **_: Any) -
     )
 
 
-def tool_score_conditions_bayesian(ctx: ToolContext, **_: Any) -> ToolResult:
-    """Reserved tool contract for a future reviewed Bayesian model."""
-    _ = ctx
-    return ToolResult(
-        name="score_conditions_bayesian",
-        ok=False,
-        error="bayesian model not configured",
-        observation=(
-            "Bayesian condition scoring is a disabled interface skeleton. "
-            "No priors/CPTs or calibrated noisy-OR parameters are configured."
-        ),
-    )
-
-
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
@@ -314,7 +370,10 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="get_condition_evidence",
-        description="Show supporting factors, paths, and chunk snippets for one Condition.",
+        description=(
+            "Show supporting factors and graph path lines for one Condition. "
+            "Each path includes a chunk id for citation. Source paragraphs are not included."
+        ),
         arguments={"condition": "one condition name from the ontology"},
         func=tool_get_condition_evidence,
     ),
@@ -323,15 +382,6 @@ _TOOL_SPECS: tuple[ToolSpec, ...] = (
         description="Semantic/lexical search of the local evidence corpus; returns chunk_ids + snippets.",
         arguments={"query": "a focused clinical query string"},
         func=tool_search_evidence,
-    ),
-    ToolSpec(
-        name="score_conditions_bayesian",
-        description=(
-            "Future probabilistic condition scorer; unavailable until a reviewed "
-            "Bayesian model is configured."
-        ),
-        arguments={},
-        func=tool_score_conditions_bayesian,
     ),
 )
 
@@ -345,7 +395,16 @@ _GRAPH_TOOL_NAMES = frozenset(
     }
 )
 _RAG_TOOL_NAMES = frozenset({"search_evidence"})
-_BAYESIAN_TOOL_NAMES = frozenset({"score_conditions_bayesian"})
+
+# Question-turn catalog. search_evidence stays on pre-route agentic disposition only.
+INTAKE_TOOL_NAMES = frozenset(
+    {
+        "get_matched_factors",
+        "list_touched_conditions",
+        "get_factor_paths",
+        "get_condition_evidence",
+    }
+)
 
 
 def _active_tool_specs() -> tuple[ToolSpec, ...]:
@@ -354,8 +413,6 @@ def _active_tool_specs() -> tuple[ToolSpec, ...]:
 
     out: list[ToolSpec] = []
     for spec in _TOOL_SPECS:
-        if spec.name in _BAYESIAN_TOOL_NAMES and not settings.agentic_bayesian_tool:
-            continue
         if spec.name in _RAG_TOOL_NAMES and not settings.rag_load:
             continue
         if spec.name in _GRAPH_TOOL_NAMES and not settings.graphrag_load:
@@ -372,10 +429,12 @@ def tool_names() -> list[str]:
     return [t.name for t in _active_tool_specs()]
 
 
-def render_tool_catalog() -> str:
+def render_tool_catalog(names: frozenset[str] | None = None) -> str:
     """Human/LLM-readable catalog of tools and arguments for the prompt."""
     lines: list[str] = []
     for spec in _active_tool_specs():
+        if names is not None and spec.name not in names:
+            continue
         if spec.arguments:
             args = "; ".join(f"{k} ({v})" for k, v in spec.arguments.items())
         else:
@@ -384,9 +443,22 @@ def render_tool_catalog() -> str:
     return "\n".join(lines)
 
 
-def invoke_tool(name: str, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    """Dispatch a validated tool call; unknown/disabled tools return an error result."""
+def invoke_tool(
+    name: str,
+    arguments: dict[str, Any],
+    ctx: ToolContext,
+    *,
+    allowed: frozenset[str] | None = None,
+) -> ToolResult:
+    """Dispatch a validated tool call; unknown/disabled tools return an error result.
+
+    ``allowed`` restricts the catalog for one caller. Disposition passes none,
+    so ``search_evidence`` stays available there. The intake loop passes
+    :data:`INTAKE_TOOL_NAMES`.
+    """
     active = {t.name: t for t in _active_tool_specs()}
+    if allowed is not None:
+        active = {key: spec for key, spec in active.items() if key in allowed}
     spec = active.get(name)
     if spec is None:
         available = ", ".join(active) or "(none)"

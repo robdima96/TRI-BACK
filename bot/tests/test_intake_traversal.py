@@ -1,14 +1,20 @@
-"""Arm-3 intake planner slice + schema literals used by bot and study app."""
+"""Intake gap trace + schema literals used by bot and study app."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-
 from typing import get_args
+from unittest.mock import patch
 
-from app.orchestrator.nodes import finalize_response_node, generate_question_node
+from app.orchestrator.nodes import finalize_response_node
 from app.services.agentic_graph_rag.ontology import load_ontology
-from app.services.disposition_brief import INSUFFICIENT_INFO_TEXT, decline_to_advise_text
+from app.services.agentic_graph_rag.route_loop import run_route_turn
+from app.services.disposition_brief import (
+    INSUFFICIENT_INFO_TEXT,
+    build_disposition_brief,
+    decline_to_advise_text,
+)
 from app.services.graphrag.intake_traversal import (
     allowed_intake_edge_types,
     assert_intake_edges_are_csv_backed,
@@ -105,13 +111,28 @@ def test_intake_gap_does_not_highlight_non_askable_mediator():
     assert highlighted_factor_names(trace) == []
 
 
-def test_generate_question_writes_intake_and_clears_disposition_graph():
+def test_route_ask_writes_intake_and_clears_disposition_graph(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "rag_load", False)
+    monkeypatch.setattr(settings, "graphrag_load", True)
     state = {
         "session_id": "intake-view",
-        "next_question": "Any numbness in the saddle area?",
-        "question_reason": "rank:t1:CES:Saddle anaesthesia",
-        "asked_factor": "Saddle anaesthesia",
-        "slot_being_asked": None,
+        "message": "tingling down my leg",
+        "message_normalized": "tingling down my leg",
+        "clinical_checklist": [
+            {"text": "low back pain", "kind": "ner_entity", "source": "profile", "label": "symptom"}
+        ],
+        "coverage": {
+            "session_complete": True,
+            "symptoms_complete": True,
+            "ready_for_disposition": True,
+            "missing_slots": [],
+            "active_symptom_id": "s1",
+            "symptom_instances": [
+                {"symptom_id": "s1", "display_name": "low back pain", "checklist_keys": []}
+            ],
+        },
         "questions_asked": 0,
         "factor_states": {"Neuro sensory deficit": "affirmed"},
         "graph_traversal": {"trace_id": "old-disp", "mode": "traversal"},
@@ -119,11 +140,27 @@ def test_generate_question_writes_intake_and_clears_disposition_graph():
         "candidate_conditions": ["CES"],
         "traversed_chunk_ids": ["r_45"],
         "factor_matching_audit": {"summary": {}},
-        "agent_trace": {"status": "ok"},
+        "evidence": [{"id": "r_45", "text": "stale"}],
+        "messages": [],
     }
-    out = generate_question_node(state)
+    replies = [
+        json.dumps({"question_mode": True, "asked_factor": "Saddle anaesthesia"}),
+        json.dumps(
+            {
+                "patient_response": (
+                    "Do you have any numbness or tingling around your groin or saddle area?"
+                )
+            }
+        ),
+    ]
+    out = run_route_turn(state, model=lambda _msgs: replies.pop(0) if replies else "")
+
     assert out["graph_traversal"] is None
     assert out["matched_factors"] == []
+    assert out["candidate_conditions"] == []
+    assert out["traversed_chunk_ids"] == []
+    assert out["factor_matching_audit"] is None
+    assert out["evidence"] == []
     intake = out.get("intake_traversal") or {}
     assert intake.get("mode") == "intake_gap"
     assert intake.get("trace_id") != "old-disp"
@@ -142,6 +179,8 @@ def test_disposition_and_intake_records_do_not_overwrite():
     intake = build_intake_record(question_state, turn_index=2)
     assert intake is not None
     assert intake["asked_factor"] == "Saddle anaesthesia"
+    assert "message_id" not in intake
+    assert intake["slots_being_asked"] == []
     assert build_disposition_record(question_state, turn_index=2) is None
 
     disp_state = {
@@ -245,12 +284,25 @@ def test_apply_policy_generator_failure_is_not_clinical_escalation():
     assert text == GENERATOR_SYSTEM_FAILURE_TEXT
 
 
-def test_affirmed_saddle_does_not_policy_escalate():
+def test_affirmed_saddle_does_not_policy_escalate(monkeypatch):
     """LBP red flags stay with the disposition model, not RISK_CATALOG."""
     from langchain_core.messages import HumanMessage
 
+    import app.services.agentic_graph_rag.route_loop as route_loop
+    from app.config import settings
     from app.orchestrator.graph import build_chat_graph
 
+    monkeypatch.setattr(settings, "rag_load", False)
+    monkeypatch.setattr(settings, "graphrag_load", False)
+    replies = [
+        json.dumps({"question_mode": True, "slot_being_asked": "age"}),
+        json.dumps({"patient_response": "How old are you?"}),
+    ]
+    monkeypatch.setattr(
+        route_loop,
+        "_default_model",
+        lambda _messages: replies.pop(0) if replies else "",
+    )
     graph = build_chat_graph()
     state = graph.invoke(
         {
@@ -263,10 +315,8 @@ def test_affirmed_saddle_does_not_policy_escalate():
     assert (state.get("factor_states") or {}).get("Saddle anaesthesia") == "affirmed"
 
 
-def test_decline_to_advise_uses_canned_copy_not_llm():
+def test_decline_to_advise_uses_canned_copy_when_generator_unconfigured():
     from app.orchestrator.question_planner import INSUFFICIENT_INFO_REASON
-    from app.services.disposition_brief import build_disposition_brief
-    from app.services.generator import generate_response
 
     brief = build_disposition_brief(
         graph_traversal={
@@ -279,7 +329,49 @@ def test_decline_to_advise_uses_canned_copy_not_llm():
         question_reason=INSUFFICIENT_INFO_REASON,
     )
     assert brief["decline_to_advise"] is True
-    assert decline_to_advise_text(brief) == INSUFFICIENT_INFO_TEXT
-    text = generate_response("low back pain", [], disposition_brief=brief)
+    with patch(
+        "app.services.locked_voice.generator_model_configured",
+        return_value=False,
+    ):
+        text = decline_to_advise_text(brief)
     assert text == INSUFFICIENT_INFO_TEXT
-    assert "self-care" not in text.casefold() or "don't have enough" in text.casefold()
+
+
+def test_decline_to_advise_locked_voice_keeps_obligations():
+    from app.orchestrator.question_planner import INSUFFICIENT_INFO_REASON
+    from app.services.wording_checks import insufficient_info_obligations_met
+
+    brief = build_disposition_brief(
+        graph_traversal={
+            "condition_risks": [
+                {"condition": "Non-specific Mechanical Cause", "risk_score": 2.0}
+            ]
+        },
+        factor_matching_audit={"matched": [], "unmatched": []},
+        matched_factors=["Neuro sensory deficit"],
+        question_reason=INSUFFICIENT_INFO_REASON,
+    )
+    good = (
+        "I can't recommend self-care from this chat. "
+        "Please arrange in-person assessment now."
+    )
+    assert insufficient_info_obligations_met(good)
+    with patch(
+        "app.services.locked_voice.generator_model_configured",
+        return_value=True,
+    ), patch(
+        "app.services.locked_voice.generate_from_messages",
+        return_value=good,
+    ) as mocked:
+        assert decline_to_advise_text(brief) == good
+    assert mocked.call_count == 1
+
+    bad = "Self-care at home is a reasonable plan for now."
+    with patch(
+        "app.services.locked_voice.generator_model_configured",
+        return_value=True,
+    ), patch(
+        "app.services.locked_voice.generate_from_messages",
+        return_value=bad,
+    ):
+        assert decline_to_advise_text(brief) == INSUFFICIENT_INFO_TEXT

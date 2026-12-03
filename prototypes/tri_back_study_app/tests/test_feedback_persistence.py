@@ -95,3 +95,27 @@ def test_save_session_accepts_full_loaded_dict_unpack(sessions_dir):
     assert reloaded is not None
     assert reloaded["session_id"] == "admin_1"
     assert reloaded["study_id"] == "admin"
+
+
+def test_study_save_session_preserves_monotonic_next_turn_id_seq_over_40_messages(
+    sessions_dir,
+):
+    init_session(
+        "425_9",
+        study_id="425",
+        role="participant",
+        group_id=1,
+        login_count=1,
+        login_at="2026-07-22T12:00:00-07:00",
+    )
+    msgs = []
+    for i in range(24):
+        msgs.append({"role": "user", "content": f"u{i}", "message_id": f"msg_{i:03d}_u"})
+        msgs.append({"role": "assistant", "content": f"a{i}", "message_id": f"msg_{i:03d}"})
+    save_session("425_9", messages=msgs, turn_count=24)
+    reloaded = load_session("425_9")
+    assert reloaded is not None
+    assert len(reloaded["messages"]) == 40
+    assert reloaded["next_turn_id_seq"] == 24
+    assert reloaded["messages"][0]["message_id"] == "msg_004_u"
+    assert reloaded["messages"][-1]["message_id"] == "msg_023"

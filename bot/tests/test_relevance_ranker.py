@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from app.config import settings
 from app.orchestrator.intake_models import CoverageReport
-from app.orchestrator.question_planner import plan_next_question
 from app.orchestrator.relevance_ranker import (
+    MECHANICAL_CONFIRMATION_QUOTA,
+    MECHANICAL_CORE_FACTORS,
     NON_SEED_FACTORS,
     TIER_SYMPTOM_SLOTS,
     TIER_TIME_CRITICAL,
@@ -13,9 +14,12 @@ from app.orchestrator.relevance_ranker import (
     clinical_finding_seeds,
     eligible_neighbour_factors,
     floor_budget_exhausted,
+    has_unasked_mechanical_confirmation,
+    mechanical_confirmation_factors,
     rank_question_candidates,
 )
 from app.services.agentic_graph_rag.ontology import load_ontology
+from app.services.agentic_graph_rag.route_supervisor import supervise_commit
 
 
 def _coverage(**kwargs) -> CoverageReport:
@@ -96,17 +100,19 @@ def test_explicit_unknown_factor_is_not_a_candidate():
 
 def test_ces_after_tingling_outranks_symptom_slots():
     cov = _coverage(missing_slots=_symptom_gaps())
-    planned = plan_next_question(
-        cov,
-        risk_hits=[],
-        questions_asked=3,
-        comorbidities_acknowledged=True,
-        factor_states={"Neuro sensory deficit": "affirmed"},
+    planned = supervise_commit(
+        {
+            "coverage": cov,
+            "questions_asked": 3,
+            "comorbidities_acknowledged": True,
+            "factor_states": {"Neuro sensory deficit": "affirmed"},
+        },
+        {"question_mode": False},
     )
     assert planned.question_mode is True
     assert planned.slot is None
     assert planned.asked_factor
-    assert planned.question_reason and planned.question_reason.startswith("rank:t1:CES:")
+    assert planned.question_reason.startswith("route_fallback:rank:t1:CES:")
     ont = load_ontology()
     assert planned.asked_factor in ont.factors_by_condition["CES"]
     spec = ont.get_factor_question_spec(planned.asked_factor)
@@ -115,17 +121,19 @@ def test_ces_after_tingling_outranks_symptom_slots():
 
 def test_no_neuro_means_no_ces_question():
     cov = _coverage(missing_slots=_symptom_gaps())
-    planned = plan_next_question(
-        cov,
-        risk_hits=[],
-        questions_asked=3,
-        comorbidities_acknowledged=True,
-        factor_states={},
+    planned = supervise_commit(
+        {
+            "coverage": cov,
+            "questions_asked": 3,
+            "comorbidities_acknowledged": True,
+            "factor_states": {},
+        },
+        {"question_mode": False},
     )
     assert planned.question_mode is True
     assert planned.asked_factor is None
     assert planned.slot == "symptom_quality"
-    assert planned.question_reason and "rank:t4:symptom_quality" in planned.question_reason
+    assert "rank:t4:symptom_quality" in planned.question_reason
 
 
 def test_duration_ranks_last_among_symptom_slots():
@@ -149,12 +157,14 @@ def test_floor_guard_blocks_factor_when_budget_equals_remaining_floor():
         remaining_floor=len(gaps),
     )
     cov = _coverage(missing_slots=gaps)
-    planned = plan_next_question(
-        cov,
-        risk_hits=[],
-        questions_asked=settings.max_questions - len(gaps),
-        comorbidities_acknowledged=True,
-        factor_states={"Neuro sensory deficit": "affirmed"},
+    planned = supervise_commit(
+        {
+            "coverage": cov,
+            "questions_asked": settings.max_questions - len(gaps),
+            "comorbidities_acknowledged": True,
+            "factor_states": {"Neuro sensory deficit": "affirmed"},
+        },
+        {"question_mode": False},
     )
     assert planned.question_mode is True
     assert planned.asked_factor is None
@@ -268,3 +278,137 @@ def test_non_askable_never_emitted():
     assert "Hypercoagulability" not in neighbours
     assert "Venous stasis" not in neighbours
     assert "Endothelial injury" not in neighbours
+
+
+def test_fracture_seed_alone_does_not_flag_untouched_time_critical_via_shared_diabetes():
+    from app.orchestrator.relevance_ranker import has_unknown_time_critical
+    from app.services.checklist_notes import format_checklist_notes
+
+    ont = load_ontology()
+    states = {"Recent trauma": "affirmed"}
+    assert "Diabetes" in eligible_neighbour_factors(states, ontology=ont)
+    assert has_unknown_time_critical(states, ontology=ont) is False
+    notes = format_checklist_notes(
+        coverage=_coverage(ready_for_disposition=True),
+        factor_states=states,
+        ontology=ont,
+    )
+    assert "high-priority neighbourhood: closed" in notes
+    assert "unknown: Diabetes" not in notes
+
+    decision = supervise_commit(
+        {
+            "coverage": _coverage(ready_for_disposition=True),
+            "questions_asked": settings.max_questions,
+            "comorbidities_acknowledged": True,
+            "factor_states": states,
+            "disposition_mode": "deterministic",
+        },
+        {"question_mode": False},
+    )
+    assert decision.action == "advise"
+    assert decision.question_reason == "max_questions_reached"
+
+
+def test_mechanical_confirmation_offers_movement_first_and_suppresses_duplicates():
+    ont = load_ontology()
+    assert MECHANICAL_CONFIRMATION_QUOTA == 3
+    initial = mechanical_confirmation_factors({}, ontology=ont)
+    assert initial == (
+        "Movement-related pain",
+        "Prior similar episodes",
+        "Heavy lifting",
+    )
+    # Only one core variant is offered at a time; denying Movement advances to Activity-related onset.
+    after_movement_denied = mechanical_confirmation_factors(
+        {"Movement-related pain": "denied"},
+        ontology=ont,
+    )
+    assert after_movement_denied == (
+        "Activity-related onset",
+        "Prior similar episodes",
+        "Heavy lifting",
+    )
+    # Once any core feature is affirmed, all other core variants are dropped.
+    after_core_affirmed = mechanical_confirmation_factors(
+        {"Movement-related pain": "affirmed"},
+        ontology=ont,
+    )
+    assert after_core_affirmed == ("Prior similar episodes", "Heavy lifting")
+    for core_name in MECHANICAL_CORE_FACTORS:
+        assert core_name not in after_core_affirmed
+
+
+def test_mechanical_confirmation_volunteered_and_quota_ignore_weak_factors():
+    ont = load_ontology()
+    # Volunteered core match counts toward the 3-factor quota and drops other core variants.
+    volunteered = mechanical_confirmation_factors(
+        {},
+        matched_factors=["Pain relieved by rest"],
+        ontology=ont,
+    )
+    assert volunteered == ("Prior similar episodes", "Heavy lifting")
+
+    # Weak nonspecific factors never appear and do not hold the gate open once 3 pool items are recorded.
+    closed = mechanical_confirmation_factors(
+        {
+            "Prior similar episodes": "denied",
+            "Heavy lifting": "denied",
+        },
+        matched_factors=["Pain relieved by rest"],
+        ontology=ont,
+    )
+    assert closed == ()
+    assert (
+        has_unasked_mechanical_confirmation(
+            {
+                "Prior similar episodes": "denied",
+                "Heavy lifting": "denied",
+            },
+            matched_factors=["Pain relieved by rest"],
+            ontology=ont,
+        )
+        is False
+    )
+
+    # Affirmed mechanical factor must not reopen weak mechanical neighbours via one-hop expansion.
+    ranked = rank_question_candidates(
+        _coverage(
+            session_complete=True,
+            symptoms_complete=True,
+            ready_for_disposition=True,
+            missing_slots=[],
+        ),
+        {"Movement-related pain": "affirmed"},
+        ontology=ont,
+    )
+    names = [cand.name for cand in ranked]
+    assert names == ["Prior similar episodes", "Heavy lifting"]
+    for weak in (
+        "Fluctuating pain",
+        "Lumbar stiffness",
+        "Improves with conservative care",
+        "Osteoarthritis",
+        "Severe pain",
+    ):
+        assert weak not in names
+
+
+def test_serious_neighbourhood_outranks_and_blocks_mechanical_confirmation():
+    ont = load_ontology()
+    states = {"Recent trauma": "affirmed"}
+    assert mechanical_confirmation_factors(states, ontology=ont) == ()
+    ranked = rank_question_candidates(
+        _coverage(
+            session_complete=True,
+            symptoms_complete=True,
+            ready_for_disposition=True,
+            missing_slots=[],
+        ),
+        states,
+        ontology=ont,
+    )
+    assert ranked
+    assert ranked[0].condition == "Fracture"
+    assert all(cand.condition != "Non-specific Mechanical Cause" for cand in ranked)
+

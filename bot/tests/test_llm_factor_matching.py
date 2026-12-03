@@ -1,4 +1,4 @@
-"""Per-turn dedicated matcher owns factor_states; enricher does not emit Factors."""
+"""Per-turn deterministic matcher owns factor_states; enricher does not emit Factors."""
 
 from __future__ import annotations
 
@@ -6,13 +6,13 @@ import json
 from unittest.mock import patch
 
 from app.orchestrator.nodes import enrich_checklist_node
-from app.orchestrator.question_planner import plan_next_question
 from app.orchestrator.relevance_ranker import eligible_neighbour_factors
+from app.schemas import ChecklistItem
 from app.services.agentic_graph_rag.ontology import load_ontology
+from app.services.agentic_graph_rag.route_supervisor import supervise_commit
+from app.services.graphrag.schemas import FactorMatch
 from app.services.intake_enricher import (
-    FactorStateUpdate,
     IntakeEnrichmentResult,
-    apply_factor_state_updates,
     propose_checklist_enrichment,
 )
 from app.services.rag.factor_matcher import (
@@ -20,9 +20,9 @@ from app.services.rag.factor_matcher import (
     checklist_row_deltas,
     drop_denied_factor_matches,
     match_checklist_to_factors,
+    match_turn_to_factors,
+    merge_factor_states,
 )
-from app.services.graphrag.schemas import FactorMatch
-from app.schemas import ChecklistItem
 
 
 def _coverage_for_planner():
@@ -41,11 +41,14 @@ def _coverage_for_planner():
     }
 
 
-def test_apply_unknown_does_not_clear_sticky_denied():
+def test_credit_unknown_does_not_clear_sticky_denied():
+    from app.orchestrator.factor_answers import credit_asked_factor_answer
+
     prior = {"Saddle anaesthesia": "denied"}
-    out = apply_factor_state_updates(
-        prior,
-        [FactorStateUpdate(factor="Saddle anaesthesia", polarity="unknown")],
+    out = credit_asked_factor_answer(
+        message="not sure",
+        asked_factor="Saddle anaesthesia",
+        factor_states=prior,
     )
     assert out["Saddle anaesthesia"] == "denied"
 
@@ -67,13 +70,10 @@ def test_denied_factor_not_in_matched_factors():
             polarity="affirmed",
         ),
     ]
-    states = apply_factor_state_updates(
-        {},
-        [
-            FactorStateUpdate(factor="Neuro motor deficit", polarity="affirmed"),
-            FactorStateUpdate(factor="Neuro sensory deficit", polarity="denied"),
-        ],
-    )
+    states = {
+        "Neuro motor deficit": "affirmed",
+        "Neuro sensory deficit": "denied",
+    }
     kept = drop_denied_factor_matches(matches, states)
     names = affirmed_factor_names(kept)
     assert "Neuro sensory deficit" not in names
@@ -187,8 +187,8 @@ def test_enrich_node_falls_back_to_credit_when_enricher_unavailable():
 def test_denied_neighbours_skipped_after_matcher_and_credit():
     state = {
         "session_id": "sess-llm-factors",
-        "message": "no",
-        "message_normalized": "no",
+        "message": "no but my legs are weak",
+        "message_normalized": "no but my legs are weak",
         "turn_start_checklist": [],
         "clinical_checklist": [
             {
@@ -218,8 +218,6 @@ def test_denied_neighbours_skipped_after_matcher_and_credit():
         match_score=0.9,
         polarity="affirmed",
     )
-    state["message"] = "no but my legs are weak"
-    state["message_normalized"] = "no but my legs are weak"
     with patch(
         "app.orchestrator.nodes.propose_checklist_enrichment",
         return_value=IntakeEnrichmentResult(
@@ -239,15 +237,17 @@ def test_denied_neighbours_skipped_after_matcher_and_credit():
     neighbours = eligible_neighbour_factors(states, ontology=load_ontology())
     assert "Neuro sensory deficit" not in neighbours
 
-    planned = plan_next_question(
-        _coverage_for_planner(),
-        risk_hits=[],
-        questions_asked=5,
-        comorbidities_acknowledged=True,
-        factor_states=states,
-        matched_factors=["Neuro motor deficit"],
+    decision = supervise_commit(
+        {
+            "coverage": _coverage_for_planner(),
+            "questions_asked": 5,
+            "comorbidities_acknowledged": True,
+            "factor_states": states,
+            "matched_factors": ["Neuro motor deficit"],
+        },
+        {"question_mode": False},
     )
-    assert planned.asked_factor != "Neuro sensory deficit"
+    assert decision.asked_factor != "Neuro sensory deficit"
 
 
 def test_enrich_node_fills_provocative_na_from_llm_ops():
@@ -295,10 +295,7 @@ def test_enrich_node_fills_provocative_na_from_llm_ops():
         return_value=enrichment,
     ):
         out = enrich_checklist_node(state)
-    rows = [
-        (row.get("kind"), row.get("text"))
-        for row in out["clinical_checklist"]
-    ]
+    rows = [(row.get("kind"), row.get("text")) for row in out["clinical_checklist"]]
     assert ("provocative", "N/A") in rows
 
 
@@ -310,7 +307,6 @@ def test_enrichment_prompt_omits_factor_inventory(mock_cfg, mock_gen):
             "summary_reason": "No checklist changes.",
             "comorbidities_acknowledged": False,
             "checklist_operations": [],
-            "next_intake": None,
         }
     )
     result = propose_checklist_enrichment(
@@ -329,10 +325,10 @@ def test_enrichment_prompt_omits_factor_inventory(mock_cfg, mock_gen):
     prompt = mock_gen.call_args[0][0][0]["content"]
     assert "factor_matches" not in prompt
     assert "Inventory Factors" not in prompt
-    assert "matching is not your job" in prompt.casefold() or "not your job" in prompt.casefold()
+    assert "Do not match findings to graph Factors" in prompt
     assert "Last graph factor asked" in prompt
     assert "N/A" in prompt
-    assert "Denials are not checklist rows" in prompt
+    assert "Do not add a row for a denied finding" in prompt
 
 
 def test_palliative_exercise_maps_to_conservative_care():
@@ -344,7 +340,7 @@ def test_palliative_exercise_maps_to_conservative_care():
             label="palliative",
         )
     ]
-    matches = match_checklist_to_factors(items, skip_llm=True)
+    matches = match_checklist_to_factors(items)
     assert matches[0].factor_name == "Improves with conservative care"
 
 
@@ -357,5 +353,144 @@ def test_provocative_exercise_does_not_map_to_conservative_care():
             label="provocative",
         )
     ]
-    matches = match_checklist_to_factors(items, skip_llm=True)
+    matches = match_checklist_to_factors(items)
     assert matches[0].factor_name != "Improves with conservative care"
+
+
+def _deny_span(text: str, snippet: str, span_id: str) -> dict:
+    start = text.index(snippet)
+    return {
+        "span_id": span_id,
+        "text": snippet,
+        "decision": "deny",
+        "kind": "ner_entity",
+        "label": "symptom",
+        "source": "gliner",
+        "start": start,
+        "end": start + len(snippet),
+        "reason": "Patient said they have not noticed this.",
+    }
+
+
+def test_denied_spans_do_not_affirm_fever_or_leg_weakness():
+    text = (
+        "I haven't noticed numbness, leg weakness, fever, bowel or bladder changes, "
+        "or pain traveling down my leg."
+    )
+    decisions = [
+        _deny_span(text, "numbness", "sp_1"),
+        _deny_span(text, "leg weakness", "sp_2"),
+        _deny_span(text, "fever", "sp_3"),
+        _deny_span(text, "bowel or bladder changes", "sp_4"),
+        _deny_span(text, "pain traveling down my leg", "sp_5"),
+    ]
+    matches = match_turn_to_factors(
+        prior_checklist=[],
+        current_checklist=[],
+        source_message=text,
+        span_decisions=decisions,
+    )
+    states = merge_factor_states({}, matches)
+    affirmed = affirmed_factor_names(matches)
+    assert states.get("Fever") == "denied"
+    assert states.get("Neuro motor deficit") == "denied"
+    assert "Fever" not in affirmed
+    assert "Neuro motor deficit" not in affirmed
+
+
+def test_enrich_node_denied_spans_do_not_open_ces():
+    text = (
+        "I haven't noticed numbness, leg weakness, fever, bowel or bladder changes, "
+        "or pain traveling down my leg."
+    )
+    decisions = [
+        _deny_span(text, "numbness", "sp_1"),
+        _deny_span(text, "leg weakness", "sp_2"),
+        _deny_span(text, "fever", "sp_3"),
+    ]
+    state = {
+        "session_id": "span-deny-ces",
+        "message": text,
+        "message_normalized": text,
+        "turn_start_checklist": [],
+        "turn_start_factor_states": {},
+        "clinical_checklist": [],
+        "suggested_spans": decisions,
+        "encoder_turn_items": [],
+        "extraction_history": [],
+        "messages": [],
+        "asked_factor": None,
+        "last_asked_slot": None,
+        "factor_states": {},
+        "comorbidities_acknowledged": True,
+        "triage_profile_id": "low_back",
+        "bundle_red_flag_neighbourhoods": True,
+    }
+    with patch(
+        "app.orchestrator.nodes.propose_checklist_enrichment",
+        return_value=IntakeEnrichmentResult(
+            status="no_changes",
+            summary_reason="Those findings were denied.",
+            span_decisions=decisions,
+        ),
+    ):
+        out = enrich_checklist_node(state)
+    assert "fever" not in {row.get("text") for row in out["clinical_checklist"]}
+    assert out["factor_states"].get("Fever") == "denied"
+    assert out["factor_states"].get("Neuro motor deficit") == "denied"
+    pending = out.get("pending_condition_bundles") or {}
+    assert pending.get("CES") != "Neuro motor deficit"
+    assert "CES" not in pending
+    logged = out["extraction_history"][-1]["llm_enrichment"]["span_decisions"]
+    assert any(row["text"] == "fever" and row["decision"] == "deny" for row in logged)
+
+
+def test_unavailable_enricher_keeps_only_locally_affirmed_gliner():
+    message = "I have muscle spasms but I haven't noticed fever."
+    spasms = "muscle spasms"
+    fever = "fever"
+    state = {
+        "session_id": "span-offline",
+        "message": message,
+        "message_normalized": message,
+        "turn_start_checklist": [],
+        "turn_start_factor_states": {},
+        "clinical_checklist": [],
+        "suggested_spans": [
+            {
+                "text": spasms,
+                "kind": "ner_entity",
+                "source": "gliner",
+                "label": "symptom",
+                "start": message.index(spasms),
+                "end": message.index(spasms) + len(spasms),
+            },
+            {
+                "text": fever,
+                "kind": "ner_entity",
+                "source": "gliner",
+                "label": "symptom",
+                "start": message.index(fever),
+                "end": message.index(fever) + len(fever),
+            },
+        ],
+        "encoder_turn_items": [],
+        "extraction_history": [],
+        "messages": [],
+        "asked_factor": None,
+        "last_asked_slot": None,
+        "factor_states": {},
+        "comorbidities_acknowledged": True,
+        "triage_profile_id": "low_back",
+    }
+    with patch(
+        "app.orchestrator.nodes.propose_checklist_enrichment",
+        return_value=IntakeEnrichmentResult(
+            status="unavailable",
+            summary_reason="Generator LLM not configured; skipped checklist enrichment.",
+        ),
+    ):
+        out = enrich_checklist_node(state)
+    texts = [row.get("text") for row in out["clinical_checklist"]]
+    assert spasms in texts
+    assert fever not in texts

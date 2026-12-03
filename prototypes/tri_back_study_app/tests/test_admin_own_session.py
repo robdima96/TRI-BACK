@@ -67,3 +67,19 @@ def test_admin_list_and_detail_exclude_other_session_files(sessions_dir: Path):
     assert session_detail_for_current_admin("admin_3", "admin_1") is None
     assert session_detail_for_current_admin("admin_3", "425_1") is None
     assert session_detail_for_current_admin("", "admin_3") is None
+
+
+def test_sessions_for_current_admin_is_direct_load_without_directory_scan(
+    sessions_dir: Path, monkeypatch
+):
+    _write_session(
+        sessions_dir,
+        "admin_3",
+        messages=[{"role": "user", "content": "own turn"}],
+    )
+    monkeypatch.setattr(
+        "tri_back_study_app.session_store.list_session_files",
+        lambda: (_ for _ in ()).throw(AssertionError("list_session_files should not be called")),
+    )
+    visible = sessions_for_current_admin("admin_3")
+    assert [s["session_id"] for s in visible] == ["admin_3"]

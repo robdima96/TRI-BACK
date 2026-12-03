@@ -1,4 +1,4 @@
-"""LLM-driven intake follow-up questions from checklist + chat history."""
+"""Intake question validation and assistant-bubble rephrasing helpers."""
 
 from __future__ import annotations
 
@@ -6,13 +6,7 @@ import json
 import logging
 import re
 
-from app.orchestrator.coverage import coverage_intake_summary
-from app.orchestrator.intake_models import CoverageReport, SlotName
-from app.orchestrator.intake_slots import (
-    question_template,
-    slot_intake_brief,
-    symptom_display_name,
-)
+from app.orchestrator.intake_models import SlotName
 from app.services.generator import generate_from_messages, generator_model_configured
 
 _log = logging.getLogger(__name__)
@@ -27,6 +21,43 @@ _OFF_TOPIC_RE = re.compile(
     r")\b",
     re.I,
 )
+
+# Small intent sets. A composed live intake bubble must still ask this slot.
+# Comorbidities skips the off-topic regex because that pattern is the topic.
+_SLOT_INTENT_RE: dict[str, re.Pattern[str]] = {
+    "age": re.compile(r"\b(?:age|old|years?|birth|born)\b", re.I),
+    "sex": re.compile(r"\b(?:sex|male|female|gender)\b", re.I),
+    "comorbidities": re.compile(
+        r"\b(?:comorbid(?:ity|ities)?|health|conditions?|diabetes|arthritis|illness(?:es)?|medical\s+history|diagnosed)\b",
+        re.I,
+    ),
+    "symptom_anchor": re.compile(
+        r"\b(?:symptom|symptoms|pain|concern|body|area|bother\w*|hurt\w*)\b",
+        re.I,
+    ),
+    "symptom_quality": re.compile(
+        r"\b(?:feel|feels|feeling|describe|sharp|dull|aching|ache|burning|throbbing|stabbing|cramping|quality|like|type|kind|sort|character|sensation)\b",
+        re.I,
+    ),
+    "symptom_severity": re.compile(
+        r"\b(?:severe|severity|scale|intense|intensity|rating|rate|bad|strong|hurts?|ten|10)\b",
+        re.I,
+    ),
+    "symptom_duration": re.compile(
+        r"\b(?:long|duration|since|started|began|begin|weeks?|days?|months?|hours?|years?|going\s+on)\b",
+        re.I,
+    ),
+    "provocative": re.compile(
+        r"\b(?:worse|worsen\w*|aggravat\w*|trigger\w*|provok\w*|flare\w*|intensif\w*|increas\w*)\b",
+        re.I,
+    ),
+    "palliative": re.compile(
+        r"\b(?:better|help\w*|reliev\w*|ease\w*|improv\w*|sooth\w*|lessen\w*|reduc\w*|calms?|settles?)\b",
+        re.I,
+    ),
+}
+
+REPHRASE_MAX_CHARS = 1200
 
 _THINKING_TAG_RE = re.compile(r"<thinking>.*?</thinking>", re.DOTALL | re.IGNORECASE)
 _ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNORECASE)
@@ -95,124 +126,22 @@ def _sanitize_question(text: str) -> str:
     return ""
 
 
-def _format_checklist_block(checklist: list[dict[str, str]]) -> str:
-    if not checklist:
-        return "(empty — nothing extracted yet)"
-    lines: list[str] = []
-    for i, row in enumerate(checklist, 1):
-        lines.append(
-            f"  {i}. text={row.get('text', '')!r}  "
-            f"kind={row.get('kind', '')!r}  "
-            f"source={row.get('source', '')!r}  "
-            f"label={row.get('label', '')!r}"
-        )
-    return "\n".join(lines)
-
-
 def _question_matches_slot(question: str, slot: SlotName) -> bool:
-    if not question.strip():
-        return False
-    if slot == "comorbidities":
-        return True
-    if _OFF_TOPIC_RE.search(question):
-        return False
-    return True
+    """True when ``question`` still asks ``slot``.
 
-
-def _build_intake_messages(
-    *,
-    checklist: list[dict[str, str]],
-    conversation_history: list[dict[str, str]],
-    coverage: CoverageReport,
-    latest_user_message: str,
-    slot: SlotName,
-    display_name: str,
-    base_question: str,
-) -> list[dict[str, str]]:
-    topic = slot_intake_brief(slot, display_name=display_name)
-    user_block = (
-        "Rephrase ONE clinical intake question for the patient.\n\n"
-        f"REQUIRED TOPIC (do not change): {topic}\n"
-        f"BASE QUESTION (keep this meaning): {base_question}\n\n"
-        "Use the transcript and checklist only for context and wording — "
-        "do not introduce a different topic.\n"
-        "Rules:\n"
-        "- Output exactly one complete question sentence ending with ?.\n"
-        "- Output only the question — no reasoning, preamble, lists, or tags.\n"
-        "- Do not use <thinking> or <answer> tags.\n"
-        "- Stay focused on the required topic.\n"
-        "- Do not ask about medications or unrelated medical conditions "
-        "unless the base question already does.\n"
-        "- Do not give triage advice or a diagnosis.\n\n"
-        f"Coverage summary:\n{coverage_intake_summary(coverage)}\n\n"
-        f"Clinical checklist:\n{_format_checklist_block(checklist)}\n\n"
-        f"Latest patient message: {latest_user_message.strip() or '(none)'}\n"
-    )
-    messages: list[dict[str, str]] = []
-    for turn in conversation_history:
-        role = turn.get("role", "user")
-        if role not in ("user", "assistant"):
-            role = "user"
-        messages.append({"role": role, "content": turn.get("content", "")})
-    messages.append({"role": "user", "content": user_block})
-    return messages
-
-
-def generate_intake_question(
-    *,
-    checklist: list[dict[str, str]],
-    conversation_history: list[dict[str, str]],
-    coverage: CoverageReport,
-    latest_user_message: str,
-    slot: SlotName,
-    active_symptom_id: str | None,
-) -> tuple[str, str]:
+    Keywords are the topic check. Comorbidity questions may mention health
+    conditions, so the off-topic medication/condition regex does not apply
+    to that slot. Other slots still fail that regex.
     """
-    Return ``(question_text, reason)`` using the local generator LLM.
-
-    The planner picks the target slot; the LLM rephrases the template question
-    conversationally. Falls back to the template when the model is unavailable,
-    incomplete, or drifts off-topic.
-    """
-    instances = coverage.get("symptom_instances") or []
-    display = symptom_display_name(instances, active_symptom_id)
-    fallback = question_template(slot, display_name=display)
-    reason = f"llm_intake:missing:{slot}"
-    if active_symptom_id:
-        reason = f"{reason}:symptom={active_symptom_id}"
-
-    if not generator_model_configured():
-        _log.warning("intake LLM unavailable; using template for slot %s", slot)
-        return fallback, f"template_fallback:{reason}"
-
-    try:
-        messages = _build_intake_messages(
-            checklist=checklist,
-            conversation_history=conversation_history,
-            coverage=coverage,
-            latest_user_message=latest_user_message,
-            slot=slot,
-            display_name=display,
-            base_question=fallback,
-        )
-        raw = generate_from_messages(
-            messages,
-            max_new_tokens=INTAKE_MAX_NEW_TOKENS,
-            temperature=0.25,
-        )
-        question = _sanitize_question(raw)
-        if not question or not _question_matches_slot(question, slot):
-            detail = question[:80] if question else raw[:80]
-            _log.info(
-                "intake LLM unusable for slot %s (%r); using template",
-                slot,
-                detail,
-            )
-            return fallback, f"template_fallback:{reason}"
-        return question, reason
-    except Exception as exc:
-        _log.exception("intake LLM failed: %s", exc)
-        return fallback, f"template_fallback:{reason}"
+    text = (question or "").strip()
+    if not text:
+        return False
+    if slot != "comorbidities" and _OFF_TOPIC_RE.search(text):
+        return False
+    pattern = _SLOT_INTENT_RE.get(slot)
+    if pattern is None:
+        return False
+    return pattern.search(text) is not None
 
 
 REPHRASE_MAX_NEW_TOKENS = 512
@@ -223,43 +152,99 @@ _REPHRASE_SCHEMA: dict = {
 }
 
 
-def rephrase_assistant_text(text: str) -> str | None:
-    """Rewrite an intake assistant bubble; keep the same clinical ask. None on failure."""
+def _rephrase_prompt(
+    original: str,
+    *,
+    topic: str | None = None,
+    previous: str | None = None,
+) -> str:
+    cleaned_topic = (topic or "").strip()
+    if cleaned_topic:
+        topic_lines = (
+            f"Required topic: {cleaned_topic}\n"
+            "The rewrite must ask the same clinical thing as the original on that topic.\n"
+        )
+    else:
+        topic_lines = (
+            "Keep the same clinical meaning and ask the same thing as the original.\n"
+        )
+    prompt = (
+        "Rewrite the following musculoskeletal screening message as one "
+        "concise, plain-English patient-facing message.\n"
+        f"{topic_lines}"
+        "The rewritten wording must differ from the original. Do not copy it. "
+        "Do not copy the original sentences.\n"
+        "Do not add a second question, a diagnosis, triage advice, or "
+        "medications unless the original already asks about them.\n"
+        "If the message has a short preamble then a question, keep that shape.\n"
+        "Output only the rewritten message.\n\n"
+        f"Original:\n{original}\n"
+    )
+    if previous is not None:
+        prompt += (
+            "\nYour previous wording matched the original and must differ, "
+            "while keeping the same clinical task.\n"
+            f"Previous wording:\n{previous}\n"
+        )
+    return prompt
+
+
+def _parse_rephrase_text(raw: str) -> str:
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw.strip()
+    if isinstance(payload, dict):
+        return str(payload.get("text") or "").strip()
+    return ""
+
+
+def _rephrase_from_model(prompt: str) -> str:
+    raw = generate_from_messages(
+        [{"role": "user", "content": prompt}],
+        max_new_tokens=REPHRASE_MAX_NEW_TOKENS,
+        temperature=0.3,
+        response_mime_type="application/json",
+        response_schema=_REPHRASE_SCHEMA,
+    )
+    return _parse_rephrase_text(raw)
+
+
+def rephrase_assistant_text(
+    text: str,
+    *,
+    topic: str | None = None,
+) -> str | None:
+    """Rewrite an intake assistant bubble; keep the same clinical ask.
+
+    ``None`` means the model is unavailable. ``""`` means the model returned
+    no usable text, including a retry that raised. Callers treat empty text
+    as a validation failure.
+
+    When the first wording matches the original, one follow-up call says so
+    and asks for different wording. A second match is returned as-is; the
+    session caller refuses to save it.
+    """
     original = (text or "").strip()
     if not original:
         return None
     if not generator_model_configured():
         return None
-    prompt = (
-        "Rewrite the following musculoskeletal screening message in concise, "
-        "plain English.\n"
-        "Keep the same clinical meaning and the same question topic. "
-        "Do not add a new question, a diagnosis, triage advice, or extra facts.\n"
-        "If the message has a short preamble then a question, keep that shape.\n"
-        "Output only the rewritten message.\n\n"
-        f"Original:\n{original}\n"
-    )
     try:
-        raw = generate_from_messages(
-            [{"role": "user", "content": prompt}],
-            max_new_tokens=REPHRASE_MAX_NEW_TOKENS,
-            temperature=0.3,
-            response_mime_type="application/json",
-            response_schema=_REPHRASE_SCHEMA,
-        )
+        rewritten = _rephrase_from_model(_rephrase_prompt(original, topic=topic))
     except Exception as exc:  # noqa: BLE001
         _log.warning("rephrase LLM failed: %s", exc)
         return None
-    payload = None
+    if rewritten.strip() != original:
+        return rewritten
+    _log.info("rephrase matched the original; retrying once")
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        cleaned = raw.strip()
-        if cleaned:
-            return cleaned
-        return None
-    if isinstance(payload, dict):
-        rewritten = str(payload.get("text") or "").strip()
-        return rewritten or None
-    return None
-
+        retry = _rephrase_from_model(
+            _rephrase_prompt(original, topic=topic, previous=rewritten)
+        )
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("rephrase retry failed: %s", exc)
+        return ""
+    if retry.strip() == original:
+        _log.info("rephrase retry still matched the original")
+    return retry

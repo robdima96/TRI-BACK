@@ -84,7 +84,7 @@ def merge_checklist_items(
     out: list[dict[str, Any]] = ensure_checklist_ids([dict(x) for x in prior])
     seen = {content_dedupe_key(i) for i in out}
     for it in current_items:
-        d = it.model_dump()
+        d = it.model_dump(exclude_none=True)
         key = content_dedupe_key(d)
         if key in seen:
             continue

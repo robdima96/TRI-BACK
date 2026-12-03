@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from app.config import settings
@@ -18,6 +20,120 @@ _MISSING_GENAI = "google-genai not installed; pip install -e '.[generator-api]'"
 # ambient GOOGLE_CLOUD_* / GOOGLE_GENAI_USE_ENTERPRISE cannot override
 # TRI_BACK_VERTEX_*.
 _vertex_client: Any = None
+
+_USAGE_KEYS = ("prompt_tokens", "output_tokens", "total_tokens")
+
+
+@dataclass
+class _TurnUsage:
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    calls: int = 0
+
+
+# One chat request can call the generator several times (checklist, route, reply).
+# The request resets this, and each Vertex response adds its usage_metadata.
+_turn_usage: contextvars.ContextVar[_TurnUsage | None] = contextvars.ContextVar(
+    "tri_back_turn_usage",
+    default=None,
+)
+
+
+def begin_turn_usage() -> None:
+    """Start a fresh token counter for the current chat request."""
+    _turn_usage.set(_TurnUsage())
+
+
+def end_turn_usage() -> None:
+    """Drop the counter so a later call on this thread is not attributed here."""
+    _turn_usage.set(None)
+
+
+def _as_token_count(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def _meta_count(meta: Any, name: str) -> int | None:
+    if isinstance(meta, dict):
+        return _as_token_count(meta.get(name))
+    return _as_token_count(getattr(meta, name, None))
+
+
+def usage_from_metadata(meta: Any) -> dict[str, int] | None:
+    """Vertex ``usage_metadata`` as prompt, output (candidates + thoughts), and total.
+
+    Missing or non-numeric metadata returns None so a local backend is not given a fake count.
+    """
+    if meta is None:
+        return None
+    prompt = _meta_count(meta, "prompt_token_count")
+    candidates = _meta_count(meta, "candidates_token_count")
+    thoughts = _meta_count(meta, "thoughts_token_count")
+    reported = _meta_count(meta, "total_token_count")
+    if prompt is None and candidates is None and thoughts is None and reported is None:
+        return None
+    prompt_n = prompt or 0
+    output_n = (candidates or 0) + (thoughts or 0)
+    summed = prompt_n + output_n
+    total_n = reported if reported is not None and reported >= summed else summed
+    return {
+        "prompt_tokens": prompt_n,
+        "output_tokens": output_n,
+        "total_tokens": total_n,
+    }
+
+
+def note_response_usage(response: Any) -> None:
+    """Add one Vertex response onto the current request, when a counter is active."""
+    usage = _turn_usage.get()
+    if usage is None or response is None:
+        return
+    meta = getattr(response, "usage_metadata", None)
+    if meta is None and isinstance(response, dict):
+        meta = response.get("usage_metadata")
+    counted = usage_from_metadata(meta)
+    if counted is None:
+        return
+    usage.calls += 1
+    usage.prompt_tokens += counted["prompt_tokens"]
+    usage.output_tokens += counted["output_tokens"]
+    usage.total_tokens += counted["total_tokens"]
+
+
+def current_turn_usage() -> dict[str, int] | None:
+    """This request's Vertex total, or None when no counted API call happened."""
+    usage = _turn_usage.get()
+    if usage is None or usage.calls == 0:
+        return None
+    return {key: getattr(usage, key) for key in _USAGE_KEYS}
+
+
+def add_usage(prior: dict[str, Any] | None, turn: dict[str, Any] | None) -> dict[str, int] | None:
+    """Session total plus this request. None when neither side has a real count."""
+    def _side(value: dict[str, Any] | None) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    base = _side(prior)
+    extra = _side(turn)
+    if not base and not extra:
+        return None
+    if turn is None and not base:
+        return None
+    return {
+        key: int(base.get(key) or 0) + int(extra.get(key) or 0)
+        for key in _USAGE_KEYS
+    }
 
 DEFAULT_THINKING_LEVEL = "MINIMAL"
 _ALLOWED_THINKING = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
@@ -207,6 +323,7 @@ def generate_vertex(
                     contents=contents,
                     config=config,
                 )
+                note_response_usage(response)
                 return _extract_response_text(response)
             except GenerationEmptyError:
                 raise

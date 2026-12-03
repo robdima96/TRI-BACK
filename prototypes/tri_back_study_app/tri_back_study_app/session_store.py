@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import random
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,8 +20,31 @@ from typing import Any
 from tri_back_study_app.config import MAX_STORED_MESSAGES, SESSIONS_DIR
 
 _log = logging.getLogger(__name__)
-_STALE_RETRIES = 10
-_STALE_DELAY_SEC = 0.1
+_READ_ATTEMPTS = 3
+_REPLACE_ATTEMPTS = 5
+_SAVE_LOAD_ATTEMPTS = 3
+
+_SESSION_LOCKS_GUARD = threading.Lock()
+_SESSION_LOCKS: dict[str, threading.RLock] = {}
+
+_TURN_ID_SEQ_RE = re.compile(r"^msg_(\d+)(?:_u)?$")
+
+
+def _session_lock(session_id: str) -> threading.RLock:
+    key = (session_id or "").strip()
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _SESSION_LOCKS[key] = lock
+        return lock
+
+
+def _backoff_delay_sec(attempt: int) -> float:
+    """Bounded exponential backoff with jitter in [10ms, 80ms]."""
+    ceiling_ms = min(80.0, 10.0 * (2**attempt))
+    floor_ms = min(ceiling_ms, max(10.0, ceiling_ms * 0.75))
+    return random.uniform(floor_ms, ceiling_ms) / 1000.0
 
 
 def _is_stale_handle(exc: BaseException) -> bool:
@@ -28,48 +54,65 @@ def _is_stale_handle(exc: BaseException) -> bool:
     return "stale file handle" in msg or "errno 116" in msg
 
 
+def _is_transient_fs_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in {5, 32}:
+        return True
+    return _is_stale_handle(exc)
+
+
+def _next_seq_from_rows(rows: list[Any] | None) -> int:
+    highest = -1
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        match = _TURN_ID_SEQ_RE.fullmatch(str(row.get("message_id") or "").strip())
+        if match:
+            seq = int(match.group(1))
+            if seq > highest:
+                highest = seq
+    return highest + 1
+
+
 def _read_json_file(path: Path) -> dict[str, Any] | None:
-    last_exc: OSError | None = None
-    for attempt in range(_STALE_RETRIES):
+    for attempt in range(_READ_ATTEMPTS):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else None
         except json.JSONDecodeError as exc:
-            _log.warning("session load failed %s: %s", path, exc)
-            return None
-        except OSError as exc:
-            last_exc = exc
-            if not _is_stale_handle(exc) or attempt == _STALE_RETRIES - 1:
+            if attempt == _READ_ATTEMPTS - 1:
                 _log.warning("session load failed %s: %s", path, exc)
                 return None
-            time.sleep(_STALE_DELAY_SEC * (attempt + 1))
-    if last_exc is not None:
-        _log.warning("session load failed %s: %s", path, last_exc)
+            time.sleep(_backoff_delay_sec(attempt))
+        except OSError as exc:
+            if not _is_transient_fs_error(exc) or attempt == _READ_ATTEMPTS - 1:
+                _log.warning("session load failed %s: %s", path, exc)
+                return None
+            time.sleep(_backoff_delay_sec(attempt))
     return None
 
 
 def _write_json_file(path: Path, payload: dict[str, Any]) -> None:
     data = json.dumps(payload, ensure_ascii=False, indent=2)
-    tmp = path.with_suffix(".json.tmp")
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     last_exc: OSError | None = None
-    for attempt in range(_STALE_RETRIES):
-        try:
-            tmp.write_text(data, encoding="utf-8")
+    try:
+        for attempt in range(_REPLACE_ATTEMPTS):
             try:
-                tmp.replace(path)
-            except OSError:
-                # GCS FUSE often cannot rename; write in place instead.
-                path.write_text(data, encoding="utf-8")
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            return
-        except OSError as exc:
-            last_exc = exc
-            if not _is_stale_handle(exc) or attempt == _STALE_RETRIES - 1:
-                raise
-            time.sleep(_STALE_DELAY_SEC * (attempt + 1))
+                tmp.write_text(data, encoding="utf-8")
+                os.replace(tmp, path)
+                return
+            except OSError as exc:
+                last_exc = exc
+                if not _is_transient_fs_error(exc) or attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(_backoff_delay_sec(attempt))
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     if last_exc is not None:
         raise last_exc
 
@@ -97,6 +140,8 @@ _BOT_OWNED_KEYS = frozenset(
         "session_phase",
         "generator_backend",
         "generator_model",
+        "next_turn_id_seq",
+        "api_usage",
     }
 )
 
@@ -141,6 +186,7 @@ def _default_session(
         "last_active_at": now,
         "time_on_task_sec": 0.0,
         "turn_count": 0,
+        "next_turn_id_seq": 0,
         "messages": [],
         "engagement": {
             "turns": [],
@@ -158,10 +204,12 @@ def _default_session(
 def load_session(session_id: str) -> dict[str, Any] | None:
     if not session_id or not session_id.strip():
         return None
-    path = _session_file_path(session_id.strip())
-    if not path.is_file():
-        return None
-    return _read_json_file(path)
+    sid = session_id.strip()
+    with _session_lock(sid):
+        path = _session_file_path(sid)
+        if not path.is_file():
+            return None
+        return _read_json_file(path)
 
 
 def init_session(
@@ -197,33 +245,44 @@ def save_session(session_id: str, /, **fields: Any) -> None:
         return
     sid = session_id.strip()
     fields.pop("session_id", None)
+    incoming_seq = int(fields.pop("next_turn_id_seq", 0) or 0)
     # Drop any accidental bot-owned keys from study callers.
     for key in list(fields):
         if key in _BOT_OWNED_KEYS:
             fields.pop(key)
-    path = _session_file_path(sid)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing = None
-    for attempt in range(_STALE_RETRIES):
-        existing = load_session(sid)
-        if existing is not None:
+    with _session_lock(sid):
+        path = _session_file_path(sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing = None
+        for attempt in range(_SAVE_LOAD_ATTEMPTS):
+            existing = load_session(sid)
+            if existing is not None:
+                break
+            # Bot atomic replace briefly looks like a locked/stale file.
+            if path.is_file() and attempt < _SAVE_LOAD_ATTEMPTS - 1:
+                time.sleep(_backoff_delay_sec(attempt))
+                continue
             break
-        # Bot atomic replace on GCS FUSE briefly looks like a missing/stale file.
-        if path.is_file() and attempt < _STALE_RETRIES - 1:
-            time.sleep(_STALE_DELAY_SEC * (attempt + 1))
-            continue
-        break
-    if existing is None:
-        if path.is_file():
-            raise OSError(f"session load failed; refusing to overwrite {path}")
-        existing = {"session_id": sid}
-    existing.update(fields)
-    existing["session_id"] = sid
-    existing["last_active_at"] = _now_iso()
-    trimmed = existing.get("messages") or []
-    if isinstance(trimmed, list):
-        existing["messages"] = trimmed[-MAX_STORED_MESSAGES:]
-    _write_json_file(path, existing)
+        if existing is None:
+            if path.is_file():
+                raise OSError(f"session load failed; refusing to overwrite {path}")
+            existing = {"session_id": sid, "next_turn_id_seq": 0}
+        prior_seq = max(
+            int(existing.get("next_turn_id_seq") or 0),
+            incoming_seq,
+            _next_seq_from_rows(
+                existing.get("messages") if isinstance(existing.get("messages"), list) else None
+            ),
+        )
+        existing.update(fields)
+        existing["session_id"] = sid
+        existing["last_active_at"] = _now_iso()
+        trimmed = existing.get("messages") or []
+        if isinstance(trimmed, list):
+            prior_seq = max(prior_seq, _next_seq_from_rows(trimmed))
+            existing["messages"] = trimmed[-MAX_STORED_MESSAGES:]
+        existing["next_turn_id_seq"] = prior_seq
+        _write_json_file(path, existing)
 
 
 def list_session_files() -> list[dict[str, Any]]:
@@ -248,11 +307,12 @@ def sessions_for_current_admin(current_session_id: str) -> list[dict[str, Any]]:
     wanted = (current_session_id or "").strip()
     if not wanted:
         return []
-    return [
-        s
-        for s in list_session_files()
-        if (s.get("session_id") or "").strip() == wanted
-    ]
+    loaded = load_session(wanted)
+    if not isinstance(loaded, dict):
+        return []
+    if str(loaded.get("session_id") or "").strip() != wanted:
+        return []
+    return [loaded]
 
 
 def session_detail_for_current_admin(

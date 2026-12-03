@@ -291,6 +291,8 @@ _GLINER_LABELS_FOR_SLOT: dict[SlotName, frozenset[str]] = {
 def _rows_for_attribute_slot(
     checklist: list[dict[str, str]],
     slot: SlotName,
+    *,
+    require_confirmed_gliner: bool = False,
 ) -> list[ChecklistKey]:
     """Pattern rows plus matching GliNER attribute labels for a symptom slot."""
     kind_label = _ATTR_KINDS.get(slot)
@@ -307,6 +309,12 @@ def _rows_for_attribute_slot(
             if row.get("kind") != "ner_entity":
                 continue
             if row.get("label", "").casefold() != gliner_label:
+                continue
+            if (
+                require_confirmed_gliner
+                and str(row.get("source") or "") == "gliner"
+                and not bool(row.get("confirmed"))
+            ):
                 continue
             key = _row_key(row)
             if key not in seen:
@@ -336,6 +344,7 @@ def _link_attribute_keys(
     *,
     active_symptom_id: str | None,
     prior_assignments: dict[str, dict[str, list[ChecklistKey]]] | None = None,
+    require_confirmed_gliner: bool = False,
 ) -> dict[str, dict[SlotName, list[ChecklistKey]]]:
     """
     Map per-symptom slot -> checklist keys.
@@ -351,6 +360,18 @@ def _link_attribute_keys(
     if not instances:
         return by_symptom
 
+    valid_gliner_filtered: set[ChecklistKey] | None = None
+    if require_confirmed_gliner:
+        valid_gliner_filtered = set()
+        for slot in _ATTR_KINDS:
+            valid_gliner_filtered.update(
+                _rows_for_attribute_slot(
+                    checklist,
+                    slot,
+                    require_confirmed_gliner=True,
+                )
+            )
+
     assigned_globally: set[ChecklistKey] = set()
     if prior_assignments:
         for sid, slot_map in prior_assignments.items():
@@ -359,20 +380,33 @@ def _link_attribute_keys(
             for slot, keys in slot_map.items():
                 if slot not in by_symptom[sid]:
                     continue
-                kept = [_normalize_key(k) for k in keys if _keys_in_checklist(checklist, k)]
+                kept = [
+                    _normalize_key(k)
+                    for k in keys
+                    if _keys_in_checklist(checklist, k)
+                    and (valid_gliner_filtered is None or _normalize_key(k) in valid_gliner_filtered)
+                ]
                 by_symptom[sid][slot] = kept  # type: ignore[literal-required]
                 assigned_globally.update(kept)
 
     if len(instances) == 1:
         sid = instances[0]["symptom_id"]
         for slot in _ATTR_KINDS:
-            by_symptom[sid][slot] = _rows_for_attribute_slot(checklist, slot)  # type: ignore[literal-required]
+            by_symptom[sid][slot] = _rows_for_attribute_slot(  # type: ignore[literal-required]
+                checklist,
+                slot,
+                require_confirmed_gliner=require_confirmed_gliner,
+            )
         return by_symptom
 
     for slot in _ATTR_KINDS:
         available = [
             k
-            for k in _rows_for_attribute_slot(checklist, slot)
+            for k in _rows_for_attribute_slot(
+                checklist,
+                slot,
+                require_confirmed_gliner=require_confirmed_gliner,
+            )
             if k not in assigned_globally
         ]
         for key in available:
@@ -464,6 +498,7 @@ def evaluate_checklist_coverage(
     latest_user_message: str = "",
     symptom_slot_assignments: dict[str, dict[str, list[ChecklistKey]]] | None = None,
     preferred_body_parts: tuple[str, ...] | None = None,
+    require_confirmed_gliner: bool = False,
 ) -> tuple[
     CoverageReport,
     dict[str, dict[str, list[ChecklistKey]]],
@@ -503,6 +538,7 @@ def evaluate_checklist_coverage(
         instances,
         active_symptom_id=active_symptom_id,
         prior_assignments=merged_prior,
+        require_confirmed_gliner=require_confirmed_gliner,
     )
     new_assignments = assignments_from_linked(linked)
     session_missing, session_complete = _session_slots_status(

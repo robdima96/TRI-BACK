@@ -31,6 +31,16 @@ class PathSegment:
     is_specific: bool = False
 
 
+def format_path_segment(segment: PathSegment) -> str:
+    """Same path line the agent tools put in observations."""
+    if segment.via_mediation and segment.mediator:
+        return (
+            f"{segment.factor} -[{segment.relationship}]-> "
+            f"{segment.mediator} -> {segment.condition}"
+        )
+    return f"{segment.factor} -[{segment.relationship}]-> {segment.condition}"
+
+
 class GraphTraversalClient(Protocol):
     def paths_for_factors(self, factors: list[str]) -> list[PathSegment]: ...
 

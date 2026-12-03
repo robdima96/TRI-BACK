@@ -44,6 +44,28 @@ def scoring_segments(segments: list[PathSegment]) -> list[PathSegment]:
     return [seg for seg in segments if is_scoring_relationship(seg.relationship)]
 
 
+def convergence_for_condition(
+    segments: list[PathSegment],
+    condition: str,
+) -> tuple[list[str], list[str]]:
+    """Unique scoring-factor names for ``condition``, and those with ``is_specific``.
+
+    A direct edge and a mediated edge for the same factor count once.
+    ``CONFIRM_AGAINST`` is omitted. ``is_specific`` is read from the scoring
+    segment into this condition, not from an edge into a different condition.
+    """
+    specific_by_factor: dict[str, bool] = {}
+    for seg in scoring_segments(segments):
+        if seg.condition != condition or not seg.factor:
+            continue
+        specific_by_factor[seg.factor] = (
+            specific_by_factor.get(seg.factor, False) or bool(seg.is_specific)
+        )
+    names = sorted(specific_by_factor)
+    flagged = sorted(name for name, flag in specific_by_factor.items() if flag)
+    return names, flagged
+
+
 def _segment_score(seg: PathSegment) -> float:
     rel_key = _rel_key(seg.relationship)
     rel_w = _REL_WEIGHT.get(rel_key, 0.5)

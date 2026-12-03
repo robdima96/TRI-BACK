@@ -15,9 +15,9 @@ _BOT_ENV = _REPO_ROOT / "bot" / ".env"
 _KB_MANUAL = (
     _REPO_ROOT / "bot" / "Knowledge Base" / "Red Flags" / "chunks" / "manual"
 )
-_DEFAULT_CSV = _KB_MANUAL / "red_flags_edges_v4_2026.9.10.csv"
-_DEFAULT_INVENTORY = _KB_MANUAL / "red_flags_inventory_v4_2026.9.10.json"
-_DEFAULT_FACTORS = _KB_MANUAL / "red_flags_factors_v4_2026.9.10.csv"
+_DEFAULT_CSV = _KB_MANUAL / "red_flags_edges_v5_2026.12.2.csv"
+_DEFAULT_INVENTORY = _KB_MANUAL / "red_flags_inventory_v5_2026.12.2.json"
+_DEFAULT_FACTORS = _KB_MANUAL / "red_flags_factors_v5_2026.12.2.csv"
 
 
 def _resolve_env_path(var_name: str, fallback: Path) -> Path:

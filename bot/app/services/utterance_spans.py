@@ -33,7 +33,6 @@ _LEADING_POLARITY = re.compile(
     r")\b\s*(?:[,.\-–—:]+|\s+but\b)\s*",
     re.I,
 )
-_PUNCT_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
 _QUESTION_LABELS = frozenset({"label_1", "question", "1"})
 _STATEMENT_LABELS = frozenset({"label_0", "statement", "0"})
@@ -190,7 +189,9 @@ def split_idea_spans(text: str) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             _log.debug("SaT split failed; using fallback: %s", exc)
     if re.search(r"[.!?]", raw):
-        parts = [p.strip() for p in _PUNCT_SPLIT.split(raw) if p.strip()]
+        from app.services.wording_checks import split_sentences
+
+        parts = split_sentences(raw)
         if parts:
             return parts
     return [raw]

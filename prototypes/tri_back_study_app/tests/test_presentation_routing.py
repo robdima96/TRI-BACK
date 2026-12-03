@@ -4,8 +4,10 @@ import asyncio
 import json
 
 from tri_back_study_app.adapters.base import ChatTurnResult
+from tri_back_study_app.adapters.http_client import chat_turn_from_payload
 from tri_back_study_app.adapters.presentation import (
     PresentationAdapter,
+    apply_arm_presentation,
     get_presentation_adapter,
     simplify_disposition,
 )
@@ -47,6 +49,52 @@ def test_simplify_disposition_does_not_collapse_numbered_cot_leak():
     out = simplify_disposition(leaked)
     assert out != "`. 2."
     assert "emergency department" in out.casefold()
+
+
+def test_agentic_reasoning_names_the_concluded_condition_only():
+    trace = GraphTraversalTrace(
+        trace_id="agentic",
+        title="Agent walk",
+        inference="agentic",
+        concluded_condition="Non-specific Mechanical Cause",
+        matched_factors=["Male sex"],
+        condition_traversals=[
+            ConditionTraversal(condition="AAA", risk_score=0.0, rank=1, path_count=1),
+            ConditionTraversal(
+                condition="Non-specific Mechanical Cause",
+                risk_score=0.0,
+                rank=2,
+                path_count=1,
+                supporting_factors=["Movement-related pain"],
+            ),
+        ],
+    )
+    text = reasoning_text(trace)
+    assert "The conclusion is Non-specific Mechanical Cause" not in text
+    assert "factors support Non-specific Mechanical Cause" in text
+    assert "Movement-related pain" in text
+    assert "AAA" not in text
+    assert "leading triage concern" not in text.casefold()
+
+
+def test_agentic_reasoning_names_inspected_conditions_not_a_leader():
+    trace = GraphTraversalTrace(
+        trace_id="agentic",
+        title="Agent walk",
+        inference="agentic",
+        condition_traversals=[
+            ConditionTraversal(condition="AAA", risk_score=0.0, rank=1, path_count=1),
+            ConditionTraversal(
+                condition="Non-specific Mechanical Cause",
+                risk_score=0.0,
+                rank=2,
+                path_count=1,
+            ),
+        ],
+    )
+    text = reasoning_text(trace)
+    assert "Conditions inspected, in the order they were opened, were AAA" in text
+    assert "leading triage concern" not in text.casefold()
 
 
 def test_reasoning_is_narrative_not_debug_dump():
@@ -258,17 +306,20 @@ def test_arm2_gets_reasoning_not_graph(monkeypatch):
     assert all(c["source"] != "graph:conditions" for c in result.citations)
 
 
+_LONG_ADVICE = (
+    "Please arrange an in-person assessment soon. "
+    "Several features in the history need a clinician to review. "
+    "Bring prior imaging if available."
+)
+
+
 def test_arm1_simplifies_disposition_and_hides_extras(monkeypatch):
     async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
         return ChatTurnResult(
             session_id="s1",
-            response=(
-                "Please attend your nearest emergency department now. "
-                "Several red-flag factors raise concern for fracture. "
-                "Bring prior imaging if available."
-            ),
+            response=_LONG_ADVICE,
             coverage_ready=True,
-            escalated=True,
+            disposition_turn=True,
             graph_traversal={
                 "trace_id": "t1",
                 "title": "Traversal",
@@ -291,7 +342,109 @@ def test_arm1_simplifies_disposition_and_hides_extras(monkeypatch):
     assert result.reasoning_text is None
     assert result.has_graph is False
     assert "Bring prior imaging" not in result.response
-    assert "emergency department" in result.response
+    assert "in-person assessment" in result.response
+
+
+def test_arm1_does_not_trim_closing_prompt(monkeypatch):
+    full = (
+        "I think I have all the information I need. "
+        "Is there anything about your symptoms you haven't mentioned yet? "
+        'If so, please let me know, otherwise say "no".'
+    )
+
+    async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
+        return ChatTurnResult(
+            session_id="s1",
+            response=full,
+            coverage_ready=True,
+            disposition_turn=True,
+            closing_prompt=True,
+        )
+
+    monkeypatch.setattr(
+        "tri_back_study_app.adapters.presentation.call_chat_api",
+        fake_chat,
+    )
+    result = asyncio.run(PresentationAdapter(1).send_message("s1", "hi"))
+    assert result.response == full
+
+
+def test_arm1_leaves_hard_risk_intact(monkeypatch):
+    full = (
+        "Go to the emergency department now or call emergency services. "
+        "Do not wait to see if this settles. "
+        "Tell them your symptoms began suddenly."
+    )
+
+    async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
+        return ChatTurnResult(
+            session_id="s1",
+            response=full,
+            escalated=True,
+            coverage_ready=True,
+            disposition_turn=False,
+        )
+
+    monkeypatch.setattr(
+        "tri_back_study_app.adapters.presentation.call_chat_api",
+        fake_chat,
+    )
+    result = asyncio.run(PresentationAdapter(1).send_message("s1", "hi"))
+    assert result.response == full
+    assert result.reasoning_text is None
+    assert result.has_graph is False
+
+
+def test_arm1_does_not_trim_question_or_dormant_reply(monkeypatch):
+    question = (
+        "Where is the pain worst right now? "
+        "A short description of the spot is enough. "
+        "You can also mention anything that makes it worse."
+    )
+    dormant = (
+        "I was built to help you navigate the healthcare system. "
+        "I cannot provide a medical diagnosis. "
+        "If your symptoms have changed, please let me know in the chat."
+    )
+    replies = iter((question, dormant))
+
+    async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
+        text = next(replies)
+        return ChatTurnResult(
+            session_id="s1",
+            response=text,
+            question_mode=text is question,
+            coverage_ready=True,
+            disposition_turn=False,
+        )
+
+    monkeypatch.setattr(
+        "tri_back_study_app.adapters.presentation.call_chat_api",
+        fake_chat,
+    )
+    adapter = PresentationAdapter(1)
+    asked = asyncio.run(adapter.send_message("s1", "hi"))
+    later = asyncio.run(adapter.send_message("s1", "no change"))
+    assert asked.response == question
+    assert later.response == dormant
+
+
+def test_arm1_trims_a_later_recommendation(monkeypatch):
+    async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
+        return ChatTurnResult(
+            session_id="s1",
+            response=_LONG_ADVICE,
+            coverage_ready=True,
+            disposition_turn=True,
+        )
+
+    monkeypatch.setattr(
+        "tri_back_study_app.adapters.presentation.call_chat_api",
+        fake_chat,
+    )
+    result = asyncio.run(PresentationAdapter(1).send_message("s1", "it is worse"))
+    assert "Bring prior imaging" not in result.response
+    assert "in-person assessment" in result.response
 
 
 def test_arm3_gets_graph_not_reasoning(monkeypatch):
@@ -530,3 +683,85 @@ def test_arm3_disposition_shows_question_path_and_advice(monkeypatch):
     assert payload["disposition"]
     assert payload["intake"]["conditions"][0]["condition"] == "CES"
     assert payload["disposition"]["conditions"][0]["condition"] == "AAA"
+
+
+def _sample_turn() -> ChatTurnResult:
+    return ChatTurnResult(
+        session_id="s1",
+        response=(
+            "Please arrange an in-person assessment soon. "
+            "Several features in the history need a clinician to review. "
+            "Bring prior imaging if available."
+        ),
+        citations=[
+            {"chunk_id": "r_1", "source": "title: Example paper", "snippet": "n", "score": 0.8},
+            {"chunk_id": "", "source": "graph:conditions", "snippet": "x", "score": 0.5},
+        ],
+        disposition_turn=True,
+        coverage_ready=True,
+        graph_traversal={
+            "trace_id": "t1",
+            "title": "Traversal",
+            "matched_factors": ["Severe pain"],
+            "candidate_conditions": ["Fracture"],
+            "condition_traversals": [
+                {
+                    "condition": "Fracture",
+                    "risk_score": 1.0,
+                    "rank": 1,
+                    "path_count": 1,
+                    "supporting_factors": ["Severe pain"],
+                    "steps": [
+                        {"step": 1, "action": "match_factor", "factor": "Severe pain"},
+                    ],
+                    "nodes": [],
+                    "edges": [],
+                    "highlight": {"node_ids": [], "edge_ids": []},
+                }
+            ],
+            "steps": [],
+            "highlight": {"node_ids": [], "edge_ids": []},
+            "nodes": [],
+            "edges": [],
+        },
+    )
+
+
+def test_apply_arm_presentation_matches_adapter(monkeypatch):
+    async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
+        return _sample_turn()
+
+    monkeypatch.setattr(
+        "tri_back_study_app.adapters.presentation.call_chat_api",
+        fake_chat,
+    )
+    for arm in (1, 2, 3):
+        via_adapter = asyncio.run(PresentationAdapter(arm).send_message("s1", "hi"))
+        direct = apply_arm_presentation(_sample_turn(), arm)
+        assert via_adapter.response == direct.response
+        assert via_adapter.reasoning_text == direct.reasoning_text
+        assert via_adapter.graph_json == direct.graph_json
+        assert via_adapter.has_graph == direct.has_graph
+        assert via_adapter.citations == direct.citations
+
+
+def test_chat_turn_from_payload_maps_flags():
+    turn = chat_turn_from_payload(
+        {
+            "session_id": "s9",
+            "response": "How long?",
+            "question_mode": True,
+            "closing_prompt": False,
+            "disposition_turn": False,
+            "coverage_ready": True,
+            "escalated": False,
+            "questions_asked": 2,
+            "citations": [],
+        },
+        round_trip_ms=12.5,
+    )
+    assert turn.session_id == "s9"
+    assert turn.question_mode is True
+    assert turn.coverage_ready is True
+    assert turn.questions_asked == 2
+    assert turn.round_trip_ms == 12.5

@@ -35,11 +35,8 @@ _force_env("GENERATOR_DIR", "__pytest_no_generator__")
 _force_env("GENERATOR_BACKEND", "local")
 os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
 
-# Deterministic disposition in unit tests unless a test opts into agentic.
+# Deterministic disposition in unit tests unless a test opts into bayesian.
 os.environ.setdefault("TRI_BACK_DISPOSITION_MODE", "deterministic")
-
-# Deterministic factor matching unless a test opts into the LLM cross-check.
-_force_env("LLM_FACTOR_MATCH", "0")
 
 # Public-host API key must not break local chat route tests.
 _pop_env("BOT_API_KEY")
@@ -72,12 +69,13 @@ def isolate_session_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.fixture(autouse=True)
-def isolate_langgraph_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def isolate_langgraph_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Per-test SQLite checkpointer and a fresh compiled graph on ``app.main``."""
     from app.config import settings
     from app.orchestrator import checkpointing
     from app.orchestrator.graph import build_chat_graph
 
+    checkpointing.close_checkpointer()
     monkeypatch.setattr(
         settings,
         "checkpoint_sqlite_path",
@@ -88,8 +86,12 @@ def isolate_langgraph_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     import app.main as main_module
 
+    monkeypatch.setattr(main_module, "_cached_graph_probe", None)
+    monkeypatch.setattr(main_module, "_cached_graph_probe_fn", None)
     monkeypatch.setattr(
         main_module,
         "chat_graph",
         build_chat_graph(checkpointer=checkpointing.get_checkpointer()),
     )
+    yield
+    checkpointing.close_checkpointer()

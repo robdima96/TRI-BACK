@@ -53,49 +53,50 @@ def simplify_disposition(text: str, *, max_sentences: int = 2) -> str:
     return " ".join(chosen)
 
 
+def apply_arm_presentation(result: ChatTurnResult, group_id: int) -> ChatTurnResult:
+    """Arm 1, 2, or 3 presentation. Mutates and returns ``result``.
+
+    Arm 1 shortens a disposition to two sentences and hides reasoning and the
+    graph. Arm 2 adds the chain-of-thought narrative. Arm 3 adds the traversal
+    graph on non-question turns. Any other group id hides both extras.
+    """
+    result.citations = filter_display_citations(result.citations)
+    traversal = BotTraversalClient()
+    trace = traversal.from_chat_response(result)
+    if group_id == 1:
+        if result.disposition_turn and not result.closing_prompt:
+            result.response = simplify_disposition(result.response)
+        result.reasoning_text = None
+        result.graph_json = None
+        result.has_graph = False
+    elif group_id == 2:
+        result.reasoning_text = (reasoning_text(trace) or None) if trace else None
+        result.graph_json = None
+        result.has_graph = False
+    elif group_id == 3:
+        result.reasoning_text = None
+        if result.question_mode:
+            result.graph_json = None
+            result.has_graph = False
+        else:
+            intake_trace = traversal.intake_from_chat_response(result)
+            payload = arm3_keyed_json(intake=intake_trace, disposition=trace)
+            result.graph_json = payload
+            result.has_graph = bool(payload)
+    else:
+        result.reasoning_text = None
+        result.graph_json = None
+        result.has_graph = False
+    return result
+
+
 class PresentationAdapter:
     def __init__(self, group_id: int) -> None:
         self.group_id = group_id
-        self._traversal = BotTraversalClient()
 
     async def send_message(self, session_id: str, message: str) -> ChatTurnResult:
         result = await call_chat_api(session_id, message)
-        # Keep full citation inventory on graph_traversal / bot payload; UI
-        # messages get literature-facing chips only.
-        result.citations = filter_display_citations(result.citations)
-        trace = self._traversal.from_chat_response(result)
-
-        # Arm 1: simplified disposition text only (no CoT, no graph).
-        # Arm 2: disposition + chain-of-thought narrative from traversal.
-        # Arm 3: disposition + Cytoscape / traversal graph panel.
-        if self.group_id == 1:
-            if trace or result.coverage_ready or result.escalated:
-                result.response = simplify_disposition(result.response)
-            result.reasoning_text = None
-            result.graph_json = None
-            result.has_graph = False
-        elif self.group_id == 2:
-            if trace:
-                result.reasoning_text = reasoning_text(trace) or None
-            else:
-                result.reasoning_text = None
-            result.graph_json = None
-            result.has_graph = False
-        elif self.group_id == 3:
-            result.reasoning_text = None
-            if result.question_mode:
-                result.graph_json = None
-                result.has_graph = False
-            else:
-                intake_trace = self._traversal.intake_from_chat_response(result)
-                payload = arm3_keyed_json(intake=intake_trace, disposition=trace)
-                result.graph_json = payload
-                result.has_graph = bool(payload)
-        else:
-            result.reasoning_text = None
-            result.graph_json = None
-            result.has_graph = False
-        return result
+        return apply_arm_presentation(result, self.group_id)
 
     async def rephrase_message(self, session_id: str, message_id: str) -> ChatTurnResult:
         return await call_rephrase_api(session_id, message_id)

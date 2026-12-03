@@ -25,9 +25,9 @@ if (-not $RepoRoot) {
   $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..\..\..\..")).Path
 }
 
-$GraphCsv = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_edges_v4_2026.9.10.csv"
-$GraphFactors = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_factors_v4_2026.9.10.csv"
-$GraphInv = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_inventory_v4_2026.9.10.json"
+$GraphCsv = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_edges_v5_2026.12.2.csv"
+$GraphFactors = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_factors_v5_2026.12.2.csv"
+$GraphInv = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_inventory_v5_2026.12.2.json"
 
 if (-not (Test-Path $GraphCsv)) { throw "Missing graph CSV: $GraphCsv" }
 if (-not (Test-Path $GraphFactors)) { throw "Missing factors CSV: $GraphFactors" }
@@ -65,10 +65,10 @@ if (-not $exists) {
   gcloud storage buckets create $bucketUri --project=$ProjectId --location=$Region --uniform-bucket-level-access
 }
 
-Write-Host "Uploading knowledge graph v4 ..."
-gcloud storage cp "$GraphCsv" "$bucketUri/graph/v4/red_flags_edges_v4_2026.9.10.csv"
-gcloud storage cp "$GraphFactors" "$bucketUri/graph/v4/red_flags_factors_v4_2026.9.10.csv"
-gcloud storage cp "$GraphInv" "$bucketUri/graph/v4/red_flags_inventory_v4_2026.9.10.json"
+Write-Host "Uploading knowledge graph v5 ..."
+gcloud storage cp "$GraphCsv" "$bucketUri/graph/v5/red_flags_edges_v5_2026.12.2.csv"
+gcloud storage cp "$GraphFactors" "$bucketUri/graph/v5/red_flags_factors_v5_2026.12.2.csv"
+gcloud storage cp "$GraphInv" "$bucketUri/graph/v5/red_flags_inventory_v5_2026.12.2.json"
 
 Write-Host "Uploading GliNER model tree (may take a while) ..."
 gcloud storage rsync --recursive "$GliNERDir" "$bucketUri/models/gliner"
@@ -94,7 +94,7 @@ Write-Host "Done. Mount gs://$Bucket at /mnt/tri-back on tri-back."
 Write-Host "  TRI_BACK_GLINER_MODEL_DIR=/mnt/tri-back/models/gliner"
 Write-Host "  TRI_BACK_QUERY_CLASSIFIER_DIR=/mnt/tri-back/models/query_classifier"
 Write-Host "  TRI_BACK_SAT_SPLITTER_DIR=/mnt/tri-back/models/sat_splitter"
-Write-Host "  TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v4/red_flags_edges_v4_2026.9.10.csv"
-Write-Host "  TRI_BACK_GRAPH_FACTORS=/mnt/tri-back/graph/v4/red_flags_factors_v4_2026.9.10.csv"
-Write-Host "  TRI_BACK_GRAPH_INVENTORY=/mnt/tri-back/graph/v4/red_flags_inventory_v4_2026.9.10.json"
+Write-Host "  TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v5/red_flags_edges_v5_2026.12.2.csv"
+Write-Host "  TRI_BACK_GRAPH_FACTORS=/mnt/tri-back/graph/v5/red_flags_factors_v5_2026.12.2.csv"
+Write-Host "  TRI_BACK_GRAPH_INVENTORY=/mnt/tri-back/graph/v5/red_flags_inventory_v5_2026.12.2.json"
 Write-Host "  TRI_BACK_SESSION_STORE_DIR=/mnt/tri-back/sessions"

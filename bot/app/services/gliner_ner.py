@@ -92,13 +92,47 @@ def _get_gliner_model() -> Any:
     return _gliner_model if _gliner_model is not False else None
 
 
-def gliner_items_from_text(text: str) -> list[dict[str, str]]:
-    """GliNER spans as ``{text, label}`` dicts."""
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _bounds_for_span(text: str, word: str, start: Any, end: Any) -> tuple[int, int] | None:
+    """Prefer the model's character offsets; fall back to the first exact copy."""
+    s = _as_int(start)
+    e = _as_int(end)
+    if s is not None and e is not None and 0 <= s <= e <= len(text):
+        chunk = text[s:e]
+        if chunk == word or chunk.strip() == word:
+            lead = len(chunk) - len(chunk.lstrip())
+            trail = len(chunk) - len(chunk.rstrip())
+            s += lead
+            e -= trail
+            if e > s:
+                return s, e
+    idx = text.find(word)
+    if idx < 0:
+        return None
+    return idx, idx + len(word)
+
+
+def gliner_items_from_text(text: str) -> list[dict[str, Any]]:
+    """GliNER spans as ``{text, label, start, end}`` dicts.
+
+    Offsets are character indexes into ``text``. The same word in two places
+    stays two spans so a later denial can be told apart from an earlier report.
+    """
     model = _get_gliner_model()
     if not model or not text.strip():
         return []
     labels = gliner_labels()
-    raw: list[dict[str, str]] = []
+    raw: list[dict[str, Any]] = []
+    seen: set[tuple[int, int, str]] = set()
     try:
         spans = model.predict_entities(
             text,
@@ -109,10 +143,20 @@ def gliner_items_from_text(text: str) -> list[dict[str, str]]:
             w = (span.get("text") or span.get("word") or "").strip()
             if not w or len(w) < 2:
                 continue
+            bounds = _bounds_for_span(text, w, span.get("start"), span.get("end"))
+            if bounds is None:
+                continue
+            start, end = bounds
+            key = (start, end, w.casefold())
+            if key in seen:
+                continue
+            seen.add(key)
             raw.append(
                 {
-                    "text": w,
+                    "text": text[start:end],
                     "label": str(span.get("label", span.get("entity_group", ""))),
+                    "start": start,
+                    "end": end,
                 }
             )
     except Exception as e:

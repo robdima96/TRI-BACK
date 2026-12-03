@@ -1,0 +1,26 @@
+{% if embedded %}
+<div class="card side-card" style="padding:14px">
+{% else %}
+<form class="card side-card" method="post" action="/knobs" style="padding:14px">
+  <input type="hidden" name="next" value="{{ next }}" />
+{% endif %}
+  <h2>Prompt and knobs</h2>
+  <p class="sub">
+    {% if embedded %}
+      These settings are saved with the run.
+    {% else %}
+      Saved here, then used by the next patient run and by manual chat's disposition mode.
+    {% endif %}
+  </p>
+  <textarea class="prompt" name="prompt">{{ prompt }}</textarea>
+  {% include "knob_fields.html" %}
+  {% if not embedded %}
+    <div class="actions">
+      <button type="submit">Save</button>
+    </div>
+  {% endif %}
+{% if embedded %}
+</div>
+{% else %}
+</form>
+{% endif %}

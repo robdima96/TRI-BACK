@@ -24,7 +24,7 @@ LOW_BACK_INTRO_MESSAGE = (
     "Hi, I'm TRI-BACK. I'm designed to help rule out any concerning patterns "
     "with your low back pain. This is not a medical diagnosis. If you "
     "think you have an emergency, seek urgent care right away. When you're ready, "
-    "let's start with your age and the sex you were assigned at birth.",
+    "let's start with your age and the sex you were assigned at birth."
 )
 
 

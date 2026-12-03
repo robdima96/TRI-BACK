@@ -237,50 +237,35 @@ def test_canned_dormant_hides_seeded_graph_and_skips_disposition_append():
     assert merged["orchestrator_history"][0]["coverage_ready"] is True
 
 
-def test_generator_failure_stays_in_intake_and_retries():
-    import app.orchestrator.graph as graph_mod
-    import app.orchestrator.nodes as nodes
+def test_generator_failure_stays_in_intake_and_retries(monkeypatch):
+    import app.services.agentic_graph_rag.route_loop as route_loop
     from app.services.generator import GENERATOR_SYSTEM_FAILURE_TEXT
 
-    def _stub_plan(state):
-        state["question_mode"] = False
-        return state
+    monkeypatch.setattr(route_loop, "_default_model", lambda messages: "")
 
-    with (
-        patch.object(nodes, "plan_question_node", _stub_plan),
-        patch.object(graph_mod, "plan_question_node", _stub_plan),
-        patch(
-            "app.services.generator.generate_response_result",
-            return_value=(GENERATOR_SYSTEM_FAILURE_TEXT, "empty"),
-        ),
-        patch(
-            "app.services.rag.chunk_retrieval.retrieve_rag_chunk_matches",
-            return_value=[],
-        ),
-    ):
-        graph = graph_mod.build_chat_graph()
-        config = {"configurable": {"thread_id": "gen-fail-1"}}
-        first = graph.invoke(
-            {
-                "session_id": "gen-fail-1",
-                "messages": [HumanMessage(content="low back pain for a week")],
-            },
-            config,
-        )
-        assert (first.get("session_phase") or INTAKE_PHASE) == INTAKE_PHASE
-        assert first["escalated"] is False
-        assert first["generator_failed"] is True
-        assert first["final_response"] == GENERATOR_SYSTEM_FAILURE_TEXT
+    graph = build_chat_graph()
+    config = {"configurable": {"thread_id": "gen-fail-1"}}
+    first = graph.invoke(
+        {
+            "session_id": "gen-fail-1",
+            "messages": [HumanMessage(content="low back pain for a week")],
+        },
+        config,
+    )
+    assert (first.get("session_phase") or INTAKE_PHASE) == INTAKE_PHASE
+    assert first["escalated"] is False
+    assert first["generator_failed"] is True
+    assert first["final_response"] == GENERATOR_SYSTEM_FAILURE_TEXT
 
-        second = graph.invoke(
-            {
-                "session_id": "gen-fail-1",
-                "messages": [HumanMessage(content="ok try again")],
-            },
-            config,
-        )
-        assert second["final_response"] != DORMANT_REPLY
-        assert (second.get("session_phase") or INTAKE_PHASE) == INTAKE_PHASE
+    second = graph.invoke(
+        {
+            "session_id": "gen-fail-1",
+            "messages": [HumanMessage(content="ok try again")],
+        },
+        config,
+    )
+    assert second["final_response"] != DORMANT_REPLY
+    assert (second.get("session_phase") or INTAKE_PHASE) == INTAKE_PHASE
 
 
 def test_risk_turn_after_question_keeps_prior_orchestrator_row():
@@ -394,3 +379,46 @@ def test_resume_does_not_infer_dormant_from_generator_failure_stub():
         }
     )
     assert patch["session_phase"] == INTAKE_PHASE
+
+
+def test_dormant_reply_passes_negation_check():
+    from app.services.wording_checks import dormant_obligations_met
+
+    assert dormant_obligations_met(DORMANT_REPLY)
+
+
+def test_voice_locked_dormant_uses_text_only_when_obligations_hold():
+    from app.orchestrator.nodes import dormant_reply_node
+
+    good = (
+        "I cannot provide a diagnosis. "
+        "Tell me if your symptoms have changed."
+    )
+    with patch(
+        "app.services.locked_voice.generator_model_configured",
+        return_value=True,
+    ), patch(
+        "app.services.locked_voice.generate_from_messages",
+        return_value=good,
+    ):
+        out = dormant_reply_node({})
+    assert out["final_response"] == good
+    assert out["draft_response"] == good
+    assert out["canned_dormant"] is True
+    assert out["session_phase"] == DORMANT_PHASE
+    assert out["question_mode"] is False
+    assert out["escalated"] is False
+
+    bad = "Please go to the emergency department. This is a diagnosis."
+    with patch(
+        "app.services.locked_voice.generator_model_configured",
+        return_value=True,
+    ), patch(
+        "app.services.locked_voice.generate_from_messages",
+        return_value=bad,
+    ):
+        failed = dormant_reply_node({})
+    assert failed["final_response"] == DORMANT_REPLY
+    assert failed["canned_dormant"] is True
+    assert failed["question_mode"] is False
+    assert failed["session_phase"] == DORMANT_PHASE

@@ -1,8 +1,16 @@
-"""Named risk flags + escalation. Matches **extracted** checklist text and the message.
+"""Hard-risk safety catalog and policy gate (:data:`RISK_CATALOG`, :func:`apply_policy`).
 
-Policy ids are keys in :data:`RISK_CATALOG`. Any substring match (on normalized
-checklist item text and on the user message) triggers that risk for escalation
-to the ER/urgent-care copy in :func:`apply_policy`.
+Architectural invariants:
+- ``RISK_CATALOG`` is intentionally restricted to immediately life-threatening general
+  emergencies (``suicide_self_harm``, ``chest_pain``, ``respiratory_distress``).
+  Musculoskeletal red-flag syndromes (``CES``, ``AAA``, ``DVT``, fracture, infection,
+  malignancy) are reasoned over by the ``route`` clinical graph/Bayesian pipeline.
+- Every catalog term is precompiled with word boundaries and gated by span polarity
+  (:func:`polarity_for_span` ``!= "denied"``) so routine screening denials such as
+  ``"lower back pain, no chest pain or shortness of breath"`` never trigger false
+  emergency escalations.
+- ``escalated=True`` is reserved strictly for ``RISK_CATALOG`` hits (driving the study
+  UI emergency banner and locking ``session_phase`` to ``dormant``).
 """
 
 from __future__ import annotations
@@ -10,6 +18,11 @@ from __future__ import annotations
 import re
 
 from app.schemas import ClinicalChecklist
+from app.services.rag.factor_polarity import (
+    FACTOR_STATE_DENIED,
+    map_span_into_message,
+    polarity_for_span,
+)
 
 # Hard escalate is limited to immediately life-threatening presentations.
 # Low-back red-flag clusters (CES / AAA / DVT / fracture / infection /
@@ -46,23 +59,79 @@ RISK_CATALOG: dict[str, frozenset[str]] = {
 
 # processing
 _WS = re.compile(r"\s+")
+
+
 def _norm(s: str) -> str:
     s = s.casefold().strip()
     s = _WS.sub(" ", s)
     return s
+
+
+def _compile_risk_term(term: str) -> re.Pattern[str]:
+    norm_term = _norm(term)
+    escaped = re.escape(norm_term)
+    prefix = r"\b" if norm_term and re.match(r"\w", norm_term[0]) else ""
+    suffix = r"\b" if norm_term and re.match(r"\w", norm_term[-1]) else ""
+    return re.compile(rf"{prefix}{escaped}{suffix}", re.IGNORECASE)
+
+
+_RISK_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    rid: tuple((term, _compile_risk_term(term)) for term in sorted(terms))
+    for rid, terms in RISK_CATALOG.items()
+}
+
+
+def _has_non_denied_risk_match(
+    text: str,
+    pattern: re.Pattern[str],
+    *,
+    source_message: str | None = None,
+) -> bool:
+    """True when ``pattern`` hits a span that is not explicitly negated.
+
+    Invariant: uses ``!= FACTOR_STATE_DENIED`` (rather than ``== AFFIRMED``) so hedged
+    or uncertain emergency mentions ("not sure if I'm having chest pain") still escalate
+    conservatively while clear denials ("no chest pain") pass through.
+    """
+    for match in pattern.finditer(text):
+        if source_message:
+            ctx, s, e = map_span_into_message(
+                text, match.start(), match.end(), source_message
+            )
+        else:
+            ctx, s, e = text, match.start(), match.end()
+        if polarity_for_span(ctx, s, e) != FACTOR_STATE_DENIED:
+            return True
+    return False
+
 
 # risk detection in message_normalized AND checklist.items
 def hits_for_clinical_path(
     checklist: ClinicalChecklist, message_normalized: str
 ) -> list[str]:
     hits: set[str] = set()
-    texts = [message_normalized, *(it.text for it in checklist.items)]
-    blob = " \n".join(_norm(t) for t in texts if t)
-    # scan RISK_CATALOG against the unified text blob
-    for rid, terms in RISK_CATALOG.items():
-        for term in terms:
-            if term in blob or term in _norm(message_normalized):
-                hits.add(rid)
+    msg_norm = _norm(message_normalized or "")
+    item_norms = [_norm(it.text) for it in checklist.items if it.text and _norm(it.text)]
+
+    for rid, compiled_terms in _RISK_PATTERNS.items():
+        matched = False
+        if msg_norm:
+            for _term, pat in compiled_terms:
+                if _has_non_denied_risk_match(msg_norm, pat):
+                    hits.add(rid)
+                    matched = True
+                    break
+        if matched:
+            continue
+        for item_text in item_norms:
+            for _term, pat in compiled_terms:
+                if _has_non_denied_risk_match(
+                    item_text, pat, source_message=msg_norm or None
+                ):
+                    hits.add(rid)
+                    matched = True
+                    break
+            if matched:
                 break
     return sorted(hits)
 

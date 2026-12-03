@@ -12,6 +12,7 @@ from app.session_enrichment import (
     engagement_from_messages,
     exposed_chat_graph_fields,
     hide_participant_graphs,
+    is_disposition_turn,
     skip_disposition_record,
     slim_factor_matching_audit,
     split_checklist_by_source,
@@ -65,7 +66,7 @@ def test_turn_extraction_record_includes_llm_enrichment():
         {
             "text": "low back pain",
             "kind": "ner_entity",
-            "source": "llm",
+            "source": "enricher",
             "label": "symptom",
         }
     ]
@@ -211,6 +212,26 @@ def test_orchestrator_snapshot_includes_factor_states():
     assert snap["factor_states"] == {"Bladder dysfunction": "denied"}
 
 
+def test_disposition_turn_is_advice_only():
+    advice = {
+        "question_mode": False,
+        "canned_dormant": False,
+        "generator_failed": False,
+        "escalated": False,
+        "session_phase": "dormant",
+    }
+    assert is_disposition_turn(advice)
+    assert is_disposition_turn(dict(advice))
+    assert not is_disposition_turn({**advice, "question_mode": True})
+    assert not is_disposition_turn({**advice, "escalated": True})
+    assert not is_disposition_turn({**advice, "canned_dormant": True})
+    assert not is_disposition_turn({**advice, "closing_prompt": True})
+    assert not is_disposition_turn(
+        {**advice, "generator_failed": True, "session_phase": "intake"}
+    )
+    assert not is_disposition_turn({**advice, "session_phase": "intake"})
+
+
 def test_disposition_skipped_on_question_mode():
     assert (
         build_disposition_record(
@@ -318,6 +339,54 @@ def test_merge_appends_disposition_history():
     assert len(merged["disposition_history"]) == 1
     assert merged["matched_factors"] == ["Diabetes"]
     assert merged["graph_traversal"]["trace_id"] == "d1"
+
+
+def test_intake_stamp_uses_paired_assistant_id_not_turn_index():
+    merged = merge_session_fields(
+        {"session_id": "s1", "intake_history": [], "messages": []},
+        {
+            "messages": [
+                {"role": "assistant", "content": "Welcome."},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "How old are you?"},
+            ],
+            "orchestrator": {"question_mode": True, "questions_asked": 1},
+            "intake": {
+                "turn_index": 1,
+                "slot_being_asked": "age",
+                "asked_factor": None,
+                "question_reason": "template",
+            },
+        },
+    )
+    assert merged["messages"][0].get("message_id") in (None, "")
+    assert merged["messages"][1]["message_id"] == "msg_000_u"
+    assert merged["messages"][2]["message_id"] == "msg_000"
+    assert merged["intake_history"][0]["message_id"] == "msg_000"
+    assert merged["intake_history"][0]["slot_being_asked"] == "age"
+
+    later = merge_session_fields(
+        merged,
+        {
+            "messages": [
+                {"role": "assistant", "content": "Welcome."},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "How old are you?"},
+                {"role": "user", "content": "47"},
+                {"role": "assistant", "content": "What sex were you assigned at birth?"},
+            ],
+            "intake": {
+                "turn_index": 2,
+                "slot_being_asked": "sex",
+                "asked_factor": None,
+            },
+        },
+    )
+    assert later["intake_history"][0]["message_id"] == "msg_000"
+    assert later["intake_history"][0]["slot_being_asked"] == "age"
+    assert later["messages"][4]["message_id"] == "msg_001"
+    assert later["intake_history"][1]["message_id"] == "msg_001"
+    assert later["intake_history"][1]["slot_being_asked"] == "sex"
 
 
 def test_merge_appends_intake_history_and_preserves_on_disposition():
@@ -471,6 +540,71 @@ def test_merge_messages_keeps_study_intro_prefix_and_feedback():
     assert merged[1]["content"] == "low back pain"
     assert merged[2]["feedback"]["rating"] == "down"
     assert merged[2]["message_id"] == "msg_000"
+
+
+def test_fill_keeps_study_ids_and_assigns_when_absent():
+    kept = merge_session_fields(
+        {
+            "messages": [
+                {"role": "user", "content": "hi", "message_id": "msg_000_u"},
+                {
+                    "role": "assistant",
+                    "content": "How old are you?",
+                    "message_id": "msg_000",
+                },
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "How old are you?"},
+            ],
+            "orchestrator": {"question_mode": True, "questions_asked": 1},
+        },
+    )
+    assert kept["messages"][0]["message_id"] == "msg_000_u"
+    assert kept["messages"][1]["message_id"] == "msg_000"
+
+    fresh = merge_session_fields(
+        {"messages": []},
+        {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "How old are you?"},
+            ],
+            "orchestrator": {"question_mode": True},
+        },
+    )
+    assert fresh["messages"][0]["message_id"] == "msg_000_u"
+    assert fresh["messages"][1]["message_id"] == "msg_000"
+    assert fresh["messages"][1]["question_mode"] is True
+
+    with_intro = merge_session_fields(
+        {"messages": []},
+        {
+            "messages": [
+                {"role": "assistant", "content": "Welcome.", "message_id": "msg_intro"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "How old are you?"},
+            ]
+        },
+    )
+    assert with_intro["messages"][0]["message_id"] == "msg_intro"
+    assert with_intro["messages"][1]["message_id"] == "msg_000_u"
+    assert with_intro["messages"][2]["message_id"] == "msg_000"
+
+    unlabeled_intro = merge_session_fields(
+        {"messages": []},
+        {
+            "messages": [
+                {"role": "assistant", "content": "Welcome."},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "How old are you?"},
+            ]
+        },
+    )
+    assert unlabeled_intro["messages"][0].get("message_id") in (None, "")
+    assert unlabeled_intro["messages"][2]["message_id"] == "msg_000"
 
 
 def test_merge_session_fields_keeps_feedback_when_bot_rewrites_messages():

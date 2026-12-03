@@ -304,7 +304,6 @@ def test_enrichment_uses_slim_single_message_prompt(mock_cfg, mock_gen):
             "summary_reason": "No changes.",
             "comorbidities_acknowledged": False,
             "checklist_operations": [],
-            "next_intake": None,
         }
     )
     history = [
@@ -328,7 +327,9 @@ def test_enrichment_uses_slim_single_message_prompt(mock_cfg, mock_gen):
     assert "assistant: What makes it worse?" in content
     assert "user: Sitting makes it worse" in content
     assert "Low back pain for 3 weeks" not in content
-    assert "If severity is 7+ or described as severe, do not choose provocative" in content
+    assert "next_intake" not in content
+    assert "Return JSON only with this shape" not in content
+    assert "Allowed kind and label: demographic: age | sex" in content
     assert mock_gen.call_args.kwargs.get("max_new_tokens") == 4096
     assert mock_gen.call_args.kwargs.get("response_mime_type") == "application/json"
     assert mock_gen.call_args.kwargs.get("response_schema") is not None
@@ -380,7 +381,7 @@ def test_enrichment_applies_symptom_from_confirmation(mock_cfg, mock_gen):
     )
     assert result.status == "applied"
     assert len(result.applied) == 1
-    assert result.applied[0].source == "llm"
+    assert result.applied[0].source == "enricher"
     assert result.applied[0].label == "symptom"
     assert result.applied[0].confirmed is True
     assert result.resulting_checklist is not None
@@ -449,7 +450,7 @@ def test_patient_answer_is_parsed_from_packet(mock_cfg, mock_gen):
 
 @patch("app.services.intake_enricher.generate_from_messages")
 @patch("app.services.intake_enricher.generator_model_configured", return_value=True)
-def test_slot_reply_and_intake_ack_parsed(mock_cfg, mock_gen):
+def test_slot_reply_parsed_and_route_owns_intake_ack(mock_cfg, mock_gen):
     mock_gen.return_value = json.dumps(
         {
             "summary_reason": "Recorded age.",
@@ -475,10 +476,10 @@ def test_slot_reply_and_intake_ack_parsed(mock_cfg, mock_gen):
         last_asked_slot="age",
     )
     assert result.slot_reply == "accepted"
-    assert result.intake_ack == "Thanks — I've noted you're 47."
+    assert result.intake_ack is None
     prompt = mock_gen.call_args[0][0][0]["content"]
     assert "slot_reply" in prompt
-    assert "intake_ack" in prompt
+    assert "intake_ack" not in prompt
     assert "unusable" in prompt
 
 
@@ -590,7 +591,7 @@ def test_enrichment_operations_modify_and_delete(mock_cfg, mock_gen):
             "id": "cl_sx",
             "text": "low back pain",
             "kind": "ner_entity",
-            "source": "llm",
+            "source": "enricher",
             "label": "symptom",
             "confirmed": True,
         }
@@ -687,11 +688,10 @@ def test_enrichment_rejects_string_false_comorbidities_ack(mock_cfg, mock_gen):
 
 @patch("app.services.intake_enricher.generate_from_messages")
 @patch("app.services.intake_enricher.generator_model_configured", return_value=True)
-def test_consistency_guard_clears_next_slot_when_skipping_gap(mock_cfg, mock_gen):
-    """Sitting-bug pattern: LLM jumps to palliative without adding provocative."""
+def test_enrichment_deletes_mislabeled_chair_and_adds_provocative_sitting(mock_cfg, mock_gen):
     mock_gen.return_value = json.dumps(
         {
-            "summary_reason": "Patient provided a provocative factor.",
+            "summary_reason": "Deleted mislabeled chair and added sitting as provocative.",
             "comorbidities_acknowledged": False,
             "checklist_operations": [
                 {
@@ -699,11 +699,14 @@ def test_consistency_guard_clears_next_slot_when_skipping_gap(mock_cfg, mock_gen
                     "id": "cl_chair",
                     "reason": "chair is not a body part.",
                 },
+                {
+                    "op": "add",
+                    "text": "sitting",
+                    "kind": "provocative",
+                    "label": "provocative",
+                    "reason": "Hard to sit at work.",
+                },
             ],
-            "next_intake": {
-                "slot": "palliative",
-                "question": "Does anything make the pain feel better?",
-            },
         }
     )
     checklist = [
@@ -755,72 +758,158 @@ def test_consistency_guard_clears_next_slot_when_skipping_gap(mock_cfg, mock_gen
         last_asked_slot="symptom_quality",
         comorbidities_acknowledged=True,
     )
-    assert result.consistency_warning is not None
-    assert result.consistency_warning["proposed_next_slot"] == "palliative"
-    assert result.consistency_warning["authoritative_next_slot"] == "provocative"
-    assert result.next_slot is None
-    assert result.next_question is None
-    assert "consistency_warning" in result.to_log_dict()
+    assert len(result.deleted) == 1
+    assert any(item.text == "sitting" for item in result.applied)
 
 
 @patch("app.services.intake_enricher.generate_from_messages")
 @patch("app.services.intake_enricher.generator_model_configured", return_value=True)
-def test_consistency_guard_keeps_matching_next_slot(mock_cfg, mock_gen):
+def test_chart_text_rewrites_this_turn_row_only_when_grounded(mock_cfg, mock_gen):
+    msg = "yeah bending forward definitely makes my back pain worse"
     mock_gen.return_value = json.dumps(
         {
-            "summary_reason": "Added sitting as provocative.",
+            "summary_reason": "Patient reported bending forward worsens pain.",
             "comorbidities_acknowledged": False,
             "checklist_operations": [
                 {
                     "op": "add",
-                    "text": "sitting",
+                    "text": "bending",
                     "kind": "provocative",
                     "label": "provocative",
-                    "reason": "Hard to sit at work.",
-                },
+                    "reason": "Stated bending forward worsens pain.",
+                }
             ],
-            "next_intake": {
-                "slot": "palliative",
-                "question": "What helps your dull ache feel better?",
-            },
+            "slot_updates": [
+                {"slot": "provocative", "status": "accepted", "text": "bending"}
+            ],
+            "slot_reply": "accepted",
+            "chart_text": "Bending forward makes back pain worse",
+            "intake_ack": "Thank you, I've noted bending forward makes it worse.",
         }
     )
-    checklist = [
-        {"text": "30", "kind": "demographic", "source": "slot_answer", "label": "age"},
-        {"text": "male", "kind": "demographic", "source": "pattern", "label": "sex"},
-        {
-            "text": "dull ache",
-            "kind": "ner_entity",
-            "source": "gliner",
-            "label": "symptom",
-        },
-        {
-            "text": "dull",
-            "kind": "symptom_quality",
-            "source": "pattern",
-            "label": "symptom_quality",
-        },
-        {
-            "text": "5",
-            "kind": "severity",
-            "source": "pattern",
-            "label": "symptom_severity",
-        },
-        {
-            "text": "3 weeks",
-            "kind": "duration",
-            "source": "pattern",
-            "label": "duration",
-        },
-    ]
     result = propose_checklist_enrichment(
-        checklist=checklist,
+        checklist=[],
         conversation_history=[],
-        latest_user_message="hard to sit in my chair at work",
-        last_asked_slot="symptom_quality",
-        comorbidities_acknowledged=True,
+        latest_user_message=msg,
+        last_asked_slot="provocative",
+        last_assistant_message="Is there anything that makes your low back pain worse?",
     )
-    assert result.consistency_warning is None
-    assert result.next_slot == "palliative"
-    assert result.next_question
-    assert any(item.text == "sitting" for item in result.applied)
+    assert result.status == "applied"
+    assert result.resulting_checklist is not None
+    row = result.resulting_checklist[0]
+    assert row["text"] == "Bending forward makes back pain worse"
+    assert row["verbatim"] == "bending"
+    assert row["kind"] == "provocative"
+
+
+@patch("app.services.intake_enricher.generate_from_messages")
+@patch("app.services.intake_enricher.generator_model_configured", return_value=True)
+def test_enricher_adds_reported_span_and_denies_absent_span(mock_cfg, mock_gen):
+    message = "I have muscle spasms. I haven't noticed fever."
+    spasms = "muscle spasms"
+    fever = "fever"
+    mock_gen.return_value = json.dumps(
+        {
+            "summary_reason": "Spasms are present and fever was denied.",
+            "comorbidities_acknowledged": False,
+            "checklist_operations": [],
+            "slot_updates": [],
+            "span_decisions": [
+                {"span_id": "sp_1", "decision": "add", "reason": "Patient reports spasms."},
+                {"span_id": "sp_2", "decision": "deny", "reason": "Patient has not noticed fever."},
+            ],
+        }
+    )
+    result = propose_checklist_enrichment(
+        checklist=[],
+        latest_user_message=message,
+        span_message=message,
+        suggested_spans=[
+            {
+                "text": spasms,
+                "kind": "ner_entity",
+                "source": "gliner",
+                "label": "symptom",
+                "start": message.index(spasms),
+                "end": message.index(spasms) + len(spasms),
+            },
+            {
+                "text": fever,
+                "kind": "ner_entity",
+                "source": "gliner",
+                "label": "symptom",
+                "start": message.index(fever),
+                "end": message.index(fever) + len(fever),
+            },
+        ],
+    )
+    assert result.llm_ran is True
+    rows = result.resulting_checklist or []
+    texts = [row["text"] for row in rows]
+    assert spasms in texts
+    assert fever not in texts
+    added = next(row for row in rows if row["text"] == spasms)
+    assert added["confirmed"] is True
+    assert added["source"] == "gliner"
+    decisions = {row["text"]: row["decision"] for row in result.span_decisions}
+    assert decisions[fever] == "deny"
+    assert decisions[spasms] == "add"
+    prompt = mock_gen.call_args[0][0][0]["content"]
+    assert "Neuro motor deficit" not in prompt
+    assert "[fever]" in prompt or "text='fever'" in prompt
+
+
+@patch("app.services.intake_enricher.generate_from_messages")
+@patch("app.services.intake_enricher.generator_model_configured", return_value=True)
+def test_span_add_skips_text_already_added_by_checklist_operations(mock_cfg, mock_gen):
+    message = "Over-the-counter ibuprofen has helped with pain relief."
+    span = "ibuprofen"
+    mock_gen.return_value = json.dumps(
+        {
+            "summary_reason": "Patient reported ibuprofen helps.",
+            "comorbidities_acknowledged": False,
+            "checklist_operations": [
+                {
+                    "op": "add",
+                    "text": "ibuprofen",
+                    "kind": "palliative",
+                    "label": "palliative",
+                    "reason": "Stated ibuprofen relieves pain.",
+                }
+            ],
+            "slot_updates": [
+                {"slot": "palliative", "status": "accepted", "text": "ibuprofen"}
+            ],
+            "span_decisions": [
+                {
+                    "span_id": "sp_1",
+                    "decision": "add",
+                    "kind": "palliative",
+                    "label": "palliative",
+                    "reason": "Medication helps pain.",
+                }
+            ],
+        }
+    )
+    result = propose_checklist_enrichment(
+        checklist=[],
+        latest_user_message=message,
+        span_message=message,
+        last_asked_slot="palliative",
+        suggested_spans=[
+            {
+                "text": span,
+                "kind": "ner_entity",
+                "source": "gliner",
+                "label": "medication",
+                "start": message.index(span),
+                "end": message.index(span) + len(span),
+            }
+        ],
+    )
+    rows = result.resulting_checklist or []
+    ibuprofen_rows = [row for row in rows if row["text"].casefold() == "ibuprofen"]
+    assert len(ibuprofen_rows) == 1
+    assert ibuprofen_rows[0]["source"] == "enricher"
+    assert result.span_decisions[0]["decision"] == "add"
+
