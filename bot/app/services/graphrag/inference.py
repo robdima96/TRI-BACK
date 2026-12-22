@@ -1,8 +1,9 @@
-"""Pluggable condition inference interface for deterministic GraphRAG.
+"""Pluggable structural condition inference interface for GraphRAG traversal.
 
-The heuristic adapter preserves current behavior. ``BayesianConditionScorer``
-is intentionally a configuration skeleton only: it fails clearly until priors,
-conditional probabilities, and calibration metadata are supplied.
+``UnrankedConditionScorer`` groups touched conditions structurally without
+arbitrary priority weights so AMIE Step 2 reasons directly over graph paths.
+``BayesianConditionScorer`` is an optional fail-closed structural
+condition-probability hook until a reviewed Bayesian network model is wired in.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from app.services.graphrag.schemas import ConditionRisk
 
 
 class ConditionScorer(Protocol):
-    """Convert grounded path segments into auditable condition scores."""
+    """Convert grounded path segments into condition summaries."""
 
     name: str
 
@@ -34,13 +35,13 @@ class _ExcludeConfirmAgainstScorer:
         return self._inner.score(scoring_segments(segments))
 
 
-class HeuristicConditionScorer:
-    name = "heuristic"
+class UnrankedConditionScorer:
+    name = "unranked"
 
     def score(self, segments: list[PathSegment]) -> list[ConditionRisk]:
-        from app.services.graphrag.condition_ranker import score_conditions
+        from app.services.graphrag.condition_ranker import collect_conditions
 
-        return score_conditions(segments)
+        return collect_conditions(segments)
 
 
 class BayesianNotConfiguredError(RuntimeError):
@@ -48,14 +49,16 @@ class BayesianNotConfiguredError(RuntimeError):
 
 
 class BayesianConditionScorer:
+    """Fail-closed optional structural condition-probability scorer."""
+
     name = "bayesian"
 
     def score(self, segments: list[PathSegment]) -> list[ConditionRisk]:
         _ = segments
         raise BayesianNotConfiguredError(
             "TRI_BACK_GRAPH_INFERENCE=bayesian is not configured yet. "
-            "Provide reviewed priors/CPTs (or a calibrated noisy-OR model) "
-            "before enabling Bayesian condition scoring."
+            "Wire a reviewed Bayesian network model before enabling structural "
+            "Bayesian condition scoring."
         )
 
 
@@ -63,8 +66,8 @@ def get_condition_scorer(name: str | None = None) -> ConditionScorer:
     from app.config import settings
 
     selected = (name or settings.graph_inference).strip().lower()
-    if selected == "heuristic":
-        inner: ConditionScorer = HeuristicConditionScorer()
+    if selected == "unranked":
+        inner: ConditionScorer = UnrankedConditionScorer()
     elif selected == "bayesian":
         inner = BayesianConditionScorer()
     else:

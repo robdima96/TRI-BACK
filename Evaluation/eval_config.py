@@ -9,22 +9,20 @@ from typing import Any
 
 from eval_env import default_bot_url, env_bot_url
 
+# Must match prototypes/tri_back_study_app/tri_back_study_app/config.py INTRO_MESSAGE
+# and bot/app/domains/low_back/pack.py LOW_BACK_INTRO_MESSAGE.
+TRI_BACK_INTRO_MESSAGE = (
+    "Hi, I'm TRI-BACK. I'm designed to help rule out any concerning patterns "
+    "with your low back pain. This is not a medical diagnosis. If you "
+    "think you have an emergency, seek urgent care right away. When you're ready, "
+    "let's start with your age and the sex you were assigned at birth."
+)
+
 
 def _normalize_eval_disposition_mode(raw: Any) -> str:
-    """Normalize saved/submitted disposition_mode; map legacy 'agentic' to 'deterministic'."""
-    value = str(raw or "deterministic").strip().lower()
-    aliases = {
-        "det": "deterministic",
-        "default": "deterministic",
-        "graph": "deterministic",
-        "agentic": "deterministic",
-        "agent": "deterministic",
-        "agentic_graph_rag": "deterministic",
-        "bn": "bayesian",
-        "probabilistic": "bayesian",
-    }
-    normalized = aliases.get(value, value)
-    return normalized if normalized in {"deterministic", "bayesian"} else "deterministic"
+    """Normalize saved/submitted disposition_mode to 'llm', 'bayesian', or 'free_llm'."""
+    value = str(raw or "llm").strip().lower()
+    return value if value in {"llm", "bayesian", "free_llm"} else "llm"
 
 
 @dataclass
@@ -45,15 +43,16 @@ class DialogueConfig:
     attempts: int = 3
     selection: str = "first_passing"
     bot_url: str = field(default_factory=default_bot_url)
-    disposition_mode: str = "deterministic"
-    trim: str = "full"
-    trim_n: int = 4
+    disposition_mode: str = "llm"
+    triage_profile_id: str = "low_back"
     allow_persona_override: bool = False
     allow_stub: bool = False
     judge: bool = True
+    intro_message: str = ""
 
     def __post_init__(self) -> None:
         self.disposition_mode = _normalize_eval_disposition_mode(self.disposition_mode)
+        self.triage_profile_id = str(self.triage_profile_id or "low_back").strip() or "low_back"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -78,6 +77,8 @@ def config_from_mapping(
     raw = raw or {}
     if "seed" in raw and str(raw["seed"] or "").strip() == "":
         data["seed"] = None
+    if "intro_message" in raw and str(raw["intro_message"] or "").strip() == "":
+        data["intro_message"] = ""
     for key in data:
         if key not in raw or raw[key] in (None, ""):
             continue

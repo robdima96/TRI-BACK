@@ -85,10 +85,11 @@ $studyFiles = @(
     "tri_back_study_app\graph\cytoscape_builder.py",
     "tri_back_study_app\graph\reasoning_formatter.py",
     "tri_back_study_app\graph\schemas.py",
-    "tri_back_study_app\graph\traversal_client.py",
+    "tri_back_study_app\graph\v6_lookup.py",
     "tri_back_study_app\models\__init__.py",
     "tri_back_study_app\models\chat_types.py",
     "assets\tri_back_cytoscape.js",
+    "assets\tri_back_cytoscape.css",
     "assets\graph_inline.js"
 )
 $studyDest = Join-Path $staging "prototypes\tri_back_study_app"

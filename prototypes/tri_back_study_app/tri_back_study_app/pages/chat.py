@@ -56,7 +56,7 @@ def chat_page() -> rx.Component:
             ),
             rx.box(
                 rx.text_area(
-                    placeholder="Describe your symptoms… (Enter to send, Shift+Enter for newline)",
+                    placeholder="Describe your symptoms…",
                     value=ChatState.draft,
                     on_change=ChatState.set_draft,
                     disabled=ChatState.loading,

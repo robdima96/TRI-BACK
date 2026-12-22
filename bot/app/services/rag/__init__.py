@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any
 
 from app.config import settings
@@ -52,8 +51,7 @@ def ingest_evidence_chunk(
     source: str,
     metadatas: dict[str, Any] | None = None,
 ) -> None:
-    """
-    Upsert one chunk into the named evidence sub-collection.
+    """Upsert one chunk into the named evidence sub-collection.
 
     If ``embedding`` is omitted or its length mismatches ``encoder_embedding_dim``,
     the vector is computed with ``compute_query_embedding`` (same path as queries).
@@ -101,20 +99,4 @@ def ingest_evidence_chunk(
         chunk_id,
         canonical,
         source,
-    )
-
-
-def ingest_evidence_chunk_csv(
-    *,
-    sub_collection: str,
-    csv_path: Path | str,
-    registry_format: str = "auto",
-) -> int:
-    from app.services.rag.chunk_and_ingest import ingest_chunks_from_csv
-
-    fmt = registry_format if registry_format in ("auto", "extracted", "manual") else "auto"
-    return ingest_chunks_from_csv(
-        sub_collection=sub_collection,
-        chunks_csv=Path(csv_path),
-        registry_format=fmt,  # type: ignore[arg-type]
     )

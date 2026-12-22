@@ -16,7 +16,7 @@ from app.orchestrator.session_resume import resume_values_from_session
 from app.session_enrichment import (
     build_disposition_record,
     build_orchestrator_snapshot,
-    exposed_chat_graph_fields,
+    exposed_chat_graph,
 )
 from app.session_store import load_session, merge_session_fields, save_session
 
@@ -53,9 +53,9 @@ def test_dormant_question_mark_is_canned_and_keeps_checklist():
     graph = build_chat_graph()
     config = {"configurable": {"thread_id": "dorm-1"}}
     checklist = [
-        {"text": "60", "kind": "demographic", "source": "pattern", "label": "age"},
-        {"text": "male", "kind": "demographic", "source": "pattern", "label": "sex"},
-        {"text": "back pain", "kind": "ner_entity", "source": "gliner", "label": "symptom"},
+        {"text": "60", "kind": "age", "source": "llm", "label": "age"},
+        {"text": "male", "kind": "sex", "source": "llm", "label": "sex"},
+        {"text": "back pain", "kind": "symptom", "source": "llm", "label": "symptom"},
     ]
     graph.update_state(
         config,
@@ -84,9 +84,9 @@ def test_dormant_yes_reenters_reasoning():
     graph = build_chat_graph()
     config = {"configurable": {"thread_id": "dorm-2"}}
     checklist = [
-        {"text": "60", "kind": "demographic", "source": "pattern", "label": "age"},
-        {"text": "male", "kind": "demographic", "source": "pattern", "label": "sex"},
-        {"text": "back pain", "kind": "ner_entity", "source": "gliner", "label": "symptom"},
+        {"text": "60", "kind": "age", "source": "llm", "label": "age"},
+        {"text": "male", "kind": "sex", "source": "llm", "label": "sex"},
+        {"text": "back pain", "kind": "symptom", "source": "llm", "label": "symptom"},
     ]
     graph.update_state(
         config,
@@ -94,7 +94,6 @@ def test_dormant_yes_reenters_reasoning():
             "session_id": "dorm-2",
             "session_phase": DORMANT_PHASE,
             "clinical_checklist": checklist,
-            "comorbidities_acknowledged": True,
             "messages": [
                 HumanMessage(content="My back is killing me"),
                 AIMessage(content=DORMANT_REPLY),
@@ -115,7 +114,7 @@ def test_merge_does_not_wipe_checklist_or_extraction_history():
     existing = {
         "session_id": "s1",
         "clinical_checklist": [
-            {"text": "60", "kind": "demographic", "source": "pattern", "label": "age"},
+            {"text": "60", "kind": "age", "source": "llm", "label": "age"},
         ],
         "extraction_history": [
             {"turn_index": 1, "user_message": "back pain"},
@@ -135,6 +134,63 @@ def test_merge_does_not_wipe_checklist_or_extraction_history():
     assert merged["extraction_history"][1]["user_message"] == "ice"
 
 
+def test_merge_does_not_replace_turn1_with_different_user_message():
+    existing = {
+        "session_id": "s1",
+        "extraction_history": [{"turn_index": 1, "user_message": "65"}],
+    }
+    merged = merge_session_fields(
+        existing,
+        {"extraction_history": [{"turn_index": 1, "user_message": "burning"}]},
+    )
+    assert len(merged["extraction_history"]) == 2
+    assert merged["extraction_history"][0]["user_message"] == "65"
+    assert merged["extraction_history"][1]["user_message"] == "burning"
+    assert merged["extraction_history"][1]["turn_index"] == 2
+
+
+def test_merge_replaces_same_turn1_user_message():
+    existing = {
+        "session_id": "s1",
+        "extraction_history": [
+            {"turn_index": 1, "user_message": "65", "status": "old"}
+        ],
+    }
+    merged = merge_session_fields(
+        existing,
+        {
+            "extraction_history": [
+                {"turn_index": 1, "user_message": "65", "status": "new"}
+            ]
+        },
+    )
+    assert len(merged["extraction_history"]) == 1
+    assert merged["extraction_history"][0]["status"] == "new"
+
+
+def test_append_orchestrator_does_not_replace_different_slot_on_turn1():
+    existing = {
+        "session_id": "s1",
+        "orchestrator_history": [
+            {"turn_index": 1, "slots_being_asked": ["sex"], "question_mode": True}
+        ],
+    }
+    merged = merge_session_fields(
+        existing,
+        {
+            "orchestrator": {
+                "turn_index": 1,
+                "slots_being_asked": ["symptom_quality"],
+                "question_mode": True,
+            }
+        },
+    )
+    assert len(merged["orchestrator_history"]) == 2
+    assert merged["orchestrator_history"][0]["slots_being_asked"] == ["sex"]
+    assert merged["orchestrator_history"][1]["slots_being_asked"] == ["symptom_quality"]
+    assert merged["orchestrator_history"][1]["turn_index"] == 2
+
+
 def test_empty_checkpointer_resumes_dormant_from_session_json():
     from fastapi.testclient import TestClient
 
@@ -145,8 +201,8 @@ def test_empty_checkpointer_resumes_dormant_from_session_json():
     save_session(
         sid,
         clinical_checklist=[
-            {"text": "60", "kind": "demographic", "source": "pattern", "label": "age"},
-            {"text": "male", "kind": "demographic", "source": "pattern", "label": "sex"},
+            {"text": "60", "kind": "age", "source": "llm", "label": "age"},
+            {"text": "male", "kind": "sex", "source": "llm", "label": "sex"},
         ],
         session_phase=DORMANT_PHASE,
         messages=[
@@ -173,9 +229,9 @@ def test_empty_checkpointer_resumes_dormant_from_session_json():
 
 
 _CHECKLIST = [
-    {"text": "60", "kind": "demographic", "source": "pattern", "label": "age"},
-    {"text": "male", "kind": "demographic", "source": "pattern", "label": "sex"},
-    {"text": "back pain", "kind": "ner_entity", "source": "gliner", "label": "symptom"},
+    {"text": "60", "kind": "age", "source": "llm", "label": "age"},
+    {"text": "male", "kind": "sex", "source": "llm", "label": "sex"},
+    {"text": "back pain", "kind": "symptom", "source": "llm", "label": "symptom"},
 ]
 
 
@@ -189,7 +245,6 @@ def test_canned_dormant_hides_seeded_graph_and_skips_disposition_append():
             "session_phase": DORMANT_PHASE,
             "clinical_checklist": _CHECKLIST,
             "graph_traversal": {"trace_id": "keep-disp"},
-            "intake_traversal": {"trace_id": "keep-in"},
             "matched_factors": ["Recent trauma"],
             "candidate_conditions": ["Fracture"],
             "traversed_chunk_ids": ["c1"],
@@ -206,7 +261,7 @@ def test_canned_dormant_hides_seeded_graph_and_skips_disposition_append():
     )
     assert out["final_response"] == DORMANT_REPLY
     assert out.get("canned_dormant") is True
-    assert exposed_chat_graph_fields(out) == (None, None)
+    assert exposed_chat_graph(out) is None
     assert build_disposition_record(out, turn_index=2) is None
 
     existing = {
@@ -238,10 +293,10 @@ def test_canned_dormant_hides_seeded_graph_and_skips_disposition_append():
 
 
 def test_generator_failure_stays_in_intake_and_retries(monkeypatch):
-    import app.services.agentic_graph_rag.route_loop as route_loop
+    from app.services.amie_kg import analyzer as analyzer_mod
     from app.services.generator import GENERATOR_SYSTEM_FAILURE_TEXT
 
-    monkeypatch.setattr(route_loop, "_default_model", lambda messages: "")
+    monkeypatch.setattr(analyzer_mod, "generate_from_messages", lambda *a, **kw: "")
 
     graph = build_chat_graph()
     config = {"configurable": {"thread_id": "gen-fail-1"}}
@@ -321,8 +376,8 @@ def test_resume_values_restore_asked_factor_and_park_slot():
             "clinical_checklist": _CHECKLIST,
             "session_phase": INTAKE_PHASE,
             "orchestrator": {
-                "asked_factor": "Saddle anaesthesia",
-                "slot_being_asked": "palliative",
+                "asked_factors": ["Saddle anaesthesia"],
+                "slots_being_asked": ["palliative"],
                 "questions_asked": 3,
             },
             "messages": [
@@ -331,21 +386,61 @@ def test_resume_values_restore_asked_factor_and_park_slot():
             ],
         }
     )
-    assert patch["asked_factor"] == "Saddle anaesthesia"
-    assert patch["last_asked_slot"] is None
+    assert patch["asked_factors"] == ["Saddle anaesthesia"]
+    assert patch["slots_being_asked"] == []
 
 
-def test_resume_asked_factor_credits_bare_no():
+def test_resume_asked_factor_credits_bare_no(monkeypatch):
+    import json
+    from app.services.amie_kg import analyzer as analyzer_mod
+    from app.services.amie_kg import reasoner as reasoner_mod
+
+    monkeypatch.setattr(
+        analyzer_mod,
+        "generate_from_messages",
+        lambda *a, **kw: json.dumps(
+            {
+                "thought": "bare no",
+                "chart_updates": [],
+                "factor_updates": [],
+                "symptoms_changed": False,
+                "patient_question": "",
+            }
+        ),
+    )
+    reason_replies = [
+        json.dumps(
+            {
+                "thought": "Ask bladder next.",
+                "decision": "ask",
+                "target_factors": ["Bladder dysfunction"],
+                "target_slots": [],
+                "concluded_condition": "",
+                "triage_level": "",
+                "cited_factors": ["Saddle anaesthesia"],
+                "rationale": "Check bladder.",
+            }
+        ),
+        json.dumps(
+            {
+                "patient_response": "Have you noticed any changes in bladder control?",
+                "named_factors": [],
+                "named_conditions": [],
+            }
+        ),
+    ]
+    monkeypatch.setattr(reasoner_mod, "generate_from_messages", lambda *a, **kw: reason_replies.pop(0))
+
     graph = build_chat_graph()
     config = {"configurable": {"thread_id": "resume-factor-1"}}
-    patch = resume_values_from_session(
+    patch_vals = resume_values_from_session(
         {
             "session_id": "s-resume-factor",
             "clinical_checklist": _CHECKLIST,
             "session_phase": INTAKE_PHASE,
             "orchestrator": {
-                "asked_factor": "Saddle anaesthesia",
-                "slot_being_asked": None,
+                "asked_factors": ["Saddle anaesthesia"],
+                "slots_being_asked": [],
                 "questions_asked": 3,
             },
             "factor_states": {},
@@ -355,7 +450,7 @@ def test_resume_asked_factor_credits_bare_no():
             ],
         }
     )
-    graph.update_state(config, patch)
+    graph.update_state(config, patch_vals)
     out = graph.invoke(
         {"session_id": "s-resume-factor", "messages": [HumanMessage(content="no")]},
         config,
@@ -381,44 +476,13 @@ def test_resume_does_not_infer_dormant_from_generator_failure_stub():
     assert patch["session_phase"] == INTAKE_PHASE
 
 
-def test_dormant_reply_passes_negation_check():
-    from app.services.wording_checks import dormant_obligations_met
-
-    assert dormant_obligations_met(DORMANT_REPLY)
-
-
-def test_voice_locked_dormant_uses_text_only_when_obligations_hold():
+def test_dormant_reply_node_returns_static_canned_copy_without_llm():
     from app.orchestrator.nodes import dormant_reply_node
 
-    good = (
-        "I cannot provide a diagnosis. "
-        "Tell me if your symptoms have changed."
-    )
-    with patch(
-        "app.services.locked_voice.generator_model_configured",
-        return_value=True,
-    ), patch(
-        "app.services.locked_voice.generate_from_messages",
-        return_value=good,
-    ):
-        out = dormant_reply_node({})
-    assert out["final_response"] == good
-    assert out["draft_response"] == good
+    out = dormant_reply_node({})
+    assert out["final_response"] == DORMANT_REPLY
+    assert out["draft_response"] == DORMANT_REPLY
     assert out["canned_dormant"] is True
     assert out["session_phase"] == DORMANT_PHASE
     assert out["question_mode"] is False
     assert out["escalated"] is False
-
-    bad = "Please go to the emergency department. This is a diagnosis."
-    with patch(
-        "app.services.locked_voice.generator_model_configured",
-        return_value=True,
-    ), patch(
-        "app.services.locked_voice.generate_from_messages",
-        return_value=bad,
-    ):
-        failed = dormant_reply_node({})
-    assert failed["final_response"] == DORMANT_REPLY
-    assert failed["canned_dormant"] is True
-    assert failed["question_mode"] is False
-    assert failed["session_phase"] == DORMANT_PHASE

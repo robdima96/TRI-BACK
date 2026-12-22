@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/app.css?v=suite" />
+  <link rel="stylesheet" href="{{ asset_url('/static/app.css') }}" />
   {% block head %}{% endblock %}
 </head>
 <body>
@@ -15,7 +15,7 @@
     <nav class="mode-switch">
       <a href="/" class="{{ 'on' if request.url.path == '/' or request.url.path.startswith('/session') else '' }}">Sessions</a>
       <a href="/chat" class="{{ 'on' if request.url.path.startswith('/chat') else '' }}">Manual chat</a>
-      <a href="/runs" class="{{ 'on' if request.url.path.startswith('/runs') else '' }}">Patient dialogues</a>
+      <a href="/runs" class="{{ 'on' if request.url.path.startswith('/runs') else '' }}">Evaluation runs</a>
     </nav>
     {% block body %}{% endblock %}
   </div>

@@ -33,10 +33,9 @@ def _seed_question_session(tmp_path, monkeypatch, *, rephrased=False, question_m
         session_phase="intake",
         intake={
             "turn_index": 1,
-            "slot_being_asked": "age",
-            "slots_being_asked": [],
-            "asked_factor": None,
-            "question_reason": "template_fallback:age",
+            "slots_being_asked": ["age"],
+            "asked_factors": [],
+            "question_reason": "amie_kg:ask_slot",
         },
     )
     return sid
@@ -158,19 +157,19 @@ def test_rephrase_rejects_empty_and_overlong_but_accepts_date_of_birth(tmp_path,
             {"role": "user", "content": "47"},
             {"role": "assistant", "content": "What sex were you assigned at birth?"},
         ],
-        orchestrator={"question_mode": True, "questions_asked": 4, "slot_being_asked": "sex"},
+        orchestrator={"question_mode": True, "questions_asked": 4, "slots_being_asked": ["sex"]},
         intake={
             "turn_index": 2,
-            "slot_being_asked": "sex",
-            "asked_factor": None,
-            "question_reason": "template_fallback:sex",
+            "slots_being_asked": ["sex"],
+            "asked_factors": [],
+            "question_reason": "amie_kg:ask_slot",
         },
     )
     stored = load_session(sid)
     assert stored["intake_history"][0]["message_id"] == "msg_000"
-    assert stored["intake_history"][0]["slot_being_asked"] == "age"
+    assert stored["intake_history"][0]["slots_being_asked"] == ["age"]
     assert stored["intake_history"][1]["message_id"] == "msg_001"
-    assert stored["orchestrator"]["slot_being_asked"] == "sex"
+    assert stored["orchestrator"]["slots_being_asked"] == ["sex"]
 
     original = "How old are you?"
     with patch("app.services.rephrase.rephrase_assistant_text", return_value=""):
@@ -251,8 +250,13 @@ def test_rephrase_prompt_uses_bubbles_own_row_topic_not_latest_orchestrator_slot
     tmp_path, monkeypatch
 ):
     """Prompt includes the target bubble's own row topic rather than latest orchestrator slot."""
-    from app.orchestrator.intake_slots import slot_intake_brief
-    from app.services.agentic_graph_rag.ontology import get_factor_question_spec
+    from app.domains import get_domain_pack
+    from app.services.graphrag.ontology import get_factor_question_spec
+
+    pack = get_domain_pack()
+    age_brief = pack.hpi_slot_spec("age").intake_brief
+    sex_brief = pack.hpi_slot_spec("sex").intake_brief
+    prov_brief = pack.hpi_slot_spec("provocative").intake_brief
 
     sid = _seed_question_session(tmp_path, monkeypatch)
     save_session(
@@ -270,13 +274,13 @@ def test_rephrase_prompt_uses_bubbles_own_row_topic_not_latest_orchestrator_slot
         orchestrator={
             "question_mode": True,
             "questions_asked": 2,
-            "slot_being_asked": "sex",
+            "slots_being_asked": ["sex"],
         },
         intake={
             "turn_index": 2,
-            "slot_being_asked": "sex",
-            "asked_factor": None,
-            "question_reason": "template_fallback:sex",
+            "slots_being_asked": ["sex"],
+            "asked_factors": [],
+            "question_reason": "amie_kg:ask_slot",
         },
     )
     configured, generate = _patch_rephrase_model(
@@ -287,8 +291,8 @@ def test_rephrase_prompt_uses_bubbles_own_row_topic_not_latest_orchestrator_slot
     assert out.ok
     assert out.rephrased is True
     prompt = _rephrase_prompt_at(mock_gen, 0)
-    assert slot_intake_brief("age") in prompt
-    assert slot_intake_brief("sex") not in prompt
+    assert age_brief in prompt
+    assert sex_brief not in prompt
     assert load_session(sid)["messages"][1]["content"] == "What is your date of birth?"
 
     # Factor bubble: prompt includes factor name + FactorQuestionSpec.intent.
@@ -310,14 +314,13 @@ def test_rephrase_prompt_uses_bubbles_own_row_topic_not_latest_orchestrator_slot
         orchestrator={
             "question_mode": True,
             "questions_asked": 2,
-            "slot_being_asked": "provocative",
+            "slots_being_asked": ["provocative"],
         },
         intake={
             "turn_index": 1,
-            "slot_being_asked": None,
             "slots_being_asked": [],
-            "asked_factor": "Saddle anaesthesia",
-            "question_reason": "rank:t1:CES:Saddle anaesthesia",
+            "asked_factors": ["Saddle anaesthesia"],
+            "question_reason": "amie_kg:ask_factor",
         },
     )
     configured_f, generate_f = _patch_rephrase_model(
@@ -329,7 +332,7 @@ def test_rephrase_prompt_uses_bubbles_own_row_topic_not_latest_orchestrator_slot
     prompt_f = _rephrase_prompt_at(mock_gen_f, 0)
     assert "Saddle anaesthesia" in prompt_f
     assert spec.intent in prompt_f
-    assert slot_intake_brief("provocative") not in prompt_f
+    assert prov_brief not in prompt_f
 
 
 def test_rephrase_route_validation_failure_is_200(tmp_path, monkeypatch):

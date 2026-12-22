@@ -1,19 +1,11 @@
-"""Disposition seeds from factor_states; agentic tools fail closed on rematch."""
+"""Disposition seeds from verified factor_states (no regex rematching)."""
 
 from __future__ import annotations
 
-import pytest
-
 from app.schemas import ChecklistItem
-from app.services.agentic_graph_rag.ontology import RedFlagOntology
-from app.services.agentic_graph_rag.tools import (
-    PrecomputedFactorMatchRequired,
-    ToolContext,
-    tool_get_matched_factors,
-)
+from app.services.amie_kg.kg_board import build_factor_matches_from_state
 from app.services.graphrag.orchestrator import traverse_from_turn
 from app.services.rag.fusion import build_disposition_seeds
-from app.services.rag.factor_matcher import factor_matches_from_states
 
 
 def test_palliative_exercise_leftover_does_not_become_onset():
@@ -22,13 +14,13 @@ def test_palliative_exercise_leftover_does_not_become_onset():
         ChecklistItem(
             text="exercise",
             kind="palliative",
-            source="slot_answer",
+            source="llm",
             label="palliative",
         ),
         ChecklistItem(
             text="heavy lifting at work today",
             kind="provocative",
-            source="user_message",
+            source="llm",
             label="provocative",
         ),
     ]
@@ -47,12 +39,13 @@ def test_palliative_exercise_leftover_does_not_become_onset():
 
 
 def test_synth_seeds_from_states_exclude_unknown():
-    matches = factor_matches_from_states(
+    matches = build_factor_matches_from_state(
+        [],
         {
             "Male sex": "affirmed",
             "Severe pain": "denied",
             "Saddle anaesthesia": "unknown",
-        }
+        },
     )
     by_name = {m.factor_name: m.polarity for m in matches}
     assert by_name["Male sex"] == "affirmed"
@@ -71,44 +64,3 @@ def test_traverse_from_turn_empty_list_does_not_rematch():
     ]
     trace = traverse_from_turn(checklist=items, factor_matches=[])
     assert trace.matched_factors == []
-
-
-def _empty_ontology() -> RedFlagOntology:
-    return RedFlagOntology(
-        graph_version="test",
-        conditions=("CES",),
-        factors_by_condition={"CES": ("Saddle anaesthesia",)},
-        mediators=(),
-        relations=(),
-        all_factors=("Saddle anaesthesia",),
-    )
-
-
-def test_get_matched_factors_uses_precomputed():
-    ctx = ToolContext(
-        checklist=[],
-        chunk_matches=[],
-        ontology=_empty_ontology(),
-        precomputed_matched_factors=["Saddle anaesthesia"],
-        precomputed_factor_matches=[],
-    )
-    result = tool_get_matched_factors(ctx)
-    assert result.factors == ["Saddle anaesthesia"]
-    assert result.data["source"] == "precomputed_traversal"
-
-
-def test_get_matched_factors_fails_closed_without_precomputed():
-    ctx = ToolContext(
-        checklist=[
-            ChecklistItem(
-                text="fever",
-                kind="ner_entity",
-                source="test",
-                label="symptom",
-            ).model_dump()
-        ],
-        chunk_matches=[],
-        ontology=_empty_ontology(),
-    )
-    with pytest.raises(PrecomputedFactorMatchRequired):
-        tool_get_matched_factors(ctx)

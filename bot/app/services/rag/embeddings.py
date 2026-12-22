@@ -93,26 +93,6 @@ def rag_embedding_model_configured() -> bool:
     return _hf_mean_pool_path_looks_valid(settings.encoder_model_dir)
 
 
-def embedding_dim_probe() -> int | None:
-    """Return configured dim, or probe ST model without retaining cache."""
-    if settings.encoder_embedding_dim > 0:
-        return settings.encoder_embedding_dim
-    if rag_embedding_backend() != "sentence_transformers":
-        return None
-    path = settings.encoder_model_dir
-    if not _sentence_transformer_path_looks_valid(path):
-        return None
-    try:
-        from sentence_transformers import SentenceTransformer
-
-        model = SentenceTransformer(str(Path(path).resolve()), local_files_only=True)
-        vec = model.encode("probe", normalize_embeddings=settings.rag_embedding_normalize)
-        return int(len(vec))
-    except Exception as e:
-        _log.debug("embedding dim probe failed: %s", e)
-        return None
-
-
 def unload_embedding_models() -> None:
     """Release cached embedding models (tests / multi-model benchmarks)."""
     global _tok_enc, _mdl_enc, _device_enc, _st_model, _st_dim

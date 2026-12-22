@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import re
 
+import tri_back_study_app.config as study_config
 from tri_back_study_app.adapters.base import ChatTurnResult
 from tri_back_study_app.adapters.http_client import call_chat_api, call_rephrase_api
-from tri_back_study_app.graph import BotTraversalClient, reasoning_text
-from tri_back_study_app.graph.cytoscape_builder import arm3_keyed_json
+from tri_back_study_app.graph import (
+    arm3_graph_json,
+    build_reasoning_steps,
+    parse_traversal_payload,
+    reasoning_text,
+)
 from tri_back_study_app.models.chat_types import filter_display_citations
 
 _SENTENCE_SPLIT = re.compile(r"(?<!\d)(?<=[.!?])\s+")
@@ -53,37 +58,71 @@ def simplify_disposition(text: str, *, max_sentences: int = 2) -> str:
     return " ".join(chosen)
 
 
-def apply_arm_presentation(result: ChatTurnResult, group_id: int) -> ChatTurnResult:
+def apply_arm_presentation(
+    result: ChatTurnResult,
+    group_id: int,
+    *,
+    graph_default_style: str | None = None,
+    graph_allow_switch: bool | None = None,
+) -> ChatTurnResult:
     """Arm 1, 2, or 3 presentation. Mutates and returns ``result``.
 
     Arm 1 shortens a disposition to two sentences and hides reasoning and the
-    graph. Arm 2 adds the chain-of-thought narrative. Arm 3 adds the traversal
-    graph on non-question turns. Any other group id hides both extras.
+    graph. Arm 2 populates 1-5 structured plain-English reasoning steps plus a
+    plain-text serialization. Arm 3 adds the traversal graph payload on
+    non-question turns. Any other group id hides both extras.
     """
     result.citations = filter_display_citations(result.citations)
-    traversal = BotTraversalClient()
-    trace = traversal.from_chat_response(result)
+    trace = parse_traversal_payload(result.graph_traversal)
+    effective_style = (
+        graph_default_style
+        if graph_default_style is not None
+        else study_config.GRAPH_DEFAULT_STYLE
+    )
+    effective_allow_switch = (
+        bool(graph_allow_switch)
+        if graph_allow_switch is not None
+        else (not study_config.GRAPH_STYLE_LOCK)
+    )
+
     if group_id == 1:
         if result.disposition_turn and not result.closing_prompt:
             result.response = simplify_disposition(result.response)
+        result.reasoning_steps = []
         result.reasoning_text = None
         result.graph_json = None
         result.has_graph = False
     elif group_id == 2:
-        result.reasoning_text = (reasoning_text(trace) or None) if trace else None
+        if result.question_mode or result.closing_prompt:
+            result.reasoning_steps = []
+            result.reasoning_text = None
+        else:
+            steps = build_reasoning_steps(
+                trace,
+                llm_steps=result.reasoning_steps,
+            )
+            result.reasoning_steps = steps
+            result.reasoning_text = (
+                reasoning_text(trace, llm_steps=steps) or None if steps else None
+            )
         result.graph_json = None
         result.has_graph = False
     elif group_id == 3:
+        result.reasoning_steps = []
         result.reasoning_text = None
         if result.question_mode:
             result.graph_json = None
             result.has_graph = False
         else:
-            intake_trace = traversal.intake_from_chat_response(result)
-            payload = arm3_keyed_json(intake=intake_trace, disposition=trace)
+            payload = arm3_graph_json(
+                trace,
+                default_style=effective_style,
+                allow_style_switch=effective_allow_switch,
+            )
             result.graph_json = payload
             result.has_graph = bool(payload)
     else:
+        result.reasoning_steps = []
         result.reasoning_text = None
         result.graph_json = None
         result.has_graph = False
@@ -91,12 +130,25 @@ def apply_arm_presentation(result: ChatTurnResult, group_id: int) -> ChatTurnRes
 
 
 class PresentationAdapter:
-    def __init__(self, group_id: int) -> None:
+    def __init__(
+        self,
+        group_id: int,
+        *,
+        graph_default_style: str | None = None,
+        graph_allow_switch: bool | None = None,
+    ) -> None:
         self.group_id = group_id
+        self.graph_default_style = graph_default_style
+        self.graph_allow_switch = graph_allow_switch
 
     async def send_message(self, session_id: str, message: str) -> ChatTurnResult:
         result = await call_chat_api(session_id, message)
-        return apply_arm_presentation(result, self.group_id)
+        return apply_arm_presentation(
+            result,
+            self.group_id,
+            graph_default_style=self.graph_default_style,
+            graph_allow_switch=self.graph_allow_switch,
+        )
 
     async def rephrase_message(self, session_id: str, message_id: str) -> ChatTurnResult:
         return await call_rephrase_api(session_id, message_id)

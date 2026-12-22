@@ -64,9 +64,9 @@ def login_page() -> rx.Component:
                             rx.text("Preview arm"),
                             rx.radio_group.root(
                                 rx.hstack(
-                                    _admin_arm_option("1", "Arm 1 (baseline)"),
-                                    _admin_arm_option("2", "Arm 2 (reasoning)"),
-                                    _admin_arm_option("3", "Arm 3 (graph)"),
+                                    _admin_arm_option("1", "Arm 1 (Low transparency)"),
+                                    _admin_arm_option("2", "Arm 2 (Medium transparency)"),
+                                    _admin_arm_option("3", "Arm 3 (High transparency)"),
                                     class_name="arm-toggle",
                                     wrap="wrap",
                                     spacing="4",

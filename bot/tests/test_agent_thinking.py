@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from app.services.agentic_graph_rag.json_utils import _first_json_object
+from app.services.amie_kg.json_utils import _first_json_object
 from app.services.generator import generate_from_messages
 
 

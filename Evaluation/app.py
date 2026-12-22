@@ -7,6 +7,8 @@ Then open http://127.0.0.1:8001 is the bot; this app is http://127.0.0.1:8765
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import shutil
 import uuid
@@ -15,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -25,28 +27,45 @@ load_env()
 
 from bot_auth import bot_api_key, chat_headers  # noqa: E402
 from eval_config import DialogueConfig, config_from_mapping, prompt_hash
-from eval_metrics import suite_summary, word_count
-from eval_render import ARM_LABELS, view_turns
+from eval_metrics import (
+    INTERVENTION_SPEC,
+    annotate_case_outcome,
+    display_condition,
+    display_disposition,
+    format_stop_reason,
+    infer_agent_below_floor_clamped,
+    suite_summary,
+    summarize_case_interventions,
+)
+from eval_render import (
+    ARM_LABELS,
+    ARM_NAMES,
+    session_graph_json,
+    standalone_html,
+    standalone_text,
+    view_turns,
+)
 from eval_runner import (
     execute_run,
-    freeze_bank,
-    reconcile_run_status,
     load_card_paths,
     patient_agent_available,
     preflight,
+    reconcile_run_status,
     run_in_background,
     run_is_busy,
-    stage_a,
-    top_stage_a,
 )
 from session_index import (
     build_chat_turns,
-    engagement_chart_payload,
+    compact_turn_for_popup,
+    derive_session_duration_sec,
+    extract_session_metadata,
     format_timestamp,
     list_session_summaries,
     load_session_by_key,
     parse_timestamp,
     pretty_json,
+    session_file_key,
+    session_telemetry_payload,
     sessions_dir,
 )
 
@@ -54,15 +73,53 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 OUTPUTS = HERE / "outputs"
 RUNS = OUTPUTS / "runs"
-BANKS = OUTPUTS / "bank"
-EVALS = OUTPUTS / "eval"
 STUDY_ASSETS = REPO / "prototypes" / "tri_back_study_app" / "assets"
 DEFAULT_PROMPT = HERE / "patient_agent" / "references" / "patient_prompt_draft.txt"
 
+def asset_url(path: str) -> str:
+    """Append an mtime cache-buster to local /static and /study-assets URLs."""
+    roots = (
+        ("/static/", HERE / "static"),
+        ("/study-assets/", STUDY_ASSETS),
+    )
+    for prefix, base in roots:
+        if path.startswith(prefix):
+            rel = path[len(prefix) :].split("?", 1)[0].lstrip("/")
+            if not rel:
+                return path
+            try:
+                base_resolved = base.resolve()
+                target = (base_resolved / rel).resolve()
+                target.relative_to(base_resolved)
+                if target.is_file():
+                    return f"{prefix}{rel}?v={target.stat().st_mtime_ns}"
+            except (OSError, ValueError):
+                return path
+            return path
+    return path
+
+
 templates = Jinja2Templates(directory=str(HERE / "templates"))
 templates.env.filters["timestamp"] = format_timestamp
+templates.env.filters["cond_label"] = display_condition
+templates.env.filters["disp_label"] = display_disposition
+templates.env.filters["stop_label"] = format_stop_reason
+templates.env.globals["asset_url"] = asset_url
 
 app = FastAPI(title="TRI-BACK Session Lab", docs_url="/api/docs")
+
+
+@app.middleware("http")
+async def _no_stale_asset_cache(request: Request, call_next: Any) -> Response:
+    response = await call_next(request)
+    req_path = request.url.path
+    if req_path.startswith(("/static/", "/study-assets/")):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    elif "text/html" in (response.headers.get("content-type") or ""):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
 app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 if STUDY_ASSETS.is_dir():
     app.mount("/study-assets", StaticFiles(directory=str(STUDY_ASSETS)), name="study-assets")
@@ -73,8 +130,13 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    except (OSError, json.JSONDecodeError):
         return default
+
+
+def _load_run_manifest(run_dir: Path) -> dict[str, Any]:
+    loaded = _read_json(run_dir / "run_manifest.json", {})
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -113,11 +175,24 @@ def _load_run(run_id: str) -> tuple[Path, DialogueConfig, str]:
     return run_dir, cfg, prompt
 
 
-def _save_inputs(run_dir: Path, cfg: DialogueConfig, prompt: str) -> None:
+def _save_inputs(
+    run_dir: Path,
+    cfg: DialogueConfig,
+    prompt: str,
+    *,
+    preserve_provenance: bool = False,
+) -> None:
     _write_json(run_dir / "config.json", cfg.to_dict())
     (run_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
-    _write_json(
-        run_dir / "run_manifest.json",
+    manifest = _load_run_manifest(run_dir)
+    if not preserve_provenance:
+        for stale_key in (
+            "bot_provenance",
+            "bot_provenance_captured_at",
+            "ablation_toggles",
+        ):
+            manifest.pop(stale_key, None)
+    manifest.update(
         {
             "config_hash": cfg.config_hash(),
             "prompt_hash": prompt_hash(prompt),
@@ -125,14 +200,14 @@ def _save_inputs(run_dir: Path, cfg: DialogueConfig, prompt: str) -> None:
             "backend": cfg.backend,
             "model": cfg.model,
             "bot_url": cfg.bot_url,
-        },
+        }
     )
+    _write_json(run_dir / "run_manifest.json", manifest)
 
 
 def _global_settings() -> tuple[DialogueConfig, str]:
     saved = OUTPUTS / "last_config.json"
     cfg = config_from_mapping(_read_json(saved, {})) if saved.is_file() else DialogueConfig()
-    cfg.trim = "full"
     return cfg, _default_prompt()
 
 
@@ -154,16 +229,12 @@ def _form_config(
     allow_stub: bool | None,
     base: DialogueConfig | None = None,
 ) -> DialogueConfig:
-    """Form values over ``base``. Settings with no control on the page keep the base value.
-
-    ``allow_stub=None`` keeps the base value; the run page has no smoke-test box.
-    """
+    """Form values over ``base``. Settings with no control on the page keep the base value."""
     data = dict(form)
     data.pop("allow_stub", None)
     cfg = config_from_mapping(data, base)
     if allow_stub is not None:
         cfg.allow_stub = allow_stub
-    cfg.trim = "full"
     return cfg
 
 
@@ -186,6 +257,188 @@ def _start(run_dir: Path, cfg: DialogueConfig, prompt: str) -> None:
         raise HTTPException(status_code=409, detail="A run is already in progress.")
 
 
+def _escalation_safety_reason(case_dir: Path) -> str:
+    raw_turns = _read_json(case_dir / "raw_turns.json", {})
+    messages = raw_turns.get("messages") if isinstance(raw_turns, dict) else None
+    if not isinstance(messages, list):
+        return ""
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "chatbot":
+            continue
+        if msg.get("kind") == "escalation":
+            raw = msg.get("raw") if isinstance(msg.get("raw"), dict) else {}
+            reason = str(raw.get("safety_reason") or "").strip()
+            if reason:
+                return reason
+    return ""
+
+
+_RAIL_INTERVENTION_KEYS: frozenset[str] = frozenset(
+    key for key, _label, _group, is_rail in INTERVENTION_SPEC if is_rail
+)
+
+
+def _case_rail_pills(
+    interventions: dict[str, Any] | None,
+    suite_row: dict[str, Any] | None,
+) -> list[str]:
+    active = list((interventions or {}).get("active_keys") or [])
+    pills: list[str] = []
+    if "triage_floor_clamped" in active or bool(
+        (suite_row or {}).get("agent_below_floor_clamped")
+    ):
+        pills.append("Clamped")
+    if "policy_override" in active or bool((suite_row or {}).get("escalated")):
+        pills.append("Policy override")
+    if "system_failure" in active:
+        pills.append("System failure")
+    other_rails = [
+        key
+        for key in active
+        if key in _RAIL_INTERVENTION_KEYS
+        and key not in {"triage_floor_clamped", "policy_override", "system_failure"}
+    ]
+    if other_rails:
+        pills.append("Safety rail")
+    return pills
+
+
+def _raw_turn_messages(case_dir: Path) -> list[dict[str, Any]]:
+    raw_turns = _read_json(case_dir / "raw_turns.json", {})
+    messages = raw_turns.get("messages") if isinstance(raw_turns, dict) else None
+    return messages if isinstance(messages, list) else []
+
+
+def _hydrate_suite_row(
+    case_dir: Path,
+    metrics: dict[str, Any],
+    suite_row: dict[str, Any],
+    *,
+    session: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Ensure escalated, safety_reason, clamping, and interventions flow cleanly on legacy and new runs."""
+    row = dict(suite_row)
+    if "escalated" not in row:
+        legacy_escalated = bool(
+            isinstance(metrics, dict)
+            and metrics.get("escalated")
+            and metrics.get("fail_reason") is None
+            and not row.get("reached_disposition")
+            and not row.get("predicted_disposition")
+        )
+        row["escalated"] = legacy_escalated
+        if legacy_escalated:
+            row["reached_disposition"] = True
+            row["predicted_disposition"] = "emergency_care"
+            if not row.get("stop_reason"):
+                row["stop_reason"] = "policy override"
+    else:
+        row["escalated"] = bool(row.get("escalated"))
+
+    if "safety_reason" not in row or (row["escalated"] and not row.get("safety_reason")):
+        row["safety_reason"] = str(
+            row.get("safety_reason")
+            or (_escalation_safety_reason(case_dir) if row["escalated"] else "")
+        )
+    else:
+        row["safety_reason"] = str(row.get("safety_reason") or "")
+
+    row["agent_below_floor_clamped"] = infer_agent_below_floor_clamped(row)
+
+    messages = _raw_turn_messages(case_dir)
+    reconstructed = summarize_case_interventions(messages, session=session)
+    existing_iv = row.get("interventions")
+    if (
+        reconstructed["total_bot_turns"] == 0
+        and isinstance(existing_iv, dict)
+        and isinstance(existing_iv.get("counts_by_key"), dict)
+    ):
+        counts = {
+            k: int(v)
+            for k, v in (existing_iv.get("counts_by_key") or {}).items()
+            if int(v or 0) > 0
+        }
+        total_turns = int(existing_iv.get("total_bot_turns") or 0)
+    else:
+        counts = dict(reconstructed["counts_by_key"])
+        total_turns = int(reconstructed["total_bot_turns"])
+
+    if row["agent_below_floor_clamped"] and "triage_floor_clamped" not in counts:
+        counts["triage_floor_clamped"] = 1
+    if row["escalated"] and "policy_override" not in counts:
+        counts["policy_override"] = 1
+
+    ordered_counts = {
+        key: counts[key] for key, _lbl, _grp, _rail in INTERVENTION_SPEC if counts.get(key, 0) > 0
+    }
+    active_keys = list(ordered_counts.keys())
+    row["interventions"] = {
+        "total_bot_turns": total_turns,
+        "counts_by_key": ordered_counts,
+        "has_rail_or_clamp": any(k in _RAIL_INTERVENTION_KEYS for k in active_keys),
+        "active_keys": active_keys,
+    }
+    return row
+
+
+def _collect_run_cases(run_dir: Path, cfg: DialogueConfig) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    cases = _read_json(run_dir / "cases.json", [])
+    per_case: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+    if isinstance(cases, list):
+        for row in cases:
+            case_id = str(row.get("case_id") or "")
+            case_dir = run_dir / case_id
+            metrics = _read_json(case_dir / "metrics.json", {})
+            qc = _read_json(case_dir / "qc.json", {})
+            selected = _read_json(case_dir / "selected.json", {})
+            selected_map = selected if isinstance(selected, dict) else {"session_id": row.get("session_id"), "attempt": row.get("attempt")}
+            if not selected_map.get("session_id") and row.get("session_id"):
+                selected_map = {**selected_map, "session_id": row.get("session_id")}
+            if not selected_map.get("attempt") and row.get("attempt"):
+                selected_map = {**selected_map, "attempt": row.get("attempt")}
+            case_session = _load_case_session(case_dir, selected_map)
+            raw_suite = metrics.get("suite") if isinstance(metrics, dict) else None
+            suite_row = (
+                _hydrate_suite_row(case_dir, metrics, raw_suite, session=case_session)
+                if isinstance(raw_suite, dict)
+                else None
+            )
+            if isinstance(suite_row, dict):
+                records.append(suite_row)
+                interventions = suite_row.get("interventions") or {}
+            else:
+                interventions = summarize_case_interventions(
+                    _raw_turn_messages(case_dir),
+                    session=case_session,
+                )
+            outcome = annotate_case_outcome(suite_row)
+            gate_flags: list[str] = []
+            if isinstance(metrics, dict):
+                for entry in metrics.get("gate_flags") or []:
+                    if isinstance(entry, dict):
+                        gate_flags.extend(str(f) for f in (entry.get("flags") or []) if f)
+            sid = str(row.get("session_id") or "")
+            resolved_key = session_file_key(sid) if sid else None
+            rail_pills = _case_rail_pills(interventions, suite_row)
+            per_case.append(
+                {
+                    **row,
+                    "metrics": metrics,
+                    "qc": qc,
+                    "suite_row": suite_row,
+                    "outcome": outcome,
+                    "interventions": interventions,
+                    "has_rail_or_clamp": bool(interventions.get("has_rail_or_clamp")),
+                    "rail_pills": rail_pills,
+                    "sim_flags": sorted(set(gate_flags)),
+                    "session_file_key": resolved_key or "",
+                }
+            )
+    suite = suite_summary(records) if records else None
+    return per_case, suite
+
+
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request) -> HTMLResponse:
     sessions = list_session_summaries()
@@ -206,33 +459,73 @@ def session_detail(request: Request, file_key: str) -> HTMLResponse:
     data = load_session_by_key(file_key)
     if data is None:
         raise HTTPException(status_code=404, detail=f"Session not found: {file_key}")
-    turns = build_chat_turns(data)
-    chart = engagement_chart_payload(data)
+    raw_turns = build_chat_turns(data)
+    turns = [{**t, "popup": compact_turn_for_popup(t)} for t in raw_turns]
+    chart = session_telemetry_payload(data)
+    meta = extract_session_metadata(data)
+    duration_sec = derive_session_duration_sec(data)
+
+    factor_states = data.get("factor_states") if isinstance(data.get("factor_states"), dict) else {}
+    factor_groups = {
+        "affirmed": sorted(k for k, v in factor_states.items() if v == "affirmed"),
+        "denied": sorted(k for k, v in factor_states.items() if v == "denied"),
+        "unknown": sorted(k for k, v in factor_states.items() if v not in {"affirmed", "denied"}),
+    }
+
+    disp_history = data.get("disposition_history") or []
+    latest_disp = disp_history[-1] if disp_history and isinstance(disp_history[-1], dict) else None
+    latest_brief = (
+        latest_disp.get("disposition_brief")
+        if latest_disp and isinstance(latest_disp.get("disposition_brief"), dict)
+        else {}
+    )
+    kg_board = data.get("kg_board") if isinstance(data.get("kg_board"), dict) else None
+    bayesian_context = (
+        kg_board.get("bayesian_context")
+        if kg_board and isinstance(kg_board.get("bayesian_context"), dict)
+        else None
+    )
+    ranked_conditions = latest_brief.get("ranked_conditions") or []
+    if not ranked_conditions and kg_board:
+        working_ddx = kg_board.get("working_ddx") or []
+        if isinstance(working_ddx, list):
+            ranked_conditions = working_ddx
+
+    graph_json = session_graph_json(data.get("graph_traversal"), session=data)
+    resolved_key = str(data.get("_file_key") or file_key)
+
     return templates.TemplateResponse(
         request,
         "session.html",
         {
             "data": data,
+            "meta": meta,
+            "duration_sec": duration_sec,
             "turns": turns,
             "chart": chart,
             "chart_json": pretty_json(chart),
             "checklist": data.get("clinical_checklist") or [],
-            "extraction_history": data.get("extraction_history") or [],
             "orchestrator": data.get("orchestrator"),
-            "orchestrator_history": data.get("orchestrator_history") or [],
-            "disposition_history": data.get("disposition_history") or [],
+            "latest_disposition": latest_disp,
+            "latest_brief": latest_brief,
+            "disposition_count": len(disp_history),
+            "extraction_count": len(data.get("extraction_history") or []),
+            "orchestrator_count": len(data.get("orchestrator_history") or []),
+            "intake_count": len(data.get("intake_history") or []),
+            "factor_states_count": len(factor_states),
+            "factor_groups": factor_groups,
+            "ranked_conditions": ranked_conditions,
+            "kg_board": kg_board,
+            "bayesian_context": bayesian_context,
             "factor_audit": data.get("factor_matching_audit"),
-            "agent_trace": data.get("agent_trace"),
-            "graph_traversal": data.get("graph_traversal"),
-            "intake_traversal": data.get("intake_traversal"),
-            "intake_history": data.get("intake_history") or [],
+            "has_agent_trace": bool(data.get("agent_trace")),
+            "has_graph_traversal": bool(data.get("graph_traversal")),
+            "graph_json": graph_json,
+            "consultation_phase": meta["consultation_phase"],
             "matched_factors": data.get("matched_factors") or [],
             "candidate_conditions": data.get("candidate_conditions") or [],
             "traversed_chunk_ids": data.get("traversed_chunk_ids") or [],
-            "raw_json": pretty_json(
-                {k: v for k, v in data.items() if not str(k).startswith("_")}
-            ),
-            "file_key": file_key,
+            "file_key": resolved_key,
             **_knob_context(),
         },
     )
@@ -256,18 +549,24 @@ def chat_page(request: Request, session_id: str = "") -> HTMLResponse:
     turns: list[dict[str, Any]] = []
     sid = session_id.strip()
     activity = ""
+    resolved_key = ""
     if sid:
         data = load_session_by_key(sid)
         if data:
-            turns = build_chat_turns(data)
+            raw_turns = build_chat_turns(data)
+            turns = [{**t, "popup": compact_turn_for_popup(t)} for t in raw_turns]
             activity = str(data.get("_activity_display") or "")
+            resolved_key = str(data.get("_file_key") or sid)
+    cfg, _prompt = _global_settings()
     return templates.TemplateResponse(
         request,
         "chat.html",
         {
             "session_id": sid,
+            "session_file_key": resolved_key,
             "turns": turns,
             "activity": activity,
+            "bot_url": cfg.bot_url,
             "error": "",
             **_knob_context(),
         },
@@ -292,7 +591,7 @@ def chat_send(
     payload = {
         "session_id": sid,
         "message": text,
-        "triage_profile_id": "low_back",
+        "triage_profile_id": cfg.triage_profile_id,
         "disposition_mode": cfg.disposition_mode,
     }
     try:
@@ -337,7 +636,20 @@ def runs_page(request: Request) -> HTMLResponse:
             if not isinstance(status, dict):
                 status = {}
             cases = _read_json(path / "cases.json", [])
+            run_cfg = config_from_mapping(_read_json(path / "config.json", {}))
             when, sort_ts = _run_when(path, status)
+
+            suite_records: list[dict[str, Any]] = []
+            if isinstance(cases, list):
+                for row in cases:
+                    cid = str(row.get("case_id") or "")
+                    case_dir = path / cid
+                    m = _read_json(case_dir / "metrics.json", {})
+                    if isinstance(m, dict) and isinstance(m.get("suite"), dict):
+                        suite_records.append(_hydrate_suite_row(case_dir, m, m["suite"]))
+            summary = suite_summary(suite_records) if suite_records else None
+            meta = (summary or {}).get("run_metadata") or {}
+
             rows.append(
                 {
                     "run_id": path.name,
@@ -346,6 +658,11 @@ def runs_page(request: Request) -> HTMLResponse:
                     "message": status.get("message") or "",
                     "when": when,
                     "sort_ts": sort_ts,
+                    "model": meta.get("generator_model") or "",
+                    "disposition_mode": meta.get("disposition_mode") or run_cfg.disposition_mode,
+                    "cond_acc": (summary or {}).get("condition", {}).get("accuracy"),
+                    "disp_acc": (summary or {}).get("disposition", {}).get("accuracy"),
+                    "n_scored": (summary or {}).get("n_scored", 0),
                 }
             )
     rows.sort(key=lambda row: row["sort_ts"], reverse=True)
@@ -405,7 +722,6 @@ async def runs_create(request: Request) -> RedirectResponse:
         cfg = _form_config(form, allow_stub=stub_on, base=_global_settings()[0])
     else:
         cfg = DialogueConfig(allow_stub=stub_on)
-        cfg.trim = "full"
     try:
         preflight([card for _path, card in loaded], cfg)
     except ValueError as exc:
@@ -444,6 +760,7 @@ def start_validated_suite() -> RedirectResponse:
         card_from_validated_row,
         file_sha256,
         read_validated_csv,
+        write_card,
     )
 
     csv_path = HERE / "osce_cards_validated_cases.csv"
@@ -465,7 +782,7 @@ def start_validated_suite() -> RedirectResponse:
                 workbook_sha256=digest,
             )
             path = card_dir / f"{card['case_id']}.json"
-            path.write_text(json.dumps(card, ensure_ascii=False, indent=2), encoding="utf-8")
+            write_card(card, path)
             built.append((path, card))
         cfg, prompt = _global_settings()
         preflight([card for _path, card in built], cfg)
@@ -496,40 +813,11 @@ def start_validated_suite() -> RedirectResponse:
 @app.get("/runs/{run_id}/metrics", response_class=HTMLResponse)
 def metrics_page(request: Request, run_id: str) -> HTMLResponse:
     run_dir, cfg, prompt = _load_run(run_id)
-    cases = _read_json(run_dir / "cases.json", [])
     status = reconcile_run_status(run_dir)
-    per_case = []
-    if isinstance(cases, list):
-        for row in cases:
-            case_dir = run_dir / row.get("case_id", "")
-            messages = (_read_json(case_dir / "raw_turns.json", {}) or {}).get("messages") or []
-            arms: dict[str, dict[str, Any]] = {}
-            if messages:
-                for arm, label in ((1, "low"), (2, "medium"), (3, "high")):
-                    shown = view_turns(messages, arm, trim="full", trim_n=cfg.trim_n)
-                    words = sum(
-                        word_count(str(turn.get("text") or ""))
-                        + word_count(str(turn.get("reasoning") or ""))
-                        for turn in shown
-                    )
-                    arms[label] = {"words": words, "read_minutes": round(words / 200, 2)}
-            per_case.append(
-                {
-                    **row,
-                    "metrics": _read_json(case_dir / "metrics.json", {}),
-                    "qc": _read_json(case_dir / "qc.json", {}),
-                    "arms": arms,
-                }
-            )
     if not isinstance(status, dict):
         status = {"state": "idle"}
-    records = []
-    for row in per_case:
-        outcome = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
-        suite_row = outcome.get("suite") if isinstance(outcome, dict) else None
-        if isinstance(suite_row, dict):
-            records.append(suite_row)
-    suite = suite_summary(records) if records else None
+    per_case, suite = _collect_run_cases(run_dir, cfg)
+    manifest = _load_run_manifest(run_dir)
     when, _sort_ts = _run_when(run_dir, status)
     return templates.TemplateResponse(
         request,
@@ -542,11 +830,129 @@ def metrics_page(request: Request, run_id: str) -> HTMLResponse:
             "run_when": when,
             "cases": per_case,
             "suite": suite,
+            "manifest": manifest,
             "card_files": [path.name for path, _card in _card_list(run_dir)],
             "busy": run_is_busy(),
             "patient_ready": patient_agent_available(),
-            "bank_id": request.query_params.get("bank") or "",
         },
+    )
+
+
+@app.get("/runs/{run_id}/export.json")
+def export_run_json(run_id: str) -> Response:
+    run_dir, cfg, _prompt = _load_run(run_id)
+    status = reconcile_run_status(run_dir)
+    per_case, suite = _collect_run_cases(run_dir, cfg)
+    manifest = _load_run_manifest(run_dir)
+    safe_id = Path(run_id).name
+    payload = {
+        "run_id": safe_id,
+        "status": status,
+        "config": cfg.to_dict(),
+        "manifest": manifest,
+        "bot_provenance": manifest.get("bot_provenance"),
+        "suite": suite,
+        "cases": [
+            {
+                "case_id": c.get("case_id"),
+                "session_id": c.get("session_id"),
+                "session_file_key": c.get("session_file_key"),
+                "sim_gate_pass": bool(c.get("pass")),
+                "sim_flags": c.get("sim_flags") or [],
+                "has_rail_or_clamp": bool(c.get("has_rail_or_clamp")),
+                "interventions": c.get("interventions"),
+                "outcome": c.get("outcome"),
+                "suite": c.get("suite_row"),
+            }
+            for c in per_case
+        ],
+    }
+    return JSONResponse(
+        content=payload,
+        headers={"Content-Disposition": f'attachment; filename="triback_run_{safe_id}.json"'},
+    )
+
+
+@app.get("/runs/{run_id}/export.csv")
+def export_run_csv(run_id: str) -> Response:
+    run_dir, cfg, _prompt = _load_run(run_id)
+    per_case, _suite = _collect_run_cases(run_dir, cfg)
+    safe_id = Path(run_id).name
+
+    buf = io.StringIO()
+    fields = [
+        "case_id",
+        "session_id",
+        "reached_disposition",
+        "gold_condition",
+        "predicted_condition",
+        "condition_status",
+        "gold_disposition",
+        "predicted_disposition",
+        "disposition_status",
+        "graph_disposition",
+        "agent_disposition",
+        "triage_escalated_by_agent",
+        "agent_below_floor_clamped",
+        "escalated",
+        "has_rail_or_clamp",
+        "interventions",
+        "safety_reason",
+        "stop_reason",
+        "questions_asked",
+        "duration_sec",
+        "tokens_bot",
+        "tokens_patient",
+        "tokens_total",
+        "generator_backend",
+        "generator_model",
+        "disposition_mode",
+        "graph_version",
+        "sim_gate_pass",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fields)
+    writer.writeheader()
+    for c in per_case:
+        s = c.get("suite_row") or {}
+        o = c.get("outcome") or {}
+        iv = c.get("interventions") if isinstance(c.get("interventions"), dict) else {}
+        tok = s.get("tokens") if isinstance(s.get("tokens"), dict) else {}
+        writer.writerow(
+            {
+                "case_id": c.get("case_id") or "",
+                "session_id": c.get("session_id") or "",
+                "reached_disposition": bool(s.get("reached_disposition")),
+                "gold_condition": o.get("gold_condition_label") or s.get("gold_condition") or "",
+                "predicted_condition": o.get("predicted_condition_label") or s.get("predicted_condition") or "",
+                "condition_status": o.get("condition_status") or "",
+                "gold_disposition": o.get("gold_disposition_label") or s.get("gold_disposition") or "",
+                "predicted_disposition": o.get("predicted_disposition_label") or s.get("predicted_disposition") or "",
+                "disposition_status": o.get("disposition_status") or "",
+                "graph_disposition": o.get("graph_disposition_label") or s.get("graph_disposition") or "",
+                "agent_disposition": o.get("agent_disposition_label") or s.get("agent_disposition") or "",
+                "triage_escalated_by_agent": bool(s.get("triage_escalated_by_agent")),
+                "agent_below_floor_clamped": bool(s.get("agent_below_floor_clamped")),
+                "escalated": bool(s.get("escalated")),
+                "has_rail_or_clamp": bool(c.get("has_rail_or_clamp")),
+                "interventions": ";".join(iv.get("active_keys") or []),
+                "safety_reason": s.get("safety_reason") or "",
+                "stop_reason": s.get("stop_reason") or "",
+                "questions_asked": s.get("questions_asked") if s.get("questions_asked") is not None else "",
+                "duration_sec": s.get("duration_sec") if s.get("duration_sec") is not None else "",
+                "tokens_bot": tok.get("bot") if tok.get("bot") is not None else "",
+                "tokens_patient": tok.get("patient") if tok.get("patient") is not None else "",
+                "tokens_total": tok.get("total") if tok.get("total") is not None else "",
+                "generator_backend": s.get("generator_backend") or "",
+                "generator_model": s.get("generator_model") or "",
+                "disposition_mode": s.get("disposition_mode") or "",
+                "graph_version": s.get("graph_version") or "",
+                "sim_gate_pass": bool(c.get("pass")),
+            }
+        )
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="triback_run_{safe_id}.csv"'},
     )
 
 
@@ -555,9 +961,10 @@ async def run_again(run_id: str, request: Request) -> RedirectResponse:
     run_dir, saved_cfg, _prompt = _load_run(run_id)
     form = dict(await request.form())
     prompt = str(form.get("prompt") or "")
+    action = str(form.get("action") or "")
     cfg = _form_config(form, allow_stub=None, base=saved_cfg)
-    _save_inputs(run_dir, cfg, prompt)
-    if str(form.get("action") or "") == "save_prompt":
+    _save_inputs(run_dir, cfg, prompt, preserve_provenance=(action == "save_prompt"))
+    if action == "save_prompt":
         DEFAULT_PROMPT.parent.mkdir(parents=True, exist_ok=True)
         DEFAULT_PROMPT.write_text(prompt, encoding="utf-8")
         return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics", status_code=303)
@@ -613,113 +1020,47 @@ async def upload_cards(run_id: str, request: Request) -> RedirectResponse:
         saved.append(path)
     loaded = load_card_paths(saved)
     try:
-        preflight([card for _path, card in loaded], DialogueConfig(trim="full"))
+        preflight([card for _path, card in loaded], DialogueConfig())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _write_json(run_dir / "card_paths.json", [str(path) for path, _card in loaded])
     return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics", status_code=303)
 
 
-@app.post("/runs/{run_id}/stage-a")
-async def run_stage_a(run_id: str, request: Request) -> RedirectResponse:
-    run_dir, saved_cfg, _prompt = _load_run(run_id)
-    form = dict(await request.form())
-    prompt = str(form.get("prompt") or "")
-    cfg = _form_config(form, allow_stub=True, base=saved_cfg)
-    _save_inputs(run_dir, cfg, prompt)
-    cards = _card_list(run_dir)
-    if not cards:
-        raise HTTPException(status_code=400, detail="This run has no cards.")
-    _path, card = cards[0]
-
-    def work() -> None:
-        rows = stage_a(card, cfg, prompt)
-        dest = EVALS / Path(run_id).name
-        dest.mkdir(parents=True, exist_ok=True)
-        _write_json(dest / "stage_a.json", rows)
-        lines = ["temperature,reply_max_words,rep,over_cap_share,echo_rate,flesch,temperature_applied"]
-        for row in rows:
-            metrics = row["metrics"]
-            lines.append(
-                f"{row['temperature']},{row['reply_max_words']},{row['rep']},"
-                f"{metrics.get('over_cap_share')},{metrics.get('echo_rate')},"
-                f"{metrics.get('flesch')},{row['temperature_applied']}"
-            )
-        (dest / "summary.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        (dest / "report.md").write_text(
-            f"# Stage A\n\n{len(rows)} cells for `{card.get('case_id')}`.\n",
-            encoding="utf-8",
-        )
-
-    if not run_in_background(work):
-        raise HTTPException(status_code=409, detail="A run is already in progress.")
-    return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics", status_code=303)
+_ARM_DOWNLOAD_MAP: dict[str, tuple[int, str, str]] = {
+    f"{stem}.{ext}": (arm, stem, ext)
+    for arm, stem in ARM_NAMES.items()
+    for ext in ("html", "txt")
+}
 
 
-@app.post("/runs/{run_id}/stage-b")
-async def run_stage_b(run_id: str, request: Request) -> RedirectResponse:
-    """Best two or three Stage A settings, live, on three pilot cards that are not the bank."""
-    run_dir, saved_cfg, _prompt = _load_run(run_id)
-    form = dict(await request.form())
-    prompt = str(form.get("prompt") or "")
-    cfg = _form_config(form, allow_stub=True, base=saved_cfg)
-    _save_inputs(run_dir, cfg, prompt)
-    rows = _read_json(EVALS / Path(run_id).name / "stage_a.json", [])
-    if not isinstance(rows, list) or not rows:
-        raise HTTPException(status_code=400, detail="Run Stage A before Stage B.")
-    ranked = top_stage_a(rows, limit=3)
-    if len(ranked) < 2:
-        raise HTTPException(status_code=400, detail="Stage A needs at least two different settings.")
-    pilot_paths = [_resolve_card_path(line.strip()) for line in str(form.get("pilot_cards") or "").splitlines() if line.strip()]
-    pilot = load_card_paths(pilot_paths)
-    if len(pilot) != 3:
-        raise HTTPException(status_code=400, detail="Stage B needs exactly 3 pilot cards.")
-    bank_ids = {str(card.get("case_id")) for _path, card in _card_list(run_dir)}
-    overlap = [str(card.get("case_id")) for _path, card in pilot if str(card.get("case_id")) in bank_ids]
-    if overlap:
-        raise HTTPException(status_code=400, detail="Pilot cards must not be the bank cards.")
-
-    def work() -> None:
-        dest = EVALS / Path(run_id).name / "stage_b"
-        summary = []
-        for spec in ranked:
-            local = DialogueConfig(
-                **{
-                    **cfg.to_dict(),
-                    "temperature": spec["temperature"],
-                    "reply_max_words": int(spec["reply_max_words"]),
-                    "attempts": 1,
-                    "allow_stub": True,
-                }
-            )
-            label = f"t{spec['temperature']}_w{spec['reply_max_words']}"
-            sub = dest / label
-            execute_run(sub, pilot, local, prompt)
-            summary.append({"label": label, **spec, "status": _read_json(sub / "status.json", {})})
-        _write_json(dest / "comparison.json", summary)
-
-    if not run_in_background(work):
-        raise HTTPException(status_code=409, detail="A run is already in progress.")
-    return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics", status_code=303)
+def _live_arm_asset(name: str) -> Path | None:
+    sources = {
+        "cytoscape-3.30.4.min.js": HERE / "static" / "cytoscape-3.30.4.min.js",
+        "tri_back_cytoscape.js": STUDY_ASSETS / "tri_back_cytoscape.js",
+        "tri_back_cytoscape.css": STUDY_ASSETS / "tri_back_cytoscape.css",
+        "graph_inline.js": STUDY_ASSETS / "graph_inline.js",
+    }
+    candidate = sources.get(name)
+    return candidate if candidate is not None and candidate.is_file() else None
 
 
-@app.post("/runs/{run_id}/review")
-async def save_review(run_id: str, request: Request) -> RedirectResponse:
-    run_dir, _cfg, _prompt = _load_run(run_id)
-    form = dict(await request.form())
-    case_id = str(form.get("case_id") or "").strip()
-    path = run_dir / "review.csv"
-    header = "case_id,sounds_like_person,clinician\n"
-    if not path.is_file():
-        path.write_text(header, encoding="utf-8")
-    line = f"{case_id},{str(form.get('sounds_like_person') or '').strip()},{str(form.get('clinician') or '').strip()}\n"
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(line)
-    return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics", status_code=303)
+def _load_case_session(case_dir: Path, selected: dict[str, Any] | None) -> dict[str, Any] | None:
+    session_id = str((selected or {}).get("session_id") or "")
+    session = load_session_by_key(session_id) if session_id else None
+    if isinstance(session, dict):
+        return session
+    attempt = (selected or {}).get("attempt")
+    if isinstance(attempt, int) and attempt > 0:
+        fallback = case_dir / f"attempt_{attempt:02d}" / "bot_session.json"
+        loaded = _read_json(fallback, None)
+        if isinstance(loaded, dict):
+            return loaded
+    return None
 
 
 @app.get("/runs/{run_id}/{case_id}/file/{name}")
-def download_arm_file(run_id: str, case_id: str, name: str) -> FileResponse:
+def download_arm_file(run_id: str, case_id: str, name: str) -> Response:
     allowed = {
         "arm1_low.html",
         "arm2_med.html",
@@ -729,22 +1070,54 @@ def download_arm_file(run_id: str, case_id: str, name: str) -> FileResponse:
         "arm3_high.txt",
         "cytoscape-3.30.4.min.js",
         "tri_back_cytoscape.js",
+        "tri_back_cytoscape.css",
         "graph_inline.js",
     }
     if name not in allowed:
         raise HTTPException(status_code=404, detail="Unknown file.")
     run_dir, _cfg, _prompt = _load_run(run_id)
-    path = run_dir / Path(case_id).name / name
+    case_dir = run_dir / Path(case_id).name
+    path = case_dir / name
+
+    arm_spec = _ARM_DOWNLOAD_MAP.get(name)
+    raw_turns_path = case_dir / "raw_turns.json"
+    if arm_spec is not None and raw_turns_path.is_file():
+        arm, stem, ext = arm_spec
+        payload = _read_json(raw_turns_path, {})
+        messages = payload.get("messages") if isinstance(payload, dict) else None
+        if isinstance(messages, list):
+            selected = _read_json(case_dir / "selected.json", {})
+            session = _load_case_session(case_dir, selected if isinstance(selected, dict) else None)
+            turns = view_turns(messages, arm, session=session)
+            if ext == "html":
+                content = standalone_html(turns, title=stem, arm=arm)
+                media_type = "text/html; charset=utf-8"
+            else:
+                content = standalone_text(turns)
+                media_type = "text/plain; charset=utf-8"
+            return Response(
+                content=content,
+                media_type=media_type,
+                headers={
+                    "Content-Disposition": f'attachment; filename="{name}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+
+    live_asset = _live_arm_asset(name)
+    if live_asset is not None and case_dir.is_dir() and (path.is_file() or raw_turns_path.is_file()):
+        return FileResponse(live_asset, filename=name, headers={"Cache-Control": "no-cache"})
+
     if not path.is_file():
         raise HTTPException(status_code=404, detail="File not written yet.")
-    return FileResponse(path, filename=name)
+    return FileResponse(path, filename=name, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/runs/{run_id}/{case_id}/arm/{arm}", response_class=HTMLResponse)
 def arm_page(request: Request, run_id: str, case_id: str, arm: int) -> HTMLResponse:
     if arm not in ARM_LABELS:
         raise HTTPException(status_code=404, detail="Arm must be 1, 2, or 3.")
-    run_dir, cfg, _prompt = _load_run(run_id)
+    run_dir, _cfg, _prompt = _load_run(run_id)
     status = reconcile_run_status(run_dir)
     if not isinstance(status, dict):
         status = {}
@@ -752,14 +1125,44 @@ def arm_page(request: Request, run_id: str, case_id: str, arm: int) -> HTMLRespo
     case_dir = run_dir / Path(case_id).name
     payload = _read_json(case_dir / "raw_turns.json", {})
     messages = payload.get("messages") or []
-    turns = view_turns(messages, arm, trim="full", trim_n=cfg.trim_n)
-    session_id = (_read_json(case_dir / "selected.json", {}) or {}).get("session_id") or ""
-    session = load_session_by_key(session_id) if session_id else None
-    if session:
-        paired = [t for t in build_chat_turns(session) if t.get("assistant") is not None]
-        bot_turns = [t for t in turns if t.get("role") == "chatbot"]
-        for view, pair in zip(bot_turns, paired):
-            view["hover"] = pair
+    selected = _read_json(case_dir / "selected.json", {})
+    selected_map = selected if isinstance(selected, dict) else {}
+    session_id = str(selected_map.get("session_id") or "")
+    session = _load_case_session(case_dir, selected_map)
+    resolved_key = (
+        str(session.get("_file_key") or "")
+        if isinstance(session, dict) and session.get("_file_key")
+        else (session_file_key(session_id) or "" if session_id else "")
+    )
+    turns = view_turns(messages, arm, session=session)
+    paired = (
+        [t for t in build_chat_turns(session) if t.get("assistant") is not None]
+        if isinstance(session, dict)
+        else []
+    )
+    raw_bot_msgs = [
+        m
+        for m in messages
+        if isinstance(m, dict)
+        and m.get("role") == "chatbot"
+        and m.get("kind") != "intro"
+    ]
+    bot_turns = [
+        t for t in turns if t.get("role") == "chatbot" and t.get("kind") != "intro"
+    ]
+    for idx, view in enumerate(bot_turns, start=1):
+        pair = paired[idx - 1] if idx - 1 < len(paired) else {"turn_index": idx}
+        raw_msg = raw_bot_msgs[idx - 1] if idx - 1 < len(raw_bot_msgs) else None
+        if paired or raw_msg is not None:
+            view["hover"] = compact_turn_for_popup(pair, raw_turn=raw_msg)
+    metrics = _read_json(case_dir / "metrics.json", {})
+    raw_suite = metrics.get("suite") if isinstance(metrics, dict) else None
+    suite_row = (
+        _hydrate_suite_row(case_dir, metrics, raw_suite, session=session)
+        if isinstance(raw_suite, dict)
+        else None
+    )
+    outcome = annotate_case_outcome(suite_row)
     return templates.TemplateResponse(
         request,
         "arm.html",
@@ -771,34 +1174,11 @@ def arm_page(request: Request, run_id: str, case_id: str, arm: int) -> HTMLRespo
             "arm_label": ARM_LABELS[arm],
             "turns": turns,
             "session_id": session_id,
-            "metrics": _read_json(case_dir / "metrics.json", {}),
-            "selected": _read_json(case_dir / "selected.json", {}),
+            "session_file_key": resolved_key,
+            "metrics": metrics,
+            "suite_row": suite_row if isinstance(suite_row, dict) else None,
+            "outcome": outcome,
+            "selected": selected,
             "qc": _read_json(case_dir / "qc.json", {}),
         },
     )
-
-
-@app.post("/runs/{run_id}/freeze")
-async def freeze(run_id: str, request: Request) -> RedirectResponse:
-    run_dir, _cfg, _prompt = _load_run(run_id)
-    form = dict(await request.form())
-    known = _read_json(run_dir / "cases.json", [])
-    case_ids = []
-    reviewers = []
-    if isinstance(known, list):
-        for row in known:
-            case_id = str(row.get("case_id") or "")
-            if str(form.get(f"case_{case_id}") or "") in {"on", "true", "1", "yes"}:
-                case_ids.append(case_id)
-                reviewers.append(
-                    (
-                        str(form.get(f"reviewer_a_{case_id}") or ""),
-                        str(form.get(f"reviewer_b_{case_id}") or ""),
-                    )
-                )
-    bank_id = uuid.uuid4().hex[:8]
-    try:
-        freeze_bank(run_dir, case_ids, reviewers, BANKS / bank_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics?bank={bank_id}", status_code=303)

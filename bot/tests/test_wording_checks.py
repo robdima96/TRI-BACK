@@ -1,27 +1,19 @@
 """Locked-brief obligations and whole-token abbreviation matching."""
 
 import json
-from unittest.mock import patch
 
 from app.config import settings
-from app.orchestrator.dormant import DORMANT_REPLY
-from app.services.disposition_brief import INSUFFICIENT_INFO_TEXT
 from app.services.generator import GENERATOR_SYSTEM_FAILURE_TEXT
 from app.services.policy import apply_policy
 from app.services.wording_checks import (
+    advice_failures,
     contains_whole_token,
-    dormant_obligations_met,
-    hard_risk_obligations_met,
-    insufficient_info_obligations_met,
+    explain_advice_failures,
+    intake_provenance_failures,
+    patient_text_banned,
+    phrase_is_affirmative,
     question_recommends_care,
 )
-
-
-def test_canned_insufficient_info_and_dormant_pass_negation_rule():
-    assert insufficient_info_obligations_met(INSUFFICIENT_INFO_TEXT)
-    assert dormant_obligations_met(DORMANT_REPLY)
-    _, _, hard = apply_policy("rest at home", ["chest_pain"])
-    assert hard_risk_obligations_met(hard)
 
 
 def test_process_is_not_ces_and_needed_is_not_ed():
@@ -33,81 +25,39 @@ def test_process_is_not_ces_and_needed_is_not_ed():
     assert question_recommends_care("Please go to the emergency department.") is True
 
 
-def test_self_care_behind_dont_is_not_affirmative():
-    assert insufficient_info_obligations_met(
-        "I don't have enough information to advise on self-care. "
-        "Please arrange in-person assessment now."
-    )
-    assert not insufficient_info_obligations_met(
-        "Self-care is reasonable. Please arrange in-person assessment now."
-    )
-    assert not insufficient_info_obligations_met(
-        "This is a mechanical cause. Please arrange in-person assessment now."
-    )
-
-
-def test_locked_voice_hard_risk_keeps_escalation():
+def test_hard_risk_policy_gate_returns_static_canned_copy():
     from app.orchestrator.nodes import policy_gate_node
 
-    good = "Go to the emergency department or call emergency services now."
-    with patch(
-        "app.services.locked_voice.generator_model_configured",
-        return_value=True,
-    ), patch(
-        "app.services.locked_voice.generate_from_messages",
-        return_value=good,
-    ):
-        out = policy_gate_node(
-            {
-                "draft_response": "Try self-care.",
-                "risk_hits": ["chest_pain"],
-                "generator_failed": False,
-                "question_mode": True,
-            }
-        )
-    assert out["final_response"] == good
+    out = policy_gate_node(
+        {
+            "draft_response": "Try self-care.",
+            "risk_hits": ["chest_pain"],
+            "generator_failed": False,
+            "question_mode": True,
+        }
+    )
+    _, _, canned = apply_policy("Try self-care.", ["chest_pain"])
+    assert out["final_response"] == canned
     assert out["escalated"] is True
     assert out["safety_reason"]
     assert "chest_pain" in out["safety_reason"]
     assert out["question_mode"] is False
 
-    with patch(
-        "app.services.locked_voice.generator_model_configured",
-        return_value=True,
-    ), patch(
-        "app.services.locked_voice.generate_from_messages",
-        return_value="Urgent care or self-care is enough.",
-    ):
-        failed = policy_gate_node(
-            {
-                "draft_response": "Try self-care.",
-                "risk_hits": ["chest_pain"],
-                "generator_failed": False,
-                "question_mode": False,
-            }
-        )
-    _, _, canned = apply_policy("Try self-care.", ["chest_pain"])
-    assert failed["final_response"] == canned
-    assert failed["escalated"] is True
 
-
-def test_generator_failure_is_not_rewritten_by_locked_voice():
+def test_generator_failure_is_not_rewritten_by_policy_gate():
     from app.orchestrator.nodes import policy_gate_node
 
-    with patch(
-        "app.services.locked_voice.generate_from_messages",
-    ) as mocked:
-        out = policy_gate_node(
-            {
-                "draft_response": GENERATOR_SYSTEM_FAILURE_TEXT,
-                "risk_hits": [],
-                "generator_failed": True,
-                "question_mode": False,
-            }
-        )
-    assert mocked.call_count == 0
+    out = policy_gate_node(
+        {
+            "draft_response": GENERATOR_SYSTEM_FAILURE_TEXT,
+            "risk_hits": [],
+            "generator_failed": True,
+            "question_mode": False,
+        }
+    )
     assert out["final_response"] == GENERATOR_SYSTEM_FAILURE_TEXT
     assert out["escalated"] is False
+    assert out["session_phase"] == "intake"
 
 
 def test_bayesian_route_does_not_call_insufficient_info_hook():
@@ -119,49 +69,72 @@ def test_bayesian_route_does_not_call_insufficient_info_hook():
     assert "insufficient_info_patient_text" not in source
 
 
-def test_route_insufficient_info_uses_shared_locked_voice_hook(monkeypatch):
-    from app.services.agentic_graph_rag.route_loop import run_route_turn
+def test_reasoner_at_cap_with_time_critical_open_advises_with_verified_wording(monkeypatch):
+    from app.domains import get_domain_pack, load_ontology_for_pack
+    from app.services.amie_kg.reasoner import reason_and_reply
 
     monkeypatch.setattr(settings, "graphrag_load", False)
-    voiced = "Please arrange in-person assessment now."
-    with patch(
-        "app.services.locked_voice.insufficient_info_patient_text",
-        return_value=voiced,
-    ) as mocked:
-        out = run_route_turn(
+    monkeypatch.setattr(settings, "rag_load", False)
+    pack = get_domain_pack()
+    ontology = load_ontology_for_pack(pack)
+    calls = {"n": 0}
+    replies = [
+        json.dumps(
             {
-                "session_phase": "intake",
-                "questions_asked": settings.max_questions,
-                "clinical_checklist": [],
-                "factor_states": {"Neuro sensory deficit": "affirmed"},
-                "matched_factors": [],
-                "messages": [{"role": "user", "content": "nothing new"}],
-                "message": "nothing new",
-                "message_normalized": "nothing new",
-                "coverage": {
-                    "session_complete": True,
-                    "symptoms_complete": True,
-                    "ready_for_disposition": True,
-                    "missing_slots": [],
-                    "active_symptom_id": "s1",
-                    "symptom_instances": [
-                        {"symptom_id": "s1", "display_name": "low back pain", "checklist_keys": []}
-                    ],
-                },
-                "disposition_mode": "deterministic",
-                "risk_hits": [],
-                "awaiting_closing_symptoms": True,
-                "symptoms_changed": False,
-            },
-            model=lambda messages: json.dumps({"question_mode": False}),
-        )
-    assert mocked.call_count == 1
-    assert out["draft_response"] == voiced
+                "thought": "At budget cap with open neurological findings; advise emergency care.",
+                "decision": "advise",
+                "target_factors": [],
+                "target_slots": [],
+                "concluded_condition": "CES",
+                "triage_level": "emergency_care",
+                "cited_factors": ["Neuro sensory deficit"],
+                "rationale": "Sensory deficit warrants immediate emergency evaluation.",
+            }
+        ),
+        json.dumps(
+            {
+                "patient_response": (
+                    "Because of your sensory changes, please go to the emergency department "
+                    "right away for an immediate evaluation."
+                ),
+                "named_factors": ["Neuro sensory deficit"],
+                "named_conditions": [],
+                "cited_chunk_ids": [],
+            }
+        ),
+    ]
+
+    def _model(_messages):
+        calls["n"] += 1
+        return replies.pop(0)
+
+    out = reason_and_reply(
+        {
+            "session_phase": "intake",
+            "questions_asked": settings.max_questions,
+            "clinical_checklist": [],
+            "factor_states": {"Neuro sensory deficit": "affirmed"},
+            "matched_factors": ["Neuro sensory deficit"],
+            "messages": [{"role": "user", "content": "nothing new"}],
+            "message": "nothing new",
+            "message_normalized": "nothing new",
+            "disposition_mode": "llm",
+            "risk_hits": [],
+            "awaiting_closing_symptoms": True,
+            "symptoms_changed": False,
+        },
+        pack=pack,
+        ontology=ontology,
+        model=_model,
+    )
+    assert calls["n"] == 2
+    assert out["question_reason"] == "amie_kg:advise"
+    assert out["session_phase"] == "dormant"
+    assert out["wording_check"]["passed"] is True
+    assert out["disposition_brief"]["minimum_triage_level"] == "emergency_care"
 
 
 def test_process_is_not_a_banned_abbreviation_and_probability_fails():
-    from app.services.wording_checks import advice_failures, patient_text_banned
-
     brief = {
         "minimum_triage_level": "routine_care",
         "primary_condition": "Non-specific Mechanical Cause",
@@ -177,13 +150,6 @@ def test_process_is_not_a_banned_abbreviation_and_probability_fails():
 
 
 def test_level_match_main_recommendation_and_safety_net():
-    from app.services.wording_checks import (
-        EMERGENCY_LEVEL_FALLBACK,
-        ROUTINE_CARE_LEVEL_FALLBACK,
-        URGENT_CARE_LEVEL_FALLBACK,
-        advice_failures,
-    )
-
     routine = {
         "minimum_triage_level": "routine_care",
         "primary_condition": "Non-specific Mechanical Cause",
@@ -234,25 +200,16 @@ def test_level_match_main_recommendation_and_safety_net():
         brief=emergency,
         intake_summary="",
     )
-    assert advice_failures(EMERGENCY_LEVEL_FALLBACK, brief=emergency, intake_summary="") == []
-    assert advice_failures(URGENT_CARE_LEVEL_FALLBACK, brief=urgent, intake_summary="") == []
-    assert advice_failures(ROUTINE_CARE_LEVEL_FALLBACK, brief=routine, intake_summary="") == []
 
 
 def test_question_example_is_not_an_ungrounded_claim():
-    from app.orchestrator.intake_slots import question_template
-    from app.services.wording_checks import intake_provenance_failures
-
-    asked = question_template("comorbidities")
-    assert "diabetes" in asked.casefold()
+    asked = "Do you have any other ongoing health conditions (for example diabetes or arthritis)?"
     assert intake_provenance_failures(asked) == []
     stated = intake_provenance_failures("You have Diabetes.")
     assert any(item == "ungrounded:Diabetes" for item in stated)
 
 
 def test_ungrounded_condition_name_fails_and_paraphrase_passes():
-    from app.services.wording_checks import advice_failures
-
     brief = {
         "minimum_triage_level": "routine_care",
         "primary_condition": "Non-specific Mechanical Cause",
@@ -282,8 +239,6 @@ def test_ungrounded_condition_name_fails_and_paraphrase_passes():
 
 
 def test_prior_clause_negation_does_not_poison_routine_care_affirmation():
-    from app.services.wording_checks import advice_failures, phrase_is_affirmative
-
     brief = {
         "minimum_triage_level": "routine_care",
         "primary_condition": "Non-specific Mechanical Cause",
@@ -309,8 +264,6 @@ def test_prior_clause_negation_does_not_poison_routine_care_affirmation():
 
 
 def test_denied_factor_allowed_in_conditional_safety_net_and_explained_on_repair():
-    from app.services.wording_checks import explain_advice_failures, intake_provenance_failures
-
     notes = "denied: Severe pain"
     assert (
         intake_provenance_failures(
@@ -342,3 +295,22 @@ def test_denied_factor_allowed_in_conditional_safety_net_and_explained_on_repair
     assert "under 1200 characters" in explained
 
 
+def test_emergency_timing_accepts_right_away_and_immediate():
+    emergency = {
+        "minimum_triage_level": "emergency_care",
+        "primary_condition": "CES",
+        "matched_factors": ["Saddle anesthesia"],
+    }
+    right_away = (
+        "Given your symptoms and medical history, please go to the emergency "
+        "department or call emergency services right away."
+    )
+    immediate = (
+        "Please go to the emergency department for immediate evaluation."
+    )
+    no_timing = "Please go to the emergency department or call emergency services."
+    assert advice_failures(right_away, brief=emergency, intake_summary="") == []
+    assert advice_failures(immediate, brief=emergency, intake_summary="") == []
+    assert "missing_emergency_timing" in advice_failures(
+        no_timing, brief=emergency, intake_summary=""
+    )

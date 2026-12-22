@@ -1,8 +1,38 @@
+# Docker build context exclusions (mirrors .gcloudignore)
+.git/
+.cursor/
 **/.env
 **/.venv/
 **/__pycache__/
+**/.pytest_cache/
 **/.web/
 **/.states/
 **/node_modules/
+**/*.egg-info/
+
+Graphs/
+Project/
+Reports/
+Plans/
+Uncanny Valley/
+Evaluation/
+data/
+.chroma_pytest/
+bot/.chroma_pytest/
+bot/data/
+bot/Embeddings test/
+bot/Knowledge Base/
+bot/docs/
+bot/scripts/
+bot/tests/
+Neo4j-*.txt
+
+**/*.sqlite*
+**/*.pdf
+**/*.pptx
+
+prototypes/sessions/
+prototypes/*.txt
+prototypes/*.py
 prototypes/tri_back_study_app/data/participant_credentials.csv
 prototypes/tri_back_study_app/data/study_roster.csv

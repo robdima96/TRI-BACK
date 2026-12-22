@@ -7,6 +7,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
 
+from app.domains.registry import DEFAULT_DOMAIN_ID
 from app.orchestrator.dormant import DORMANT_PHASE, INTAKE_PHASE
 from app.session_store import load_session
 
@@ -85,97 +86,80 @@ def resume_values_from_session(stored: dict[str, Any]) -> dict[str, Any]:
         else:
             phase = INTAKE_PHASE
 
-    asked_factor = orch.get("asked_factor")
-    if not asked_factor:
-        intake_hist = stored.get("intake_history") or []
-        if isinstance(intake_hist, list) and intake_hist:
-            last_intake = intake_hist[-1]
-            if isinstance(last_intake, dict):
-                asked_factor = last_intake.get("asked_factor")
-    asked_factor = (asked_factor or "").strip() or None
-    asked_factors = _clean_slot_list(orch.get("asked_factors"))
-    if not asked_factors:
-        last_intake = _latest_intake_row(stored)
-        if isinstance(last_intake, dict):
-            asked_factors = _clean_slot_list(last_intake.get("asked_factors"))
-    if asked_factor and not asked_factors:
-        asked_factors = [asked_factor]
-    elif not asked_factor and asked_factors:
-        asked_factor = asked_factors[0]
+    last_intake = _latest_intake_row(stored)
+    asked_factors = _clean_str_list(orch.get("asked_factors"))
+    if not asked_factors and isinstance(last_intake, dict):
+        asked_factors = _clean_str_list(last_intake.get("asked_factors"))
+
     asked_bundle_condition = (
         str(orch.get("asked_bundle_condition") or "").strip() or None
     )
-    if not asked_bundle_condition:
-        last_intake = _latest_intake_row(stored)
-        if isinstance(last_intake, dict):
-            asked_bundle_condition = (
-                str(last_intake.get("asked_bundle_condition") or "").strip() or None
-            )
+    if not asked_bundle_condition and isinstance(last_intake, dict):
+        asked_bundle_condition = (
+            str(last_intake.get("asked_bundle_condition") or "").strip() or None
+        )
     if not asked_factors:
         asked_bundle_condition = None
-    last_asked_slot = None if asked_factor else (
-        orch.get("slot_being_asked") or orch.get("last_asked_slot")
-    )
-    last_asked_slots = [] if asked_factor else _resume_slot_list(stored, orch)
-    raw_pending = orch.get("pending_condition_bundles")
-    pending_bundles = (
-        {
-            str(k): str(v)
-            for k, v in raw_pending.items()
-            if str(k or "").strip() and str(v or "").strip()
-        }
-        if isinstance(raw_pending, dict)
-        else {}
-    )
+
+    slots_being_asked = [] if asked_factors else _resume_slot_list(stored, orch)
+
     raw_bundle_flag = orch.get("bundle_red_flag_neighbourhoods")
-    from app.config import settings as _settings
+    from app.config import _normalize_ablation_toggles, settings as _settings
 
     bundle_flag = (
         raw_bundle_flag
         if isinstance(raw_bundle_flag, bool)
         else bool(_settings.bundle_red_flag_neighbourhoods)
     )
+    ablation_toggles = _normalize_ablation_toggles(
+        stored.get("ablation_toggles") or orch.get("ablation_toggles")
+    )
+
+    factor_states = dict(stored.get("factor_states") or orch.get("factor_states") or {})
+    matched_factors = sorted(
+        k for k, v in factor_states.items() if str(v).strip().casefold() == "affirmed"
+    )
+    if not matched_factors and isinstance(stored.get("matched_factors"), list):
+        matched_factors = [str(f) for f in stored["matched_factors"] if str(f).strip()]
 
     values: dict[str, Any] = {
         "session_id": stored.get("session_id") or "",
         "triage_profile_id": stored.get("triage_profile_id")
         or orch.get("triage_profile_id")
-        or "low_back",
+        or DEFAULT_DOMAIN_ID,
         "clinical_checklist": list(stored.get("clinical_checklist") or []),
         "extraction_history": list(stored.get("extraction_history") or []),
-        "factor_states": dict(stored.get("factor_states") or orch.get("factor_states") or {}),
-        "comorbidities_acknowledged": bool(
-            stored.get("comorbidities_acknowledged")
-            if stored.get("comorbidities_acknowledged") is not None
-            else orch.get("comorbidities_acknowledged")
-        ),
-        "enricher_ran": bool(
-            stored.get("enricher_ran")
-            if stored.get("enricher_ran") is not None
-            else orch.get("enricher_ran")
-        ),
+        "factor_states": factor_states,
+        "matched_factors": matched_factors,
         "questions_asked": int(orch.get("questions_asked") or 0),
-        "last_asked_slot": last_asked_slot,
-        "last_asked_slots": last_asked_slots,
-        "asked_factor": asked_factor,
-        "asked_factors": asked_factors if asked_factor else [],
-        "asked_bundle_condition": asked_bundle_condition if asked_factor else None,
-        "pending_condition_bundles": pending_bundles,
-        "bundled_conditions": _clean_slot_list(orch.get("bundled_conditions")),
+        "slots_being_asked": list(slots_being_asked),
+        "asked_factors": asked_factors,
+        "asked_bundle_condition": asked_bundle_condition,
         "bundle_red_flag_neighbourhoods": bundle_flag,
-        "last_rank_topic": orch.get("last_rank_topic"),
-        "last_rank_tier": orch.get("last_rank_tier"),
+        "ablation_toggles": ablation_toggles,
         "session_phase": phase,
         "awaiting_closing_symptoms": bool(orch.get("awaiting_closing_symptoms")),
+        "closing_prompt_offered": bool(
+            orch.get("closing_prompt_offered") or orch.get("awaiting_closing_symptoms")
+        ),
         "coverage": orch.get("coverage") if isinstance(orch.get("coverage"), dict) else {},
         "disposition_mode": _resume_disposition_mode(orch),
     }
-    # Durable chart inputs only. A stored checklist_notes packet is the previous
-    # turn's rendering, not the current chart. Symptom ids must be seeded before
-    # coverage runs or a checkpoint loss reallocates s1 for the same display name.
-    prior_instances = _resume_symptom_instances(stored, orch)
-    if prior_instances:
-        values["symptom_instances"] = prior_instances
+
+    stored_board = stored.get("kg_board")
+    if isinstance(stored_board, dict) and stored_board:
+        values["kg_board"] = dict(stored_board)
+    opened_neighborhoods = _clean_str_list(
+        stored.get("opened_neighborhoods") or orch.get("opened_neighborhoods")
+    )
+    if not opened_neighborhoods and isinstance(last_intake, dict):
+        opened_neighborhoods = _clean_str_list(last_intake.get("opened_neighborhoods"))
+    if opened_neighborhoods:
+        values["opened_neighborhoods"] = opened_neighborhoods
+    consult_phase = stored.get("consultation_phase") or orch.get("consultation_phase")
+    if isinstance(consult_phase, str) and consult_phase.strip():
+        values["consultation_phase"] = consult_phase.strip()
+
     messages = _lc_messages_from_session(stored.get("messages"))
     if messages:
         values["messages"] = messages
@@ -183,19 +167,13 @@ def resume_values_from_session(stored: dict[str, Any]) -> dict[str, Any]:
 
 
 def _resume_slot_list(stored: dict[str, Any], orch: dict[str, Any]) -> list[str]:
-    """Restore a bundle list. A missing list stays empty so credit does not invent one."""
-    if "last_asked_slots" in orch or "slots_being_asked" in orch:
-        cleaned = _clean_slot_list(orch.get("last_asked_slots"))
-        if cleaned:
-            return cleaned
-        return _clean_slot_list(orch.get("slots_being_asked"))
+    """Restore asked HPI slots from orchestrator snapshot or latest intake row."""
+    if "slots_being_asked" in orch:
+        return _clean_str_list(orch.get("slots_being_asked"))
     row = _latest_intake_row(stored)
     if not isinstance(row, dict):
         return []
-    cleaned = _clean_slot_list(row.get("last_asked_slots"))
-    if cleaned:
-        return cleaned
-    return _clean_slot_list(row.get("slots_being_asked"))
+    return _clean_str_list(row.get("slots_being_asked"))
 
 
 def _latest_intake_row(stored: dict[str, Any]) -> dict[str, Any] | None:
@@ -206,42 +184,13 @@ def _latest_intake_row(stored: dict[str, Any]) -> dict[str, Any] | None:
     return last if isinstance(last, dict) else None
 
 
-def _clean_slot_list(raw: Any) -> list[str]:
+def _clean_str_list(raw: Any) -> list[str]:
     if not isinstance(raw, list):
         return []
     out: list[str] = []
     for item in raw:
         if isinstance(item, str) and item and item not in out:
             out.append(item)
-    return out
-
-
-def _resume_symptom_instances(
-    stored: dict[str, Any], orch: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """Seed prior symptom ids from a dedicated field or slim coverage."""
-    dedicated = stored.get("symptom_instances")
-    coverage = orch.get("coverage") if isinstance(orch.get("coverage"), dict) else {}
-    raw = dedicated if isinstance(dedicated, list) and dedicated else None
-    if raw is None and isinstance(coverage, dict):
-        nested = coverage.get("symptom_instances")
-        raw = nested if isinstance(nested, list) else None
-    out: list[dict[str, Any]] = []
-    for inst in raw or []:
-        if not isinstance(inst, dict):
-            continue
-        name = str(inst.get("display_name") or "").strip()
-        sid = str(inst.get("symptom_id") or "").strip()
-        if not name or not sid:
-            continue
-        keys = inst.get("checklist_keys")
-        out.append(
-            {
-                "symptom_id": sid,
-                "display_name": name,
-                "checklist_keys": list(keys) if isinstance(keys, list) else [],
-            }
-        )
     return out
 
 

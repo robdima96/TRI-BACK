@@ -7,6 +7,8 @@
 .venv/
 **/__pycache__/
 **/.pytest_cache/
+**/.ruff_cache/
+.states/
 *.py[cod]
 *.egg-info/
 **/*.egg-info/
@@ -18,6 +20,7 @@ bot/data/chroma/
 bot/data/langgraph_checkpoints.sqlite
 bot/data/langgraph_checkpoints.sqlite-*
 bot/.chroma_pytest/
+.chroma_pytest/
 bot/.tmp_*/
 bot/Embeddings test/
 
@@ -71,6 +74,7 @@ prototypes/temp_prompt_kgt.txt
 /Evaluation/patient_agent/
 /Evaluation/cards/
 /Evaluation/*key*.json
+/Evaluation/eval_runs_*/
 
 # Hand-off package for a colleague: zip, staging copy, and operator notes stay local
 /Evaluation/triback_eval_app/*

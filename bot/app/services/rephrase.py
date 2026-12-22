@@ -9,13 +9,13 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, RemoveMessage
 
-from app.orchestrator.intake_slots import ALL_FLOOR_SLOTS, slot_intake_brief
-from app.session_store import load_session, save_session
-from app.services.agentic_graph_rag.ontology import get_factor_question_spec
+from app.domains import DomainPack, get_domain_pack, load_ontology_for_pack
+from app.services.graphrag.ontology import RedFlagOntology
 from app.services.intake_llm import (
     REPHRASE_MAX_CHARS,
     rephrase_assistant_text,
 )
+from app.session_store import load_session, save_session
 
 _log = logging.getLogger(__name__)
 
@@ -105,22 +105,28 @@ def _intake_row_for_message(stored: dict[str, Any], message_id: str) -> dict[str
     return found
 
 
-def _topic_for_row(row: dict[str, Any] | None) -> str | None:
+def _topic_for_row(
+    row: dict[str, Any] | None,
+    *,
+    pack: DomainPack | None = None,
+    ontology: RedFlagOntology | None = None,
+) -> str | None:
     """Build a concise topic description from the bubble's own intake_history row."""
     if not isinstance(row, dict):
         return None
+    active_pack = pack if pack is not None else get_domain_pack()
+    ont = ontology if ontology is not None else load_ontology_for_pack(active_pack)
+
     slots: list[str] = []
     for slot in row.get("slots_being_asked") or []:
         if isinstance(slot, str) and slot.strip() and slot.strip() not in slots:
             slots.append(slot.strip())
-    single = row.get("slot_being_asked")
-    if isinstance(single, str) and single.strip() and single.strip() not in slots:
-        slots.append(single.strip())
 
     parts: list[str] = []
     for slot in slots:
-        if slot in ALL_FLOOR_SLOTS:
-            parts.append(slot_intake_brief(slot))  # type: ignore[arg-type]
+        spec = active_pack.hpi_slot_spec(slot)
+        if spec is not None and spec.intake_brief:
+            parts.append(spec.intake_brief)
         else:
             parts.append(slot)
 
@@ -128,13 +134,9 @@ def _topic_for_row(row: dict[str, Any] | None) -> str | None:
     for item in row.get("asked_factors") or []:
         if isinstance(item, str) and item.strip() and item.strip() not in factor_names:
             factor_names.append(item.strip())
-    factor = row.get("asked_factor")
-    factor_name = factor.strip() if isinstance(factor, str) else ""
-    if factor_name and factor_name not in factor_names:
-        factor_names.insert(0, factor_name)
     for fname in factor_names:
         try:
-            spec = get_factor_question_spec(fname)
+            spec = ont.get_factor_question_spec(fname)
         except Exception:  # noqa: BLE001
             spec = None
         if spec is not None and spec.intent.strip():
@@ -219,9 +221,16 @@ def rephrase_session_message(
     if not original:
         return RephraseOutcome(status="not_found", questions_asked=questions_asked)
 
+    pack = get_domain_pack(stored.get("triage_profile_id"))
+    ontology = load_ontology_for_pack(pack)
     target_row = _intake_row_for_message(stored, str(target.get("message_id") or mid))
-    topic = _topic_for_row(target_row)
-    rewritten = rephrase_assistant_text(original, topic=topic)
+    topic = _topic_for_row(target_row, pack=pack, ontology=ontology)
+    rewritten = rephrase_assistant_text(
+        original,
+        topic=topic,
+        domain_label=pack.domain_label,
+        system_instruction=pack.load_system_instruction(),
+    )
     if rewritten is None:
         return RephraseOutcome(
             status="unavailable",

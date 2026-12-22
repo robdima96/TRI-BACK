@@ -134,16 +134,89 @@ _BOT_OWNED_KEYS = frozenset(
         "factor_matching_audit",
         "agent_trace",
         "graph_traversal",
-        "intake_traversal",
         "intake_history",
         "factor_states",
         "session_phase",
+        "consultation_phase",
+        "opened_neighborhoods",
+        "triage_profile_id",
+        "kg_board",
+        "escalated",
+        "safety_reason",
         "generator_backend",
         "generator_model",
         "next_turn_id_seq",
         "api_usage",
     }
 )
+
+# List snapshots that must not shrink when a GCS FUSE read is stale.
+_BOT_LIST_GUARD_KEYS = (
+    "extraction_history",
+    "orchestrator_history",
+    "intake_history",
+    "clinical_checklist",
+)
+
+
+def _list_len(data: dict[str, Any] | None, key: str) -> int:
+    raw = (data or {}).get(key)
+    return len(raw) if isinstance(raw, list) else 0
+
+
+def _user_message_count(messages: Any) -> int:
+    if not isinstance(messages, list):
+        return 0
+    return sum(1 for msg in messages if isinstance(msg, dict) and msg.get("role") == "user")
+
+
+def _bot_audit_behind(
+    loaded: dict[str, Any] | None,
+    overlay_messages: Any,
+    turn_count: Any,
+) -> bool:
+    """True when loaded bot histories are shorter than the study transcript."""
+    if not loaded:
+        return False
+    try:
+        overlay_turns = int(turn_count or 0)
+    except (TypeError, ValueError):
+        overlay_turns = 0
+    user_turns = max(
+        _user_message_count(overlay_messages),
+        overlay_turns,
+        _user_message_count(loaded.get("messages")),
+    )
+    if user_turns <= 1:
+        return False
+    hist = max(_list_len(loaded, key) for key in _BOT_LIST_GUARD_KEYS[:3])
+    return hist < user_turns
+
+
+def _bot_snapshot_rank(data: dict[str, Any] | None) -> tuple[int, int]:
+    return (
+        max(_list_len(data, key) for key in _BOT_LIST_GUARD_KEYS[:3]),
+        _list_len(data, "clinical_checklist"),
+    )
+
+
+def _restore_longer_bot_lists(
+    merged: dict[str, Any], candidate: dict[str, Any] | None
+) -> None:
+    if not candidate:
+        return
+    if _bot_snapshot_rank(candidate) > _bot_snapshot_rank(merged):
+        for key in _BOT_OWNED_KEYS:
+            if key == "next_turn_id_seq":
+                continue
+            if key in candidate:
+                merged[key] = candidate[key]
+        return
+    for key in _BOT_LIST_GUARD_KEYS:
+        cand_list = candidate.get(key) if isinstance(candidate.get(key), list) else []
+        current = merged.get(key) if isinstance(merged.get(key), list) else []
+        if len(cand_list) > len(current):
+            merged[key] = cand_list
 
 
 def session_file_path(session_id: str) -> Path:
@@ -254,10 +327,19 @@ def save_session(session_id: str, /, **fields: Any) -> None:
         path = _session_file_path(sid)
         path.parent.mkdir(parents=True, exist_ok=True)
         existing = None
+        best_bot: dict[str, Any] | None = None
         for attempt in range(_SAVE_LOAD_ATTEMPTS):
-            existing = load_session(sid)
-            if existing is not None:
-                break
+            loaded = load_session(sid)
+            if loaded is not None:
+                existing = loaded
+                if best_bot is None:
+                    best_bot = dict(loaded)
+                else:
+                    _restore_longer_bot_lists(best_bot, loaded)
+                if not _bot_audit_behind(
+                    loaded, fields.get("messages"), fields.get("turn_count")
+                ):
+                    break
             # Bot atomic replace briefly looks like a locked/stale file.
             if path.is_file() and attempt < _SAVE_LOAD_ATTEMPTS - 1:
                 time.sleep(_backoff_delay_sec(attempt))
@@ -275,6 +357,7 @@ def save_session(session_id: str, /, **fields: Any) -> None:
             ),
         )
         existing.update(fields)
+        _restore_longer_bot_lists(existing, best_bot)
         existing["session_id"] = sid
         existing["last_active_at"] = _now_iso()
         trimmed = existing.get("messages") or []

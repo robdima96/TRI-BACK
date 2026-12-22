@@ -13,24 +13,25 @@
 Graphs/
 Project/
 Reports/
+Plans/
 Uncanny Valley/
 data/
+.chroma_pytest/
 Evaluation/
 /scripts/
 shared/
 Neo4j-*.txt
 *.pptx
-plan_2026.9.1/
 
 bot/data/
+bot/.chroma_pytest/
 bot/Embeddings test/
 bot/Knowledge Base/
 bot/docs/
 bot/scripts/
 bot/tests/
-bot/temp_plan.txt
 
-# Keep bot/pyproject.toml, README, readme.txt, and bot/app for Dockerfile.bot
+# Keep bot/pyproject.toml, README.md, and bot/app for Dockerfile.bot
 # Keep prototypes/tri_back_study_app for Dockerfile.study
 prototypes/sessions/
 prototypes/*.txt

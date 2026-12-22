@@ -1,232 +1,518 @@
 {% extends "base.html" %}
-{% block title %}Metrics · {{ run_id }}{% endblock %}
+{% block title %}Run {{ run_id }} · TRI-BACK Evaluation{% endblock %}
 {% block head %}{% endblock %}
 {% block body %}
-  <a class="back" href="/runs">← Runs</a>
+  <a class="back" href="/runs">← Evaluation runs</a>
   <header class="topbar">
     <div>
-      <p class="brand">Run {{ run_id }}</p>
-      <h1>Metrics and knobs</h1>
+      <p class="brand">Evaluation run · {{ run_id }}</p>
+      <h1>Suite statistics &amp; diagnostics</h1>
       <p class="sub">
-        Status: {{ status.state or "idle" }}
+        Status: <strong>{{ status.state or "idle" }}</strong>
         {% if run_when %} · {{ run_when }}{% endif %}
         {% if status.message %} · {{ status.message }}{% endif %}
-        {% if bank_id %} · bank {{ bank_id }} written{% endif %}
       </p>
     </div>
+    {% if cases %}
+      <div class="top-actions">
+        <a class="meta-pill" href="/runs/{{ run_id }}/export.csv">Export CSV</a>
+        <a class="meta-pill" href="/runs/{{ run_id }}/export.json">Export JSON</a>
+      </div>
+    {% endif %}
   </header>
 
   {% if not patient_ready %}
-    <div class="card empty-state">The patient agent is not present on this machine.</div>
+    <div class="card empty-state" style="margin-bottom:14px">The patient agent is not present on this machine.</div>
+  {% endif %}
+
+  {% set manifest_obj = manifest if manifest is defined and manifest is mapping else {} %}
+  {% set prov = manifest_obj.bot_provenance if manifest_obj.bot_provenance is mapping else {} %}
+  {% set toggles = manifest_obj.ablation_toggles if manifest_obj.ablation_toggles is mapping and manifest_obj.ablation_toggles else (prov.config_toggles if prov.config_toggles is mapping else {}) %}
+
+  {% if suite or toggles or prov %}
+    {% set meta = (suite.run_metadata if suite and suite.run_metadata else {}) %}
+    <div class="meta-strip">
+      <span>Chatbot model: <strong>{{ meta.generator_model or prov.generator_model or "—" }}</strong></span>
+      <span>Backend: <strong>{{ meta.generator_backend or prov.generator_backend or "—" }}</strong></span>
+      <span>Disposition mode: <strong>{{ meta.disposition_mode or toggles.disposition_mode or cfg.disposition_mode or "—" }}</strong></span>
+      <span>Knowledge graph: <strong>{{ meta.graph_version or prov.graph_version or "—" }}</strong></span>
+      {% if suite %}
+        <span>Dialogues: <strong>{{ suite.n_scored }}/{{ suite.n }} finished</strong>{% if suite.n_incomplete %} ({{ suite.n_incomplete }} incomplete){% endif %}</span>
+      {% endif %}
+      {% if toggles %}
+        {% if toggles.triage_floor_clamp is defined and toggles.triage_floor_clamp is not none %}
+          <span class="chip {{ 'ok' if toggles.triage_floor_clamp else 'warn' }}">Clamp: {{ "ON" if toggles.triage_floor_clamp else "OFF" }}</span>
+        {% endif %}
+        {% if toggles.closing_prompt is defined and toggles.closing_prompt is not none %}
+          <span class="chip {{ 'ok' if toggles.closing_prompt else 'warn' }}">Closing: {{ "ON" if toggles.closing_prompt else "OFF" }}</span>
+        {% endif %}
+        {% if toggles.kg_board_sort %}
+          <span class="chip {{ 'info' if toggles.kg_board_sort == 'heuristic' else 'warn' }}">Board sort: {{ toggles.kg_board_sort }}</span>
+        {% endif %}
+        {% if toggles.thinking_level %}
+          <span class="chip">Thinking: {{ toggles.thinking_level }}</span>
+        {% endif %}
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {% if status.state == "running" or not cases %}
+    <section class="card" style="padding:16px; margin-bottom:16px">
+      <h2 style="margin-top:0">Run status</h2>
+      {% if status.state != "running" %}
+        <p class="empty-state" style="padding:12px">No transcripts yet. Open the simulator controls below and press Run to evaluate each card.</p>
+      {% else %}
+        {% if not cases %}
+          <p class="sub" style="margin-top:0">Dialogue in progress. This page refreshes until the transcript is ready.</p>
+        {% endif %}
+        {% set done = status.done|default(0)|int %}
+        {% set total = status.total|default(0)|int %}
+        {% set pct = ((done * 100) // total) if total else 0 %}
+        <div
+          id="run-progress"
+          class="run-progress"
+          data-status-url="/runs/{{ run_id }}/status"
+        >
+          <div
+            class="run-progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="{{ pct }}"
+            aria-label="Dialogue progress"
+          >
+            <div
+              class="run-progress-fill{% if pct == 0 %} indeterminate{% endif %}"
+              style="width: {{ pct }}%"
+            ></div>
+          </div>
+          <p class="run-progress-label">{{ done }} of {{ total }}{% if status.message %} · {{ status.message }}{% endif %}</p>
+          <p class="run-warning">Do not leave this page until the run is finished.</p>
+        </div>
+        <script>
+          (function () {
+            var root = document.getElementById("run-progress");
+            if (!root) return;
+            var url = root.getAttribute("data-status-url");
+            var fill = root.querySelector(".run-progress-fill");
+            var label = root.querySelector(".run-progress-label");
+            var bar = root.querySelector(".run-progress-track");
+            var reloading = false;
+            function tick() {
+              fetch(url, { cache: "no-store" })
+                .then(function (response) { return response.json(); })
+                .then(function (status) {
+                  var state = status.state || "";
+                  var done = Number(status.done || 0);
+                  var total = Number(status.total || 0);
+                  var pct = total > 0 ? Math.round((done / total) * 100) : 0;
+                  if (state === "done" || state === "error") {
+                    if (!reloading) {
+                      reloading = true;
+                      fill.style.width = "100%";
+                      fill.classList.remove("indeterminate");
+                      window.location.reload();
+                    }
+                    return;
+                  }
+                  if (pct > 0) {
+                    fill.classList.remove("indeterminate");
+                    fill.style.width = pct + "%";
+                  } else {
+                    fill.classList.add("indeterminate");
+                  }
+                  bar.setAttribute("aria-valuenow", String(pct));
+                  var note = status.message ? " · " + status.message : "";
+                  label.textContent = done + " of " + total + note;
+                  window.setTimeout(tick, 1000);
+                })
+                .catch(function () { window.setTimeout(tick, 2000); });
+            }
+            window.setTimeout(tick, 1000);
+          })();
+        </script>
+      {% endif %}
+    </section>
   {% endif %}
 
   {% if status.state == "done" and suite %}
-  <section class="card suite-board" style="padding:14px; margin-bottom:18px">
-        <h2>Suite</h2>
-          <p class="sub">
-            {{ suite.n }} dialogues.
-            {{ suite.n_scored }} finished
-            · {{ suite.n_incomplete }} incomplete.
-            Accuracy and macro-F1 use the finished dialogues only.
-          </p>
-          <div class="suite-headlines">
-            <div class="suite-headline">
-              <span>Leading condition accuracy</span>
-              <strong>{% if suite.condition.accuracy is not none %}{{ "%.3f"|format(suite.condition.accuracy) }}{% else %}—{% endif %}</strong>
-              <span>macro-F1 {% if suite.condition.macro_f1 is not none %}{{ "%.3f"|format(suite.condition.macro_f1) }}{% else %}—{% endif %}</span>
+  <section class="card suite-board" style="padding:18px; margin-bottom:18px">
+    <h2 style="margin:0 0 4px">Suite summary</h2>
+    <p class="sub" style="margin-top:0">
+      {{ suite.n }} dialogues · {{ suite.n_scored }} finished · {{ suite.n_incomplete }} incomplete.
+      Classification accuracy and macro-F1 score finished dialogues only.
+    </p>
+
+    <div class="suite-headlines">
+      <div class="suite-headline">
+        <span>Leading condition accuracy</span>
+        <strong>{% if suite.condition.accuracy is not none %}{{ "%.3f"|format(suite.condition.accuracy) }}{% else %}—{% endif %}</strong>
+        <span>macro-F1 {% if suite.condition.macro_f1 is not none %}{{ "%.3f"|format(suite.condition.macro_f1) }}{% else %}—{% endif %}{% if suite.condition.n_declined %} · {{ suite.condition.n_declined }} declined{% endif %}</span>
+      </div>
+      <div class="suite-headline">
+        <span>Disposition accuracy</span>
+        <strong>{% if suite.disposition.accuracy is not none %}{{ "%.3f"|format(suite.disposition.accuracy) }}{% else %}—{% endif %}</strong>
+        <span>
+          macro-F1 {% if suite.disposition.macro_f1 is not none %}{{ "%.3f"|format(suite.disposition.macro_f1) }}{% else %}—{% endif %}
+          {% if suite.disposition.under_triage %} · {{ suite.disposition.under_triage }} under-triage{% endif %}
+          {% if suite.disposition.over_triage %} · {{ suite.disposition.over_triage }} over-triage{% endif %}
+        </span>
+      </div>
+      <div class="suite-headline">
+        <span>Questions asked (mean)</span>
+        <strong>{% if suite.questions.mean is not none %}{{ "%.2f"|format(suite.questions.mean) }}{% else %}—{% endif %}</strong>
+        <span>median {% if suite.questions.median is not none %}{{ "%.1f"|format(suite.questions.median) }}{% else %}—{% endif %} · range {% if suite.questions.min is not none %}{{ "%.0f"|format(suite.questions.min) }}–{{ "%.0f"|format(suite.questions.max) }}{% else %}—{% endif %}</span>
+      </div>
+      <div class="suite-headline">
+        <span>Dialogue duration (mean)</span>
+        <strong>{% if suite.duration_sec.mean is not none %}{{ "%.1f"|format(suite.duration_sec.mean) }} s{% else %}—{% endif %}</strong>
+        <span>median {% if suite.duration_sec.median is not none %}{{ "%.1f"|format(suite.duration_sec.median) }} s{% else %}—{% endif %}</span>
+      </div>
+      <div class="suite-headline">
+        <span>Total API tokens (mean)</span>
+        <strong>{% if suite.tokens.mean is not none %}{{ "{:,.0f}".format(suite.tokens.mean) }}{% else %}—{% endif %}</strong>
+        <span>
+          Bot {% if suite.tokens.mean_bot is not none %}{{ "{:,.0f}".format(suite.tokens.mean_bot) }}{% else %}—{% endif %}
+          · Patient sim {% if suite.tokens.mean_patient is not none %}{{ "{:,.0f}".format(suite.tokens.mean_patient) }}{% else %}—{% endif %}
+        </span>
+      </div>
+    </div>
+
+    {# —— Leading condition: Overall contingency table —— #}
+    <div id="suite-condition" class="task-section">
+      <div class="task-header">
+        <h3>Leading condition — overall contingency table</h3>
+        <div class="task-kpis">
+          <span class="chip info">Accuracy {% if suite.condition.accuracy is not none %}{{ "%.3f"|format(suite.condition.accuracy) }}{% else %}—{% endif %}</span>
+          <span class="chip info">Macro-F1 {% if suite.condition.macro_f1 is not none %}{{ "%.3f"|format(suite.condition.macro_f1) }}{% else %}—{% endif %}</span>
+          <span class="chip">Scored dialogues: {{ suite.condition.n }}</span>
+          {% if suite.condition.n_declined %}<span class="chip warn">{{ suite.condition.n_declined }} declined</span>{% endif %}
+        </div>
+      </div>
+      {% set cm = suite.condition.overall_matrix %}
+      {% if cm and cm.rows %}
+        <div class="overall-ct-wrap">
+          <table class="overall-ct" aria-label="Leading condition overall contingency table">
+            <thead>
+              <tr>
+                <th class="corner-hdr">Predicted \ Actual (Gold)</th>
+                {% for col_label in cm.column_labels %}
+                  <th>{{ col_label }}</th>
+                {% endfor %}
+                <th>Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for r in cm.rows %}
+                <tr>
+                  <th class="row-hdr">{{ r.label }}</th>
+                  {% for cell in r.cells %}
+                    <td class="{{ 'cell-tp' if (cell.is_diag and cell.count) else 'cell-declined' if (cell.is_declined and cell.count) else 'cell-err' if cell.count else 'cell-zero' }}">
+                      {{ cell.count }}
+                    </td>
+                  {% endfor %}
+                  <td class="cell-tot">{{ r.total }}</td>
+                </tr>
+              {% endfor %}
+              <tr>
+                <th class="row-hdr">Total</th>
+                {% for tot in cm.column_totals %}
+                  <td class="cell-tot">{{ tot }}</td>
+                {% endfor %}
+                <td class="cell-tot">{{ cm.grand_total }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="chart-empty">No finished dialogues with labeled gold conditions.</p>
+      {% endif %}
+    </div>
+
+    {# —— Disposition: Overall contingency table —— #}
+    <div id="suite-disposition" class="task-section">
+      <div class="task-header">
+        <h3>Disposition — overall contingency table</h3>
+        <div class="task-kpis">
+          <span class="chip info">Accuracy {% if suite.disposition.accuracy is not none %}{{ "%.3f"|format(suite.disposition.accuracy) }}{% else %}—{% endif %}</span>
+          <span class="chip info">Macro-F1 {% if suite.disposition.macro_f1 is not none %}{{ "%.3f"|format(suite.disposition.macro_f1) }}{% else %}—{% endif %}</span>
+          <span class="chip">Scored dialogues: {{ suite.disposition.n }}</span>
+          {% if suite.disposition.under_triage %}<span class="chip bad">{{ suite.disposition.under_triage }} under-triage</span>{% endif %}
+          {% if suite.disposition.over_triage %}<span class="chip warn">{{ suite.disposition.over_triage }} over-triage</span>{% endif %}
+          {% if suite.disposition.n_declined %}<span class="chip warn">{{ suite.disposition.n_declined }} declined</span>{% endif %}
+        </div>
+      </div>
+
+      {% set dm = suite.disposition.overall_matrix %}
+      {% if dm and dm.rows %}
+        <div class="overall-ct-wrap">
+          <table class="overall-ct" aria-label="Disposition overall contingency table">
+            <thead>
+              <tr>
+                <th class="corner-hdr">Predicted \ Actual (Gold)</th>
+                {% for col_label in dm.column_labels %}
+                  <th>{{ col_label }}</th>
+                {% endfor %}
+                <th>Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for r in dm.rows %}
+                <tr>
+                  <th class="row-hdr">{{ r.label }}</th>
+                  {% for cell in r.cells %}
+                    <td class="{{ 'cell-tp' if (cell.is_diag and cell.count) else 'cell-declined' if (cell.is_declined and cell.count) else 'cell-err' if cell.count else 'cell-zero' }}">
+                      {{ cell.count }}
+                    </td>
+                  {% endfor %}
+                  <td class="cell-tot">{{ r.total }}</td>
+                </tr>
+              {% endfor %}
+              <tr>
+                <th class="row-hdr">Total</th>
+                {% for tot in dm.column_totals %}
+                  <td class="cell-tot">{{ tot }}</td>
+                {% endfor %}
+                <td class="cell-tot">{{ dm.grand_total }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="chart-empty">No finished dialogues with labeled gold dispositions.</p>
+      {% endif %}
+    </div>
+
+    {# —— Intervention Audit Table —— #}
+    {% set iv = suite.interventions if suite.interventions is defined else none %}
+    {% if iv and iv.rows %}
+    <div id="suite-interventions" class="task-section">
+      <details class="intervention-audit">
+        <summary class="task-header intervention-audit-summary">
+          <h3>Intervention audit table</h3>
+          <div class="task-kpis">
+            <span class="chip {{ 'rail-flag' if iv.any_rail_or_clamp_cases else 'ok' }}">Rail / clamp cases: {{ iv.any_rail_or_clamp_cases }}{% if iv.any_rail_or_clamp_rate is not none %} ({{ "%.1f"|format(iv.any_rail_or_clamp_rate * 100) }}%){% endif %}</span>
+            <span class="chip">Bot turns audited: {{ iv.n_turns }}</span>
+            <span class="intervention-toggle" aria-hidden="true"></span>
+          </div>
+        </summary>
+        <div style="overflow-x:auto">
+          <table class="metrics" aria-label="Intervention audit table">
+            <thead>
+              <tr>
+                <th>Intervention</th>
+                <th>Category</th>
+                <th>Cases affected</th>
+                <th>Case rate</th>
+                <th>Turn events</th>
+                <th>Turn rate</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in iv.rows %}
+                <tr>
+                  <td>
+                    {% if row.is_rail_or_clamp and (row.cases_affected or row.event_count) %}
+                      <span class="chip rail-flag">{{ row.label }}</span>
+                    {% else %}
+                      {{ row.label }}
+                    {% endif %}
+                    <div class="sub"><code>{{ row.key }}</code></div>
+                  </td>
+                  <td>{{ row.group | replace("_", " ") }}</td>
+                  <td>{{ row.cases_affected }}</td>
+                  <td>{% if row.case_rate is not none %}{{ "%.1f"|format(row.case_rate * 100) }}%{% else %}—{% endif %}</td>
+                  <td>{{ row.event_count }}</td>
+                  <td>{% if row.turn_rate is not none %}{{ "%.1f"|format(row.turn_rate * 100) }}%{% else %}—{% endif %}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% set pre = suite.pre_rail_disposition if suite.pre_rail_disposition is defined else none %}
+        {% if pre and suite.disposition.n %}
+          {% set llm_pre = pre.llm_decided_pre_rail %}
+          {% set llm_post = pre.llm_decided_post_rail %}
+          {% set llm_d = pre.llm_decided_deltas %}
+          <div class="pre-post-grid" aria-label="Pre-Rail vs Post-Rail Triage Accuracy">
+            <div class="pre-post-card">
+              <div class="label">Pre-Rail (raw agent)</div>
+              <div class="value">
+                Acc {% if pre.accuracy is not none %}{{ "%.3f"|format(pre.accuracy) }}{% else %}—{% endif %}
+                · F1 {% if pre.macro_f1 is not none %}{{ "%.3f"|format(pre.macro_f1) }}{% else %}—{% endif %}
+              </div>
+              <div class="hint">
+                {{ pre.under_triage }} under-triage · {{ pre.over_triage }} over-triage{% if pre.n_declined %} · {{ pre.n_declined }} declined/un-triaged{% endif %}
+              </div>
             </div>
-            <div class="suite-headline">
-              <span>Disposition accuracy</span>
-              <strong>{% if suite.disposition.accuracy is not none %}{{ "%.3f"|format(suite.disposition.accuracy) }}{% else %}—{% endif %}</strong>
-              <span>macro-F1 {% if suite.disposition.macro_f1 is not none %}{{ "%.3f"|format(suite.disposition.macro_f1) }}{% else %}—{% endif %}</span>
+            <div class="pre-post-card">
+              <div class="label">Post-Rail (final system)</div>
+              <div class="value">
+                Acc {% if suite.disposition.accuracy is not none %}{{ "%.3f"|format(suite.disposition.accuracy) }}{% else %}—{% endif %}
+                · F1 {% if suite.disposition.macro_f1 is not none %}{{ "%.3f"|format(suite.disposition.macro_f1) }}{% else %}—{% endif %}
+              </div>
+              <div class="hint">
+                {{ suite.disposition.under_triage }} under-triage · {{ suite.disposition.over_triage }} over-triage · {{ pre.policy_override_count }} policy override{{ "s" if pre.policy_override_count != 1 else "" }}
+              </div>
             </div>
-            <div class="suite-headline">
-              <span>Questions</span>
-              <strong>{% if suite.questions.mean is not none %}{{ "%.2f"|format(suite.questions.mean) }}{% else %}—{% endif %}</strong>
-              <span>mean per dialogue</span>
+            <div class="pre-post-card{{ ' highlight' if (pre.clamped_count or pre.policy_override_count) else '' }}">
+              <div class="label">Rail / Clamp Impact (Δ)</div>
+              <div class="value">
+                Δ Acc {% if pre.accuracy_delta is not none %}{{ "%+.3f"|format(pre.accuracy_delta) }}{% else %}—{% endif %}
+                · Δ F1 {% if pre.macro_f1_delta is not none %}{{ "%+.3f"|format(pre.macro_f1_delta) }}{% else %}—{% endif %}
+              </div>
+              <div class="hint">
+                Δ Under-triage {{ "%+d"|format(pre.under_triage_delta) }} · {{ pre.clamped_count }} clamped ({{ pre.clamped_saved_under_triage_count }} saved under-triage)
+              </div>
             </div>
-            <div class="suite-headline">
-              <span>Duration</span>
-              <strong>{% if suite.duration_sec.mean is not none %}{{ "%.1f"|format(suite.duration_sec.mean) }} s{% else %}—{% endif %}</strong>
-              <span>mean per dialogue</span>
-            </div>
-            <div class="suite-headline">
-              <span>API tokens</span>
-              <strong>{% if suite.tokens.mean is not none %}{{ "%.0f"|format(suite.tokens.mean) }}{% else %}—{% endif %}</strong>
-              <span>
-                bot {% if suite.tokens.mean_bot is not none %}{{ "%.0f"|format(suite.tokens.mean_bot) }}{% else %}—{% endif %}
-                · patient {% if suite.tokens.mean_patient is not none %}{{ "%.0f"|format(suite.tokens.mean_patient) }}{% else %}—{% endif %}
-              </span>
+            <div class="pre-post-card">
+              <div class="label">LLM-decided subset (n={{ llm_pre.n }})</div>
+              <div class="value">
+                {% if llm_pre.accuracy is not none %}{{ "%.3f"|format(llm_pre.accuracy) }}{% else %}—{% endif %}
+                → {% if llm_post.accuracy is not none %}{{ "%.3f"|format(llm_post.accuracy) }}{% else %}—{% endif %}
+              </div>
+              <div class="hint">
+                F1 {% if llm_pre.macro_f1 is not none %}{{ "%.3f"|format(llm_pre.macro_f1) }}{% else %}—{% endif %} → {% if llm_post.macro_f1 is not none %}{{ "%.3f"|format(llm_post.macro_f1) }}{% else %}—{% endif %}
+                · Under-triage {{ llm_pre.under_triage }} → {{ llm_post.under_triage }}
+                {% if llm_d and llm_d.accuracy_delta is not none %} (Δ {{ "%+.3f"|format(llm_d.accuracy_delta) }}){% endif %}
+              </div>
             </div>
           </div>
-          <div class="suite-matrices">
-            <figure id="suite-condition" class="suite-figure">
-              <figcaption>Leading condition</figcaption>
-              <div class="suite-plot"></div>
-              {% if suite.condition.classes %}
-                <table class="metrics suite-classes">
-                  <thead><tr><th>Class</th><th>Precision</th><th>Recall</th><th>F1</th><th>Support</th></tr></thead>
-                  <tbody>
-                    {% for row in suite.condition.classes %}
-                      <tr>
-                        <td>{{ row.label }}</td>
-                        <td>{{ "%.3f"|format(row.precision) }}</td>
-                        <td>{{ "%.3f"|format(row.recall) }}</td>
-                        <td>{{ "%.3f"|format(row.f1) }}</td>
-                        <td>{{ row.support }}</td>
-                      </tr>
-                    {% endfor %}
-                  </tbody>
-                </table>
-              {% endif %}
-            </figure>
-            <figure id="suite-disposition" class="suite-figure">
-              <figcaption>Disposition</figcaption>
-              <div class="suite-plot"></div>
-              {% if suite.disposition.classes %}
-                <table class="metrics suite-classes">
-                  <thead><tr><th>Class</th><th>Precision</th><th>Recall</th><th>F1</th><th>Support</th></tr></thead>
-                  <tbody>
-                    {% for row in suite.disposition.classes %}
-                      <tr>
-                        <td>{{ row.label }}</td>
-                        <td>{{ "%.3f"|format(row.precision) }}</td>
-                        <td>{{ "%.3f"|format(row.recall) }}</td>
-                        <td>{{ "%.3f"|format(row.f1) }}</td>
-                        <td>{{ row.support }}</td>
-                      </tr>
-                    {% endfor %}
-                  </tbody>
-                </table>
-              {% endif %}
-            </figure>
-          </div>
-          <div class="suite-dists">
-            <figure id="suite-questions" class="suite-figure">
-              <figcaption>Questions</figcaption>
-              <div class="suite-plot"></div>
-            </figure>
-            <figure id="suite-duration" class="suite-figure">
-              <figcaption>Duration</figcaption>
-              <div class="suite-plot"></div>
-            </figure>
-            <figure id="suite-tokens" class="suite-figure">
-              <figcaption>API tokens</figcaption>
-              <div class="suite-plot"></div>
-              {% if suite.tokens.n_untracked %}
-                <p class="sub">{{ suite.tokens.n_untracked }} {{ "dialogue has" if suite.tokens.n_untracked == 1 else "dialogues have" }} no token count.</p>
-              {% endif %}
-            </figure>
-          </div>
-          <script id="suite-data" type="application/json">{{ suite | tojson }}</script>
-          <script src="/static/suite_charts.js"></script>
+        {% endif %}
+      </details>
+    </div>
+    {% endif %}
   </section>
   {% endif %}
 
-  <div class="metrics-layout">
-    <section>
-      {% if status.state == "running" or not cases %}
-      <div class="card" style="padding:14px; overflow:auto">
-        <h2>This run</h2>
-          {% if status.state != "running" %}
-            <p class="empty">No transcript yet. Press Run to play one dialogue for each card.</p>
-          {% endif %}
-        {% if status.state == "running" %}
-          {% if not cases %}
-            <p class="empty">Dialogue in progress. This page refreshes until the transcript is ready.</p>
-          {% endif %}
-          {% set done = status.done|default(0)|int %}
-          {% set total = status.total|default(0)|int %}
-          {% set pct = ((done * 100) // total) if total else 0 %}
-          <div
-            id="run-progress"
-            class="run-progress"
-            data-status-url="/runs/{{ run_id }}/status"
-          >
-            <div
-              class="run-progress-track"
-              role="progressbar"
-              aria-valuemin="0"
-              aria-valuemax="100"
-              aria-valuenow="{{ pct }}"
-              aria-label="Dialogue progress"
-            >
-              <div
-                class="run-progress-fill{% if pct == 0 %} indeterminate{% endif %}"
-                style="width: {{ pct }}%"
-              ></div>
-            </div>
-            <p class="run-progress-label">{{ done }} of {{ total }}{% if status.message %} · {{ status.message }}{% endif %}</p>
-            <p class="run-warning">Do not leave this page until the run is finished.</p>
-          </div>
-          <script>
-            (function () {
-              var root = document.getElementById("run-progress");
-              if (!root) return;
-              var url = root.getAttribute("data-status-url");
-              var fill = root.querySelector(".run-progress-fill");
-              var label = root.querySelector(".run-progress-label");
-              var bar = root.querySelector(".run-progress-track");
-              var reloading = false;
-              function tick() {
-                fetch(url, { cache: "no-store" })
-                  .then(function (response) { return response.json(); })
-                  .then(function (status) {
-                    var state = status.state || "";
-                    var done = Number(status.done || 0);
-                    var total = Number(status.total || 0);
-                    var pct = total > 0 ? Math.round((done / total) * 100) : 0;
-                    if (state === "done" || state === "error") {
-                      if (!reloading) {
-                        reloading = true;
-                        fill.style.width = "100%";
-                        fill.classList.remove("indeterminate");
-                        window.location.reload();
-                      }
-                      return;
-                    }
-                    if (pct > 0) {
-                      fill.classList.remove("indeterminate");
-                      fill.style.width = pct + "%";
-                    } else {
-                      fill.classList.add("indeterminate");
-                    }
-                    bar.setAttribute("aria-valuenow", String(pct));
-                    var note = status.message ? " · " + status.message : "";
-                    label.textContent = done + " of " + total + note;
-                    window.setTimeout(tick, 1000);
-                  })
-                  .catch(function () { window.setTimeout(tick, 2000); });
-              }
-              window.setTimeout(tick, 1000);
-            })();
-          </script>
-        {% endif %}
+  {% if cases %}
+  <section class="card case-sheet" style="padding:16px; overflow:auto">
+    <h2 style="margin:0 0 4px">Cases</h2>
+    <p class="sub" style="margin-top:0">
+      One row per dialogue. Open Session for full KG traces, or preview Low / Medium / High study-arm transcripts.
+    </p>
+    <div class="filter-bar">
+      <div class="filter-pills">
+        <button type="button" class="filter-pill on" data-case-filter="all">All ({{ cases|length }})</button>
+        <button type="button" class="filter-pill" data-case-filter="cond_mismatch">Condition mismatch</button>
+        <button type="button" class="filter-pill" data-case-filter="disp_mismatch">Disposition mismatch</button>
+        <button type="button" class="filter-pill" data-case-filter="under_triage">Under-triage</button>
+        <button type="button" class="filter-pill" data-case-filter="incomplete">Incomplete / Declined</button>
+        <button type="button" class="filter-pill" data-case-filter="rail_involved" data-filter="rail_involved">Rail / clamp</button>
       </div>
-      {% endif %}
+      <div class="filter-right">
+        <input id="case-search" class="filter-search" type="search" placeholder="Filter case or condition…" />
+        <span id="case-filter-count" class="chip"></span>
+      </div>
+    </div>
 
-      <form class="card" method="post" action="/runs/{{ run_id }}/cards" enctype="multipart/form-data" style="padding:14px; margin-top:14px">
-        <h2>OSCE cards</h2>
-        <p class="sub">Upload one or more card files. The run plays one dialogue for each card.</p>
-        {% if card_files %}
-          <ul>
-            {% for name in card_files %}
-              <li>{{ name }}</li>
-            {% endfor %}
-          </ul>
-        {% else %}
-          <p class="empty">No cards uploaded yet.</p>
-        {% endif %}
-        <p>
-          <input type="file" name="cards" accept=".json,application/json" multiple required />
-        </p>
-        <div class="actions"><button type="submit">Upload cards</button></div>
-      </form>
-    </section>
+    <table id="case-table" class="metrics case-table">
+      <thead>
+        <tr>
+          <th>Case</th>
+          <th>Gold condition</th>
+          <th>Predicted condition</th>
+          <th>Gold disposition</th>
+          <th>Predicted disposition</th>
+          <th>Questions</th>
+          <th>Duration</th>
+          <th>API tokens</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for case in cases %}
+          {% set s = case.suite_row %}
+          {% set o = case.outcome %}
+          {% set rpills = case.rail_pills if case.rail_pills is defined else [] %}
+          <tr
+            data-cond-status="{{ o.condition_status }}"
+            data-disp-status="{{ o.disposition_status }}"
+            data-rail-involved="{{ '1' if case.has_rail_or_clamp else '0' }}"
+            data-search="{{ case.case_id }} {{ o.gold_condition_label }} {{ o.predicted_condition_label }} {{ o.gold_disposition_label }} {{ o.predicted_disposition_label }} {{ o.stop_reason_label }} {{ rpills | join(' ') }}"
+          >
+            <td>
+              <strong>{{ case.case_id }}</strong>
+              <div class="arm-links">
+                {% if case.session_file_key %}
+                  <a class="primary-link" href="/session/{{ case.session_file_key }}">Session</a>
+                {% endif %}
+                <a href="/runs/{{ run_id }}/{{ case.case_id }}/arm/1">Low</a>
+                <a href="/runs/{{ run_id }}/{{ case.case_id }}/arm/2">Medium</a>
+                <a href="/runs/{{ run_id }}/{{ case.case_id }}/arm/3">High</a>
+              </div>
+              {% if case.sim_flags %}
+                <div class="sub">Patient simulator note: {{ case.sim_flags | join(", ") | replace("_", " ") }}</div>
+              {% endif %}
+            </td>
+            <td>{{ o.gold_condition_label or "—" }}</td>
+            <td>
+              {{ o.predicted_condition_label or "—" }}
+              <div>
+                {% if o.condition_status == "match" %}
+                  <span class="chip ok">match</span>
+                {% elif o.condition_status == "mismatch" %}
+                  <span class="chip bad">mismatch</span>
+                {% elif o.condition_status == "declined" %}
+                  <span class="chip warn">declined</span>
+                {% elif o.condition_status == "incomplete" %}
+                  <span class="chip">incomplete</span>
+                {% endif %}
+              </div>
+            </td>
+            <td>{{ o.gold_disposition_label or "—" }}</td>
+            <td>
+              {{ o.predicted_disposition_label or "—" }}
+              <div>
+                {% if o.disposition_status == "match" %}
+                  <span class="chip ok">match</span>
+                {% elif o.disposition_status == "under_triage" %}
+                  <span class="chip bad">under-triage</span>
+                {% elif o.disposition_status == "over_triage" %}
+                  <span class="chip warn">over-triage</span>
+                {% elif o.disposition_status == "declined" %}
+                  <span class="chip warn">declined</span>
+                {% elif o.disposition_status == "incomplete" %}
+                  <span class="chip">incomplete</span>
+                {% endif %}
+                {% for pill in rpills %}
+                  <span class="chip rail-flag" title="Safety rail or triage clamping involved">{{ pill }}</span>
+                {% endfor %}
+                {% if s and s.triage_escalated_by_agent %}
+                  <span class="chip warn">escalated</span>
+                {% endif %}
+                {% if o.stop_reason_label and o.stop_reason_label not in rpills %}
+                  <span class="chip">{{ o.stop_reason_label }}</span>
+                {% endif %}
+              </div>
+              {% if s and (o.floor_differs or s.triage_escalated_by_agent) %}
+                <div class="sub">
+                  KG floor: {{ o.graph_disposition_label or "—" }}
+                  · Reasoner choice: {{ o.agent_disposition_label or "—" }}
+                </div>
+              {% endif %}
+            </td>
+            <td>{{ s.questions_asked if s and s.questions_asked is not none else "—" }}</td>
+            <td>{{ "%.1f"|format(s.duration_sec) ~ "s" if s and s.duration_sec is not none else "—" }}</td>
+            <td>
+              {% if s and s.tokens and s.tokens.total is not none %}
+                {{ "{:,}".format(s.tokens.total) }}
+                <div class="sub">Bot {{ "{:,}".format(s.tokens.bot) if s.tokens.bot is not none else "—" }} · Patient sim {{ "{:,}".format(s.tokens.patient) if s.tokens.patient is not none else "—" }}</div>
+              {% else %}
+                —
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% endif %}
 
-    <form class="card side-card" id="knobs" method="post" action="/runs/{{ run_id }}/again" style="padding:14px">
-      <h2>Prompt and knobs</h2>
-      <p class="sub">This is the copy for this run. Save prompt file is what writes the source prompt.</p>
+  {# —— Secondary collapsible controls: simulator knobs & OSCE cards —— #}
+  <details class="drawer" id="knobs" {% if not cases %}open{% endif %}>
+    <summary>Patient simulator prompt &amp; run knobs</summary>
+    <form method="post" action="/runs/{{ run_id }}/again" style="margin-top:12px">
+      <p class="sub" style="margin-top:0">This is the patient prompt copy for this run. Save prompt file updates the shared default prompt.</p>
       <textarea class="prompt" name="prompt">{{ prompt }}</textarea>
       {% include "knob_fields.html" %}
       <div class="actions">
@@ -234,71 +520,106 @@
         <button type="submit" name="action" value="save_prompt" class="secondary">Save prompt file</button>
       </div>
     </form>
-  </div>
+  </details>
 
-  {% if cases %}
-    <section class="card case-sheet" style="padding:14px; margin-top:14px; overflow:auto">
-      <h2>Cases</h2>
-      <p class="sub">One row per dialogue. Arm 3 is clickable, so a person may take longer than a word estimate.</p>
-      <table class="metrics case-table">
-        <thead>
-          <tr>
-            <th>Case</th>
-            <th>Pass</th>
-            <th>Gold condition</th>
-            <th>Predicted condition</th>
-            <th>Gold disposition</th>
-            <th>Predicted disposition</th>
-            <th>Questions</th>
-            <th>Seconds</th>
-            <th>Tokens</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for case in cases %}
-            {% set outcome = case.metrics.get("suite") if case.metrics else none %}
-            <tr>
-              <td>
-                {{ case.case_id }}
-                <div class="arm-links">
-                  <a href="/runs/{{ run_id }}/{{ case.case_id }}/arm/1">Low</a>
-                  <a href="/runs/{{ run_id }}/{{ case.case_id }}/arm/2">Medium</a>
-                  <a href="/runs/{{ run_id }}/{{ case.case_id }}/arm/3">High</a>
-                </div>
-              </td>
-              <td>{{ "yes" if case.pass else "no" }}</td>
-              <td>{{ outcome.gold_condition if outcome and outcome.gold_condition else "—" }}</td>
-              <td>{{ outcome.predicted_condition if outcome and outcome.predicted_condition else "—" }}</td>
-              <td>{{ outcome.gold_disposition if outcome and outcome.gold_disposition else "—" }}</td>
-              <td>
-                {{ outcome.predicted_disposition if outcome and outcome.predicted_disposition else "—" }}
-                {% if outcome %}
-                  <div class="sub">
-                    floor: {{ outcome.graph_disposition if outcome.graph_disposition else "—" }}
-                    · agent: {{ outcome.agent_disposition if outcome.agent_disposition else "—" }}
-                  </div>
-                  {% if outcome.triage_escalated_by_agent %}
-                    <span class="chip">escalated</span>
-                  {% endif %}
-                  {% if outcome.stop_reason and ("specific_factor_converged" in outcome.stop_reason or "time_critical_converged" in outcome.stop_reason) %}
-                    <span class="chip">specific early-stop</span>
-                  {% endif %}
-                {% endif %}
-              </td>
-              <td>{{ outcome.questions_asked if outcome and outcome.questions_asked is not none else "—" }}</td>
-              <td>{{ "%.1f"|format(outcome.duration_sec) if outcome and outcome.duration_sec is not none else "—" }}</td>
-              <td>
-                {% if outcome and outcome.tokens and outcome.tokens.total is not none %}
-                  {{ outcome.tokens.total }}
-                  <div class="sub">bot {{ outcome.tokens.bot if outcome.tokens.bot is not none else "—" }} · patient {{ outcome.tokens.patient if outcome.tokens.patient is not none else "—" }}</div>
-                {% else %}
-                  —
-                {% endif %}
-              </td>
-            </tr>
+  <details class="drawer" {% if not cases %}open{% endif %}>
+    <summary>OSCE cards ({{ card_files|length }})</summary>
+    <form method="post" action="/runs/{{ run_id }}/cards" enctype="multipart/form-data" style="margin-top:12px">
+      <p class="sub" style="margin-top:0">Upload one or more OSCE JSON card files to replace this run's card set.</p>
+      {% if card_files %}
+        <div class="card-chips">
+          {% for name in card_files %}
+            <span class="chip">{{ name }}</span>
           {% endfor %}
-        </tbody>
-      </table>
-    </section>
+        </div>
+      {% else %}
+        <p class="sub">No cards attached yet.</p>
+      {% endif %}
+      <p><input type="file" name="cards" accept=".json,application/json" multiple required /></p>
+      <div class="actions"><button type="submit">Upload cards</button></div>
+    </form>
+  </details>
+
+  {% if prov %}
+  <details class="drawer" id="bot-provenance">
+    <summary>Bot provenance &amp; SHA-256 digests</summary>
+    <div style="margin-top:12px">
+      <div class="meta-strip" style="margin-bottom:12px">
+        <span>App version: <strong>{{ prov.app_version or "—" }}</strong></span>
+        <span>Domain pack: <strong>{{ prov.domain_pack_id or "—" }}</strong></span>
+        <span>Graph version: <strong>{{ prov.graph_version or "—" }}</strong></span>
+        <span>Backend: <strong>{{ prov.generator_backend or "—" }}</strong></span>
+        <span>Model: <strong>{{ prov.generator_model or "—" }}</strong></span>
+        {% if manifest_obj.bot_provenance_captured_at %}
+          <span>Captured: <strong>{{ manifest_obj.bot_provenance_captured_at | timestamp }}</strong></span>
+        {% endif %}
+      </div>
+
+      {% set prov_toggles = prov.config_toggles if prov.config_toggles is mapping else toggles %}
+      {% if prov_toggles %}
+        <h3 style="margin:12px 0 6px; font-size:0.95rem">Active config toggles</h3>
+        <div class="card-chips">
+          {% for key, val in prov_toggles.items() %}
+            <span class="chip">{{ key }}: {{ val }}</span>
+          {% endfor %}
+        </div>
+      {% endif %}
+
+      {% set prompt_hashes = prov.prompts if prov.prompts is mapping else {} %}
+      {% set kg_hashes = prov.knowledge_graph if prov.knowledge_graph is mapping else {} %}
+      {% if prompt_hashes or kg_hashes %}
+        <h3 style="margin:12px 0 6px; font-size:0.95rem">Prompt &amp; knowledge-graph SHA-256 digests</h3>
+        <div style="overflow-x:auto">
+          <table class="metrics">
+            <thead>
+              <tr>
+                <th>Artifact</th>
+                <th>Type</th>
+                <th>Filename</th>
+                <th>SHA-256</th>
+                <th>Exists</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for key, info in prompt_hashes.items() %}
+                <tr>
+                  <td><code>{{ key }}</code></td>
+                  <td>Prompt</td>
+                  <td><code>{{ info.file or "—" }}</code></td>
+                  <td><code style="word-break:break-all">{{ info.sha256 or "—" }}</code></td>
+                  <td>
+                    {% if info.exists %}
+                      <span class="chip ok">yes</span>
+                    {% else %}
+                      <span class="chip bad">missing</span>
+                    {% endif %}
+                  </td>
+                </tr>
+              {% endfor %}
+              {% for key, info in kg_hashes.items() %}
+                <tr>
+                  <td><code>{{ key }}</code></td>
+                  <td>Knowledge graph</td>
+                  <td><code>{{ info.file or "—" }}</code></td>
+                  <td><code style="word-break:break-all">{{ info.sha256 or "—" }}</code></td>
+                  <td>
+                    {% if info.exists %}
+                      <span class="chip ok">yes</span>
+                    {% else %}
+                      <span class="chip bad">missing</span>
+                    {% endif %}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+    </div>
+  </details>
   {% endif %}
+{% endblock %}
+
+{% block scripts %}
+  <script src="{{ asset_url('/static/suite_charts.js') }}"></script>
 {% endblock %}

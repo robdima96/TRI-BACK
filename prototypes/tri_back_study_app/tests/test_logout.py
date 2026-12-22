@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tri_back_study_app.auth.hydrate import auth_fields_from_session
+from tri_back_study_app.auth.hydrate import auth_fields_from_token
 from tri_back_study_app.auth.logout import (
     LOGOUT_CONFIRM_LABEL,
     LOGOUT_CONFIRM_TIMEOUT_SEC,
@@ -72,8 +72,8 @@ def test_stamp_missing_or_empty_sid_is_noop(sessions_dir: Path):
     assert list(sessions_dir.glob("*.json")) == []
 
 
-def test_empty_sid_does_not_hydrate():
-    assert auth_fields_from_session("") is None
+def test_empty_token_does_not_hydrate():
+    assert auth_fields_from_token("") is None
 
 
 def test_missing_session_wipes_chat_view():

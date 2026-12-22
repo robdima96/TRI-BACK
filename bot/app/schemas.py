@@ -1,9 +1,16 @@
 from pydantic import BaseModel, Field
 
-# Pydantic BaseModel classes that describe the expected data shape of API requests and responses
+from app.domains.registry import DEFAULT_DOMAIN_ID
 
-# ChecklistItem.model_dump() — strings, bools, and optional span offsets.
-ChecklistItemDump = dict[str, str | bool | int | None]
+# Canonical patient-facing triage disposition actions shared across disposition_brief,
+# wording_checks, and the Bayesian route seam.
+ALLOWED_DISPOSITION_ACTIONS: frozenset[str] = frozenset(
+    {"routine_care", "urgent_care", "emergency_care"}
+)
+
+# ChecklistItem.model_dump() — strings and bools.
+ChecklistItemDump = dict[str, str | bool | None]
+
 
 class Evidence(BaseModel):
     source: str
@@ -20,31 +27,23 @@ class ChunkMatch(BaseModel):
     sub_collection: str = "red_flags"
 
 
-class EncoderEntity(BaseModel):
-    text: str
-    label: str
-
-
 class ChecklistItem(BaseModel):
-    """One structured finding from the encoder / extraction stack (orchestrator history)."""
+    """One structured clinical finding recorded on ``clinical_checklist``."""
 
     text: str
     kind: str
-    # pattern | gliner | safety_phrase | llm | enricher | slot_answer | ...
+    # profile | llm | gliner | safety_phrase
     source: str
-    # optional: NER label, risk id, or pattern label (demographic, duration, comorbidity, ...)
+    # Canonical HPI slot name, NER label, or risk id.
     label: str = ""
     # Stable row id (assigned once; preserved across modify). Empty until ensured.
     id: str = ""
-    # True once LLM enrichment successfully adds or modifies this row.
+    # True once LLM extraction confirms this row.
     confirmed: bool = False
     # Patient's original words when ``text`` was rewritten to an English chart fact.
     verbatim: str = ""
     # Semicolon-separated canonical KG factor names. Omitted from dumps when blank.
     kg_factors: str = ""
-    # Character offsets into the user message. Omitted from dumps when unset.
-    start: int | None = None
-    end: int | None = None
 
     def model_dump(self, *args, **kwargs):  # type: ignore[override]
         kwargs.setdefault("exclude_none", True)
@@ -58,22 +57,14 @@ class ClinicalChecklist(BaseModel):
     items: list[ChecklistItem] = Field(default_factory=list)
 
 
-class EncoderOutput(BaseModel):
-    """Encoder output; ``pooled_embedding`` is the full-message vector for RAG when populated."""
-
-    entities: list[EncoderEntity] = Field(default_factory=list)
-    pooled_embedding: list[float] = Field(default_factory=list)
-    checklist: ClinicalChecklist = Field(default_factory=ClinicalChecklist)
-
-
 class ChatRequest(BaseModel):
     session_id: str
     message: str
     # First turn stamps this on ChatState; later turns are ignored.
     # Future body-area UI can pass a registered id (default: low_back).
-    triage_profile_id: str = "low_back"
+    triage_profile_id: str = DEFAULT_DOMAIN_ID
     # First turn stamps this on ChatState; later turns are ignored.
-    # None uses TRI_BACK_DISPOSITION_MODE (deterministic, agentic, or bayesian).
+    # None uses TRI_BACK_DISPOSITION_MODE (llm, bayesian, or free_llm).
     disposition_mode: str | None = None
     # First turn stamps this on ChatState; later turns are ignored.
     # None uses TRI_BACK_BUNDLE_RED_FLAG_NEIGHBOURHOODS.
@@ -104,7 +95,7 @@ class ChatResponse(BaseModel):
     # Fixed pre-close prompt. Not a recommendation, so Arm 1 must not trim it.
     closing_prompt: bool = False
     graph_traversal: dict | None = None
-    intake_traversal: dict | None = None
+    reasoning_steps: list[dict[str, str]] = Field(default_factory=list)
     matched_factors: list[str] = Field(default_factory=list)
     candidate_conditions: list[str] = Field(default_factory=list)
     traversed_chunk_ids: list[str] = Field(default_factory=list)
@@ -119,9 +110,15 @@ class ChatResponse(BaseModel):
     graph_minimum_triage_level: str = ""
     agent_triage_level: str = ""
     triage_escalated_by_agent: bool = False
+    agent_below_floor_clamped: bool = False
     agent_triage_reason: str = ""
     question_reason: str = ""
-    # Running Vertex total for this session. Null when no API usage was recorded.
+    turn_interventions: list[str] = Field(default_factory=list)
+    generator_backend: str = ""
+    generator_model: str = ""
+    disposition_mode: str = ""
+    graph_version: str = ""
+    # Running API token total for this session. Null when no API usage was recorded.
     usage: UsageTotals | None = None
 
 

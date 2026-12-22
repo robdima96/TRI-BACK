@@ -1,49 +1,65 @@
 {% extends "base.html" %}
-{% block title %}Patient dialogues · Session Lab{% endblock %}
+{% block title %}Evaluation runs · Session Lab{% endblock %}
 {% block body %}
   <header class="topbar">
     <div>
-      <p class="brand">Patient dialogues</p>
+      <p class="brand">Automated evaluation</p>
       <h1>Evaluation runs</h1>
       <p class="sub">
-        One captured bot log, rendered as the three study arms. Manual chat stays on its own page.
+        Run OSCE card suites against TRI-BACK to inspect overall contingency tables, F1/accuracy metrics, and dialogue traces.
       </p>
     </div>
     <div class="top-actions">
       <form method="post" action="/runs/validated">
-        <button class="meta-pill" type="submit" {% if not patient_ready or busy or not validated_ready %}disabled{% endif %}>Validated suite</button>
+        <button class="meta-pill" type="submit" {% if not patient_ready or busy or not validated_ready %}disabled{% endif %}>Run validated suite</button>
       </form>
-      <a class="meta-pill" href="/runs/new">New run</a>
+      <a class="meta-pill" href="/runs/new">New custom run</a>
     </div>
   </header>
 
   {% if not patient_ready %}
-    <div class="card empty-state">
+    <div class="card empty-state" style="margin-bottom:14px">
       The patient agent is not present on this machine. Manual chat and the session list still work.
     </div>
   {% endif %}
 
-  <div class="metrics-layout">
-    <section>
-      {% if not runs %}
-        <div class="card empty-state">No runs yet.</div>
-      {% else %}
-        <div class="session-list">
-          {% for run in runs %}
-            <a class="session-row" href="/runs/{{ run.run_id }}/metrics">
-              <div class="sid">{{ run.run_id }}</div>
-              <div class="when">{{ run.when or "—" }}{% if run.message %} · {{ run.message }}{% endif %}</div>
-              <div class="stats">
-                <span class="chip">{{ run.state }}</span>
-                <span class="chip">{{ run.cases }} cases</span>
-              </div>
-            </a>
-          {% endfor %}
-        </div>
-      {% endif %}
-    </section>
-    {% with next="/runs" %}
-      {% include "knobs.html" %}
-    {% endwith %}
-  </div>
+  <section>
+    {% if not runs %}
+      <div class="card empty-state">No evaluation runs yet.</div>
+    {% else %}
+      <div class="session-list">
+        {% for run in runs %}
+          <a class="session-row" href="/runs/{{ run.run_id }}/metrics">
+            <div class="sid">
+              {{ run.run_id }}
+              {% if run.disposition_mode %}<span class="tag eval">{{ run.disposition_mode }}</span>{% endif %}
+            </div>
+            <div class="when">{{ run.when or "—" }}{% if run.message %} · {{ run.message }}{% endif %}</div>
+            <div class="stats">
+              {% if run.cond_acc is not none %}
+                <span class="chip info">Condition acc {{ "%.0f"|format(run.cond_acc * 100) }}%</span>
+              {% endif %}
+              {% if run.disp_acc is not none %}
+                <span class="chip on">Disposition acc {{ "%.0f"|format(run.disp_acc * 100) }}%</span>
+              {% endif %}
+              {% if run.model %}
+                <span class="chip">{{ run.model }}</span>
+              {% endif %}
+              <span class="chip">{{ run.cases }} case{{ "s" if run.cases != 1 else "" }}</span>
+              <span class="chip {{ 'ok' if run.state == 'done' else 'warn' if run.state == 'running' else 'bad' if run.state == 'error' else '' }}">{{ run.state }}</span>
+            </div>
+          </a>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </section>
+
+  <details class="drawer">
+    <summary>Default patient simulator prompt &amp; knobs</summary>
+    <div style="margin-top:12px">
+      {% with next="/runs" %}
+        {% include "knobs.html" %}
+      {% endwith %}
+    </div>
+  </details>
 {% endblock %}

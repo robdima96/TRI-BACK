@@ -8,16 +8,16 @@ from pathlib import Path
 import pytest
 
 from app.schemas import ChecklistItem
-from app.services.agentic_graph_rag.ontology import (
+from app.services.graphrag.ontology import (
     factor_is_specific,
     get_factor_question_spec,
     load_ontology,
 )
-from app.services.graphrag.csv_rows import FactorSheetError, load_factor_sheet
-from app.services.rag.factor_matcher import (
+from app.services.amie_kg.kg_board import (
     affirmed_factor_names,
-    match_checklist_to_factors,
+    build_factor_matches_from_state,
 )
+from app.services.graphrag.csv_rows import FactorSheetError, load_factor_sheet
 
 
 def test_ces_neighbourhood_includes_confirm_against_factors():
@@ -44,19 +44,20 @@ def test_endothelial_injury_is_not_askable():
     assert spec.fallback == ""
 
 
-def test_hypercoagulability_not_askable_but_still_matches():
+def test_hypercoagulability_not_askable_but_still_matches_from_state():
     spec = get_factor_question_spec("Hypercoagulability")
     assert spec is not None
     assert spec.askable is False
-    matches = match_checklist_to_factors(
+    matches = build_factor_matches_from_state(
         [
             ChecklistItem(
                 text="clotting disorder",
                 kind="comorbidity",
-                source="pattern",
+                source="llm",
                 label="comorbidity",
             )
-        ]
+        ],
+        {"Hypercoagulability": "affirmed"},
     )
     assert "Hypercoagulability" in affirmed_factor_names(matches)
 

@@ -7,15 +7,16 @@ CLOUD_RUN_PORT="${PORT:-8080}"
 # `--backend-only` ("Cannot specify --frontend-port when not running frontend").
 unset PORT
 
-# Prefer TRI_BACK_*; default to the GCS study DB.
+# Prefer TRI_BACK_*; default to the GCS study DB and shared session dir.
 if [ -z "${TRI_BACK_STUDY_DB:-}" ]; then
   export TRI_BACK_STUDY_DB="/mnt/tri-back/study/tri_back.db"
 fi
+export TRI_BACK_SESSIONS_DIR="${TRI_BACK_SESSIONS_DIR:-/mnt/tri-back/sessions}"
 # Keep Granian light on Cloud Run CPU
 export REFLEX_GRANIAN_WORKERS="${REFLEX_GRANIAN_WORKERS:-1}"
 export WEB_CONCURRENCY="${WEB_CONCURRENCY:-1}"
 
-mkdir -p "$(dirname "$TRI_BACK_STUDY_DB")"
+mkdir -p "$(dirname "$TRI_BACK_STUDY_DB")" "$TRI_BACK_SESSIONS_DIR"
 python scripts/init_db.py
 
 if [ -f /study/Caddyfile ]; then

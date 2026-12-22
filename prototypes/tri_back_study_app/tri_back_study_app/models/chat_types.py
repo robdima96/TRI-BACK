@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+from collections.abc import Mapping
+from typing import Any, TypedDict
 
 
 class CitationItem(TypedDict):
@@ -12,11 +13,17 @@ class CitationItem(TypedDict):
     score: float
 
 
+class ReasoningStepItem(TypedDict):
+    title: str
+    summary: str
+
+
 class ChatMessageItem(TypedDict):
     message_id: str
     role: str
     content: str
     reasoning_text: str
+    reasoning_steps: list[ReasoningStepItem]
     graph_json: str
     has_graph: bool
     citations: list[CitationItem]
@@ -24,6 +31,31 @@ class ChatMessageItem(TypedDict):
     feedback_rating: str
     question_mode: bool
     rephrased: bool
+
+
+def normalize_reasoning_steps(
+    items: Any,
+    *,
+    max_items: int = 15,
+) -> list[ReasoningStepItem]:
+    """Sanitize raw reasoning step items into clean 1..max_items TypedDicts."""
+    if not isinstance(items, (list, tuple)):
+        return []
+    out: list[ReasoningStepItem] = []
+    limit = max(1, int(max_items))
+    for entry in items:
+        if not isinstance(entry, Mapping):
+            continue
+        title = " ".join(str(entry.get("title") or "").split()).strip()
+        summary = " ".join(str(entry.get("summary") or "").split()).strip()
+        if not summary:
+            continue
+        if not title:
+            title = f"Step {len(out) + 1}"
+        out.append(ReasoningStepItem(title=title, summary=summary))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def normalize_citation(raw: dict) -> CitationItem:
@@ -68,6 +100,7 @@ def empty_message(
     timestamp: str,
     citations: list[CitationItem] | None = None,
     reasoning_text: str = "",
+    reasoning_steps: list[ReasoningStepItem] | None = None,
     graph_json: str = "",
     has_graph: bool = False,
     feedback_rating: str = "",
@@ -79,6 +112,7 @@ def empty_message(
         role=role,
         content=content,
         reasoning_text=reasoning_text,
+        reasoning_steps=normalize_reasoning_steps(reasoning_steps),
         graph_json=graph_json,
         has_graph=has_graph,
         citations=citations or [],

@@ -4,9 +4,92 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+
+_PLACEHOLDER_VALUES = frozenset({"", "-", "tbd", "n/a", "na", "none", "null"})
+_URL_RE = re.compile(r"^https?://\S+$", re.I)
+_BARE_DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$", re.I)
+
+
+def _clean_citation_field(raw: str) -> str:
+    cleaned = " ".join((raw or "").split()).strip()
+    if cleaned.casefold() in _PLACEHOLDER_VALUES:
+        return ""
+    return cleaned
+
+
+def _normalize_doi_url(raw: str) -> str:
+    cleaned = _clean_citation_field(raw)
+    if not cleaned:
+        return ""
+    if _URL_RE.match(cleaned):
+        return cleaned
+    if _BARE_DOI_RE.match(cleaned):
+        return f"https://doi.org/{cleaned}"
+    return ""
+
+
+def parse_evidence_citation(
+    evidence: str,
+    evidence_level: str = "",
+) -> dict[str, str]:
+    """Parse a v6 ``evidence`` column entry and ``evidence_level`` into structured metadata.
+
+    Supports:
+    - Pipe-delimited ``title: ... | author: ... | year: ... | authority: ... | doi: https://...``
+      (including ``doi.org``, ``hdl.handle.net``, ``ncbi.nlm.nih.gov``, ``jospt.org``).
+    - Bare URLs without a ``doi:`` prefix (e.g. ``| https://doi.org/...``).
+    - ``tbd`` / placeholder values (mapped cleanly to empty strings so UIs never
+      render broken links or raw ``"tbd"``).
+    """
+    result: dict[str, str] = {
+        "title": "",
+        "author": "",
+        "year": "",
+        "authority": "",
+        "doi_url": "",
+        "evidence_level": _clean_citation_field(evidence_level),
+    }
+    raw_evidence = _clean_citation_field(evidence)
+    if not raw_evidence:
+        return result
+
+    for segment in raw_evidence.split("|"):
+        part = " ".join(segment.split()).strip()
+        if not part or part.casefold() in _PLACEHOLDER_VALUES:
+            continue
+        if part.lower().startswith(("http://", "https://")):
+            url = _normalize_doi_url(part)
+            if url and not result["doi_url"]:
+                result["doi_url"] = url
+            continue
+        if ":" not in part:
+            maybe_url = _normalize_doi_url(part)
+            if maybe_url and not result["doi_url"]:
+                result["doi_url"] = maybe_url
+            continue
+        key_raw, val_raw = part.split(":", 1)
+        key = key_raw.strip().casefold()
+        val = _clean_citation_field(val_raw)
+        if not val:
+            continue
+        if key == "title":
+            result["title"] = val
+        elif key == "author":
+            result["author"] = val
+        elif key == "year":
+            result["year"] = val
+        elif key == "authority":
+            result["authority"] = val
+        elif key in {"doi", "url", "link", "doi_url"}:
+            url = _normalize_doi_url(val)
+            if url:
+                result["doi_url"] = url
+
+    return result
 
 
 class FactorSheetError(ValueError):

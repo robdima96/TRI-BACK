@@ -2,20 +2,49 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from app.config import settings
+from app.domains import get_domain_pack
 from app.schemas import ChecklistItem, ChecklistItemDump, ChunkMatch, Evidence
+from app.services.graphrag.pack_paths import DEFAULT_INVENTORY_PATH
 from app.services.rag.embeddings import compute_query_embedding
-from app.services.rag.factor_patterns import known_chunk_ids
 from app.services.rag.store import get_sub_collection, validate_sub_collection
 
-_log = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from app.domains.base import DomainPack
 
-_PRIMARY_COLLECTIONS = ("red_flags", "clinical_guidelines")
+_log = logging.getLogger(__name__)
 _WS = re.compile(r"\s+")
+
+
+def _resolve_pack(pack: DomainPack | None) -> DomainPack:
+    return pack if pack is not None else get_domain_pack()
+
+
+def known_chunk_ids(
+    inventory_path: str | Path | None = None,
+    *,
+    pack: DomainPack | None = None,
+) -> frozenset[str]:
+    """Load canonical chunk IDs from the graph inventory JSON."""
+    if inventory_path is not None:
+        path = Path(inventory_path)
+    elif pack is not None and pack.graph_inventory:
+        path = Path(pack.graph_inventory)
+    else:
+        path = Path(DEFAULT_INVENTORY_PATH)
+    if not path.is_file():
+        return frozenset()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    chunks = data.get("chunk_ids") or []
+    return frozenset(str(c) for c in chunks)
 
 
 @dataclass(frozen=True)
@@ -53,66 +82,16 @@ def _parse_checklist(
     return parsed
 
 
-_LEXICAL_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "back",
-        "lower",
-        "low",
-        "pain",
-        "ache",
-        "aching",
-        "days",
-        "week",
-        "weeks",
-        "work",
-        "male",
-        "female",
-        "none",
-        "year",
-        "years",
-        "hurt",
-        "hurts",
-        "feel",
-        "feels",
-        "left",
-        "right",
-        "side",
-        "with",
-        "from",
-        "when",
-        "that",
-        "this",
-        "have",
-        "been",
-        "were",
-        "some",
-        "more",
-        "less",
-        "very",
-        "much",
-        "about",
-        "after",
-        "before",
-        "while",
-        "during",
-        "into",
-        "over",
-        "only",
-        "just",
-        "also",
-        "still",
-        "same",
-        "like",
-        "two",
-        "three",
-        "four",
-        "five",
-        "n/a",
-    }
-)
-
-
-def _checklist_search_patterns(items: list[ChecklistItem]) -> list[re.Pattern[str]]:
+def _checklist_search_patterns(
+    items: list[ChecklistItem],
+    *,
+    lexical_stopwords: frozenset[str] | None = None,
+) -> list[re.Pattern[str]]:
+    stopwords = (
+        lexical_stopwords
+        if lexical_stopwords is not None
+        else get_domain_pack().lexical_stopwords
+    )
     patterns: list[re.Pattern[str]] = []
     seen: set[str] = set()
     for item in items:
@@ -122,23 +101,27 @@ def _checklist_search_patterns(items: list[ChecklistItem]) -> list[re.Pattern[st
         key = text.casefold()
         words = re.findall(r"[a-z0-9]+", key)
         has_informative_word = any(
-            len(w) >= 3 and w not in _LEXICAL_STOPWORDS for w in words
+            len(w) >= 3 and w not in stopwords for w in words
         )
-        if key not in _LEXICAL_STOPWORDS and has_informative_word and key not in seen:
+        if key not in stopwords and has_informative_word and key not in seen:
             seen.add(key)
             escaped = re.escape(text)
             prefix = r"\b" if re.match(r"\w", text[0]) else ""
             suffix = r"\b" if re.match(r"\w", text[-1]) else ""
             patterns.append(re.compile(rf"{prefix}{escaped}{suffix}", re.IGNORECASE))
         for tok in words:
-            if len(tok) >= 4 and tok not in _LEXICAL_STOPWORDS and tok not in seen:
+            if len(tok) >= 4 and tok not in stopwords and tok not in seen:
                 seen.add(tok)
                 patterns.append(re.compile(rf"\b{re.escape(tok)}\b", re.IGNORECASE))
     return patterns
 
 
-def _load_collection_docs(canonical: str) -> tuple[_IndexedDoc, ...]:
-    coll = get_sub_collection(canonical)
+def _load_collection_docs(
+    canonical: str,
+    *,
+    allowed_collections: Sequence[str] | None = None,
+) -> tuple[_IndexedDoc, ...]:
+    coll = get_sub_collection(canonical, allowed_collections=allowed_collections)
     if coll.count() == 0:
         return ()
     res = coll.get(include=["documents", "metadatas"])
@@ -164,7 +147,8 @@ def _load_collection_docs(canonical: str) -> tuple[_IndexedDoc, ...]:
 
 def warm_lexical_doc_index(
     *,
-    sub_collections: list[str] | None = None,
+    sub_collections: Sequence[str] | None = None,
+    pack: DomainPack | None = None,
     force: bool = False,
 ) -> int:
     """Load Chroma documents into an in-memory index for lexical matching.
@@ -179,15 +163,20 @@ def warm_lexical_doc_index(
     if _LEXICAL_DOC_INDEX is not None and not force:
         return sum(len(v) for v in _LEXICAL_DOC_INDEX.values())
 
-    targets = sub_collections or list(_PRIMARY_COLLECTIONS)
+    active_pack = _resolve_pack(pack)
+    allowed = active_pack.chroma_collections or None
+    targets = list(sub_collections) if sub_collections else list(active_pack.primary_collections)
     index: dict[str, tuple[_IndexedDoc, ...]] = {}
     for name in targets:
         try:
-            canonical = validate_sub_collection(name)
+            canonical = validate_sub_collection(name, allowed_collections=allowed)
         except ValueError:
             continue
         try:
-            index[canonical] = _load_collection_docs(canonical)
+            index[canonical] = _load_collection_docs(
+                canonical,
+                allowed_collections=allowed,
+            )
         except Exception as exc:  # noqa: BLE001 — warmup must not raise
             _log.warning("lexical index load failed for %s: %s", canonical, exc)
             index[canonical] = ()
@@ -207,7 +196,11 @@ def invalidate_lexical_doc_index() -> None:
     _LEXICAL_DOC_INDEX = None
 
 
-def _indexed_docs_for(canonical: str) -> tuple[_IndexedDoc, ...]:
+def _indexed_docs_for(
+    canonical: str,
+    *,
+    allowed_collections: Sequence[str] | None = None,
+) -> tuple[_IndexedDoc, ...]:
     global _LEXICAL_DOC_INDEX
     if _LEXICAL_DOC_INDEX is None:
         warm_lexical_doc_index()
@@ -215,7 +208,7 @@ def _indexed_docs_for(canonical: str) -> tuple[_IndexedDoc, ...]:
     cached = _LEXICAL_DOC_INDEX.get(canonical)
     if cached is not None:
         return cached
-    docs = _load_collection_docs(canonical)
+    docs = _load_collection_docs(canonical, allowed_collections=allowed_collections)
     _LEXICAL_DOC_INDEX[canonical] = docs
     return docs
 
@@ -223,28 +216,38 @@ def _indexed_docs_for(canonical: str) -> tuple[_IndexedDoc, ...]:
 def match_checklist_to_chroma_chunks(
     checklist: list[ChecklistItem] | list[ChecklistItemDump],
     *,
-    sub_collections: list[str] | None = None,
+    sub_collections: Sequence[str] | None = None,
+    pack: DomainPack | None = None,
+    inventory_path: str | Path | None = None,
+    lexical_stopwords: frozenset[str] | None = None,
 ) -> list[ChunkMatch]:
     """Lexical / regex match of checklist text against indexed Chroma documents."""
     if not settings.rag_load:
         return []
+    active_pack = _resolve_pack(pack)
+    stopwords = (
+        lexical_stopwords
+        if lexical_stopwords is not None
+        else active_pack.lexical_stopwords
+    )
     items = _parse_checklist(checklist)
-    patterns = _checklist_search_patterns(items)
+    patterns = _checklist_search_patterns(items, lexical_stopwords=stopwords)
     if not patterns:
         return []
 
-    targets = sub_collections or list(_PRIMARY_COLLECTIONS)
-    known = known_chunk_ids()
+    allowed = active_pack.chroma_collections or None
+    targets = list(sub_collections) if sub_collections else list(active_pack.primary_collections)
+    known = known_chunk_ids(inventory_path=inventory_path, pack=active_pack)
     by_id: dict[str, ChunkMatch] = {}
 
     for name in targets:
         try:
-            canonical = validate_sub_collection(name)
+            canonical = validate_sub_collection(name, allowed_collections=allowed)
         except ValueError:
             continue
-        for doc in _indexed_docs_for(canonical):
+        for doc in _indexed_docs_for(canonical, allowed_collections=allowed):
             if known and doc.chunk_id not in known:
-                _log.debug("chunk_id %r not in v1 inventory", doc.chunk_id)
+                _log.debug("chunk_id %r not in inventory", doc.chunk_id)
             hit_count = sum(1 for p in patterns if p.search(doc.text))
             if hit_count == 0:
                 continue
@@ -276,7 +279,9 @@ def retrieve_chunk_matches(
     query_embedding: list[float] | None = None,
     *,
     top_k: int | None = None,
-    sub_collections: list[str] | None = None,
+    sub_collections: Sequence[str] | None = None,
+    pack: DomainPack | None = None,
+    inventory_path: str | Path | None = None,
 ) -> list[ChunkMatch]:
     """Query Chroma with Clinical_sBERT embedding; return chunk matches with ``chunk_id``."""
     if not settings.rag_load:
@@ -293,16 +298,18 @@ def retrieve_chunk_matches(
     if not _embedding_dim_ok(vec):
         return []
 
-    targets = sub_collections or list(_PRIMARY_COLLECTIONS)
-    known = known_chunk_ids()
+    active_pack = _resolve_pack(pack)
+    allowed = active_pack.chroma_collections or None
+    targets = list(sub_collections) if sub_collections else list(active_pack.primary_collections)
+    known = known_chunk_ids(inventory_path=inventory_path, pack=active_pack)
     candidates: list[ChunkMatch] = []
 
     for name in targets:
         try:
-            canonical = validate_sub_collection(name)
+            canonical = validate_sub_collection(name, allowed_collections=allowed)
         except ValueError:
             continue
-        coll = get_sub_collection(canonical)
+        coll = get_sub_collection(canonical, allowed_collections=allowed)
         count = coll.count()
         if count == 0:
             continue
@@ -321,7 +328,7 @@ def retrieve_chunk_matches(
             meta = m or {}
             chunk_id = str(meta.get("chunk_id") or cid)
             if known and chunk_id not in known:
-                _log.debug("chunk_id %r not in v1 inventory", chunk_id)
+                _log.debug("chunk_id %r not in inventory", chunk_id)
             src = str(meta.get("source", chunk_id))
             snippet = str(doc or "")[:2000]
             candidates.append(
@@ -344,7 +351,10 @@ def retrieve_rag_chunk_matches(
     checklist: list[ChecklistItem] | list[ChecklistItemDump],
     *,
     top_k: int | None = None,
-    sub_collections: list[str] | None = None,
+    sub_collections: Sequence[str] | None = None,
+    pack: DomainPack | None = None,
+    inventory_path: str | Path | None = None,
+    lexical_stopwords: frozenset[str] | None = None,
 ) -> list[ChunkMatch]:
     """RAG path: Chroma semantic search + checklist lexical matches over chunk text."""
     semantic = retrieve_chunk_matches(
@@ -352,10 +362,15 @@ def retrieve_rag_chunk_matches(
         query_embedding,
         top_k=top_k,
         sub_collections=sub_collections,
+        pack=pack,
+        inventory_path=inventory_path,
     )
     lexical = match_checklist_to_chroma_chunks(
         checklist,
         sub_collections=sub_collections,
+        pack=pack,
+        inventory_path=inventory_path,
+        lexical_stopwords=lexical_stopwords,
     )
     k = top_k if top_k is not None else settings.rag_top_k
     return _merge_chunk_matches(semantic, lexical)[:k]

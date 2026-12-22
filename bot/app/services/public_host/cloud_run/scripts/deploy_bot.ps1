@@ -15,8 +15,8 @@ param(
   [string]$Service = "tri-back",
   [string]$Bucket = $(if ($env:TRI_BACK_GCS_BUCKET) { $env:TRI_BACK_GCS_BUCKET } else { "" }),
   [string]$Image = "",
-  [string]$Memory = "8Gi",
-  [string]$Cpu = "4",
+  [string]$Memory = "2Gi",
+  [string]$Cpu = "2",
   [int]$MaxInstances = 1,
   [int]$MinInstances = 0,
   [string]$BotApiKeySecret = $(if ($env:TRI_BACK_BOT_API_KEY_SECRET) { $env:TRI_BACK_BOT_API_KEY_SECRET } else { "TRI_BACK_BOT_API_KEY" }),
@@ -40,28 +40,21 @@ Write-Host "Deploying $Service"
 Write-Host "  image:  $Image"
 Write-Host "  bucket: gs://$Bucket -> /mnt/tri-back"
 Write-Host "  vertex: $GeneratorModel @ $VertexLocation"
-Write-Host "  max-instances: $MaxInstances  min-instances: $MinInstances"
+Write-Host "  size:   $Memory / $Cpu CPU  max-instances: $MaxInstances  min-instances: $MinInstances"
 
 $envVars = @(
   "TRI_BACK_RAG=0",
   "TRI_BACK_GRAPH_RAG=1",
-  "TRI_BACK_LOAD_RAG=0",
+  "TRI_BACK_LOCAL_ENCODERS=0",
   "TRI_BACK_GENERATOR_BACKEND=vertex",
   "TRI_BACK_GENERATOR_MODEL=$GeneratorModel",
   "TRI_BACK_VERTEX_PROJECT_ID=$ProjectId",
   "TRI_BACK_VERTEX_LOCATION=$VertexLocation",
-  "TRI_BACK_GLINER_MODEL_DIR=/mnt/tri-back/models/gliner",
-  "TRI_BACK_QUERY_CLASSIFIER_DIR=/mnt/tri-back/models/query_classifier",
-  "TRI_BACK_SAT_SPLITTER_DIR=/mnt/tri-back/models/sat_splitter",
-  "TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v5/red_flags_edges_v5_2026.12.2.csv",
-  "TRI_BACK_GRAPH_FACTORS=/mnt/tri-back/graph/v5/red_flags_factors_v5_2026.12.2.csv",
-  "TRI_BACK_GRAPH_INVENTORY=/mnt/tri-back/graph/v5/red_flags_inventory_v5_2026.12.2.json",
+  "TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v6/red_flags_edges_v6_2026.12.20.csv",
+  "TRI_BACK_GRAPH_FACTORS=/mnt/tri-back/graph/v6/red_flags_factors_v6_2026.12.20.csv",
+  "TRI_BACK_GRAPH_INVENTORY=/mnt/tri-back/graph/v6/red_flags_inventory_v6_2026.12.20.json",
   "TRI_BACK_SESSION_STORE_DIR=/mnt/tri-back/sessions",
-  "TRI_BACK_CHECKPOINT_SQLITE=/tmp/langgraph_checkpoints.sqlite",
-  "TRI_BACK_LOAD_GLINER=1",
-  "TRI_BACK_LOAD_NER=1",
-  "TRI_BACK_LOAD_QUERY_CLASSIFIER=1",
-  "TRI_BACK_LOAD_SAT_SPLITTER=1"
+  "TRI_BACK_CHECKPOINT_SQLITE=/tmp/langgraph_checkpoints.sqlite"
 ) -join ","
 
 $deployArgs = @(
@@ -76,7 +69,7 @@ $deployArgs = @(
   "--timeout=3600",
   "--no-allow-unauthenticated",
   "--service-account=$ServiceAccount",
-  "--add-volume=name=tri-back-gcs,type=cloud-storage,bucket=$Bucket",
+  "--add-volume=name=tri-back-gcs,type=cloud-storage,bucket=$Bucket,mount-options=metadata-cache-ttl-secs=0",
   "--add-volume-mount=volume=tri-back-gcs,mount-path=/mnt/tri-back",
   "--set-env-vars=$envVars",
   "--set-secrets=TRI_BACK_BOT_API_KEY=${BotApiKeySecret}:latest"

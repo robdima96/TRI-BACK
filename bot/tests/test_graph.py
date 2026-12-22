@@ -8,9 +8,10 @@ from app.orchestrator.graph import build_chat_graph
 
 
 def test_graph_generates_citations(monkeypatch: pytest.MonkeyPatch):
-    """Encoder is absent in pytest; stub retrieval and route model so advise returns citations."""
-    import app.services.agentic_graph_rag.route_loop as route_loop
+    """Stub RAG chunks and AMIE KG calls so an advise turn returns verified chunk citations."""
     from app.schemas import ChunkMatch
+    from app.services.amie_kg import analyzer as analyzer_mod
+    from app.services.amie_kg import reasoner as reasoner_mod
 
     def _stub_chunks(
         query: str,
@@ -19,6 +20,7 @@ def test_graph_generates_citations(monkeypatch: pytest.MonkeyPatch):
         *,
         top_k: int | None = None,
         sub_collections=None,
+        pack=None,
     ) -> list[ChunkMatch]:
         return [
             ChunkMatch(
@@ -35,8 +37,33 @@ def test_graph_generates_citations(monkeypatch: pytest.MonkeyPatch):
         _stub_chunks,
     )
 
-    replies = [
-        json.dumps({"question_mode": False}),
+    monkeypatch.setattr(
+        analyzer_mod,
+        "generate_from_messages",
+        lambda *a, **kw: json.dumps(
+            {
+                "thought": "No new symptoms.",
+                "chart_updates": [],
+                "factor_updates": [],
+                "symptoms_changed": False,
+                "patient_question": "",
+            }
+        ),
+    )
+
+    reason_replies = [
+        json.dumps(
+            {
+                "thought": "No red flags triggered; conclude routine care.",
+                "decision": "advise",
+                "target_factors": [],
+                "target_slots": [],
+                "concluded_condition": "Non-specific Mechanical Cause",
+                "triage_level": "routine_care",
+                "cited_factors": [],
+                "rationale": "No red-flag pattern.",
+            }
+        ),
         json.dumps(
             {
                 "patient_response": "This fits routine care.",
@@ -47,9 +74,9 @@ def test_graph_generates_citations(monkeypatch: pytest.MonkeyPatch):
         ),
     ]
     monkeypatch.setattr(
-        route_loop,
-        "_default_model",
-        lambda messages: replies.pop(0) if replies else "",
+        reasoner_mod,
+        "generate_from_messages",
+        lambda *a, **kw: reason_replies.pop(0) if reason_replies else "",
     )
 
     graph = build_chat_graph()
@@ -66,11 +93,7 @@ def test_graph_generates_citations(monkeypatch: pytest.MonkeyPatch):
     state = graph.invoke(
         {
             "session_id": "s-003",
-            "messages": [
-                HumanMessage(
-                    content="Nothing else."
-                )
-            ],
+            "messages": [HumanMessage(content="Nothing else.")],
         },
         config,
     )

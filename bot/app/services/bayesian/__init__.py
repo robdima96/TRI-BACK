@@ -1,11 +1,14 @@
-"""Bayesian disposition route (ordering and brief). No model loader in this patch."""
+"""Advisory Bayesian inference seam (Dec 17 design). Fail-closed until a model loader is integrated."""
 
 from __future__ import annotations
 
 __all__ = [
+    "BayesianContext",
     "BayesianRoute",
     "DispositionRecommendation",
+    "FactorDriver",
     "UnconfiguredBayesianRoute",
+    "evaluate_bayesian_context",
     "get_bayesian_route",
 ]
 

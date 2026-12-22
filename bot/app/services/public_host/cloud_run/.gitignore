@@ -1,3 +1,5 @@
-# Local secrets / scratch for cloud_run helpers
+# Local secrets, scratch scripts, and operator notes for cloud_run helpers
 .env.cloud
+.env.cloud.example
 *.local.ps1
+*.md

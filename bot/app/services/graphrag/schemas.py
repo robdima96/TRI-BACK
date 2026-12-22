@@ -9,7 +9,6 @@ from pydantic import BaseModel, Field
 from app.schemas import ChecklistItemDump
 
 GraphNodeLabel = Literal["Factor", "Condition", "Chunk"]
-TraversalMode = Literal["traversal", "intake_gap"]
 TraversalAction = Literal[
     "checklist_item",
     "match_factor",
@@ -19,8 +18,6 @@ TraversalAction = Literal[
     "traverse_mediated",
     "evidence_link",
     "aggregate_conditions",
-    "graph_gap",
-    "ask_factor",
     "deny_factor",
 ]
 
@@ -139,9 +136,11 @@ class GraphTraversalTrace(BaseModel):
     """Full traversal artifact for Graphs/app UI consumption."""
 
     trace_id: str
-    mode: TraversalMode = "traversal"
-    title: str
-    graph_version: str = "red_flags/v1"
+    mode: str = "traversal"
+    title: str = ""
+    # ``agentic`` means visit order, not a heuristic rank. Empty on older traces.
+    inference: str = ""
+    graph_version: str = ""
     checklist_items: list[ChecklistItemDump] = Field(default_factory=list)
     matched_factors: list[str] = Field(default_factory=list)
     unmatched_items: list[ChecklistItemDump] = Field(default_factory=list)
@@ -156,42 +155,3 @@ class GraphTraversalTrace(BaseModel):
     highlight: GraphHighlight = Field(default_factory=GraphHighlight)
     nodes: list[GraphNode] = Field(default_factory=list)
     edges: list[GraphEdge] = Field(default_factory=list)
-
-    def to_visualization_payload(self) -> dict[str, Any]:
-        """JSON shape for Graphs/app traversal overlay (nodes, edges, highlight, steps)."""
-        return {
-            "traceId": self.trace_id,
-            "mode": self.mode,
-            "title": self.title,
-            "graphVersion": self.graph_version,
-            "matchedFactors": self.matched_factors,
-            "candidateConditions": self.candidate_conditions,
-            "conditionRisks": [risk.model_dump() for risk in self.condition_risks],
-            "conditionTraversals": [
-                {
-                    "condition": traversal.condition,
-                    "riskScore": traversal.risk_score,
-                    "rank": traversal.rank,
-                    "pathCount": traversal.path_count,
-                    "supportingFactors": traversal.supporting_factors,
-                    "scoringFactors": traversal.scoring_factors,
-                    "specificFactors": traversal.specific_factors,
-                    "steps": [step.model_dump() for step in traversal.steps],
-                    "highlight": {
-                        "nodeIds": traversal.highlight.node_ids,
-                        "edgeIds": traversal.highlight.edge_ids,
-                    },
-                    "nodes": [node.model_dump() for node in traversal.nodes],
-                    "edges": [edge.model_dump() for edge in traversal.edges],
-                }
-                for traversal in self.condition_traversals
-            ],
-            "sharedSteps": [step.model_dump() for step in self.shared_steps],
-            "steps": [step.model_dump() for step in self.steps],
-            "highlight": {
-                "nodeIds": self.highlight.node_ids,
-                "edgeIds": self.highlight.edge_ids,
-            },
-            "nodes": [node.model_dump() for node in self.nodes],
-            "edges": [edge.model_dump() for edge in self.edges],
-        }

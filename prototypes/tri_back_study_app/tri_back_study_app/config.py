@@ -25,15 +25,10 @@ except ImportError:
     pass
 
 
-def env_candidates(name: str) -> tuple[str, ...]:
-    return (name,)
-
-
 def env_lookup(name: str) -> str | None:
-    for key in env_candidates(name):
-        raw = os.environ.get(key)
-        if raw is not None and raw.strip() != "":
-            return raw.strip()
+    raw = os.environ.get(name)
+    if raw is not None and raw.strip() != "":
+        return raw.strip()
     return None
 
 
@@ -72,14 +67,13 @@ SESSIONS_DIR = Path(_env_str("TRI_BACK_SESSIONS_DIR", str(_default_sessions_dir(
 CHATBOT_BASE_URL = _env_str("CHATBOT_BASE_URL", "http://127.0.0.1:8001").rstrip("/")
 # Same secret as bot ``TRI_BACK_BOT_API_KEY``.
 BOT_API_KEY = (env_lookup("TRI_BACK_BOT_API_KEY") or "").strip()
-TRAVERSAL_MODE = _env_str("TRAVERSAL_MODE", "bot")
 IDLE_TIMEOUT_SEC = _env_int("IDLE_TIMEOUT_SEC", 60)
 MAX_STORED_MESSAGES = 40
 LOGIN_RATE_LIMIT = 8
 LOGIN_RATE_WINDOW_SEC = 300
 
 # Study-only welcome (not sent to the bot intake pipeline).
-# Default copy must match bot ``app.triage_profiles.LOW_BACK_INTRO_MESSAGE``.
+# Default copy must match bot ``app.domains.low_back.LOW_BACK_INTRO_MESSAGE``.
 INTRO_MESSAGE_ID = "msg_intro"
 INTRO_DELAY_SEC = _env_int("TRI_BACK_INTRO_DELAY_SEC", 5)
 INTRO_MESSAGE = _env_str(
@@ -91,10 +85,27 @@ INTRO_MESSAGE = _env_str(
 )
 
 PUBLIC_ACCESS = _env_bool("TRI_BACK_PUBLIC_ACCESS", False)
-# Optional metadata only. Hosted WebSockets use the page origin, not this value.
-PUBLIC_BASE_URL = _env_str("TRI_BACK_PUBLIC_BASE_URL", "").rstrip("/")
 # 7 days local; 12 hours when public HTTPS share link is active.
 SESSION_COOKIE_MAX_AGE = 12 * 60 * 60 if PUBLIC_ACCESS else 7 * 24 * 60 * 60
+
+# Arm 3 frozen graph display style config.
+VALID_GRAPH_STYLES: tuple[str, ...] = ("basic", "tree", "replay")
+
+
+def normalize_graph_style(raw: str | None, default: str = "basic") -> str:
+    candidate = (raw or "").strip().lower()
+    if candidate in VALID_GRAPH_STYLES:
+        return candidate
+    fallback = (default or "").strip().lower()
+    return fallback if fallback in VALID_GRAPH_STYLES else "basic"
+
+
+GRAPH_DEFAULT_STYLE = normalize_graph_style(
+    env_lookup("TRI_BACK_GRAPH_STYLE"), "basic"
+)
+# When True, hides the Basic/Tree/Replay switcher in the Study App and locks
+# participants to GRAPH_DEFAULT_STYLE.
+GRAPH_STYLE_LOCK = _env_bool("TRI_BACK_GRAPH_STYLE_LOCK", False)
 
 # Hosted study UI must send the same Bearer key the bot requires.
 if PUBLIC_ACCESS and not BOT_API_KEY:

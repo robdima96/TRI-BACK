@@ -8,11 +8,47 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
-from app.services.graphrag.csv_rows import ChunkRow, load_chunks
+from app.services.graphrag.csv_rows import (
+    ChunkRow,
+    load_chunks,
+    parse_evidence_citation,
+)
 from app.services.graphrag.elements import edge_from_record, merge_elements, safe_element_id
 from app.services.graphrag.graph_client_protocol import PathSegment
-from app.services.graphrag.neo4j_config import DEFAULT_CSV_PATH
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.services.graphrag.schemas import GraphEdge, GraphNode
+
+
+def segment_citation_entry(seg: PathSegment) -> dict[str, str] | None:
+    """Build a normalized citation dict for a ``PathSegment`` (v6 CSV source of truth)."""
+    parsed = (
+        dict(seg.citation)
+        if seg.citation
+        else parse_evidence_citation(seg.evidence, seg.evidence_level)
+    )
+    has_content = any(
+        (
+            seg.chunk_id,
+            seg.chunk_string,
+            parsed.get("title"),
+            parsed.get("author"),
+            parsed.get("doi_url"),
+        )
+    )
+    if not has_content:
+        return None
+    return {
+        "chunk_id": seg.chunk_id,
+        "chunk_string": seg.chunk_string,
+        "condition": seg.condition,
+        "relationship": seg.relationship,
+        "title": str(parsed.get("title") or ""),
+        "author": str(parsed.get("author") or ""),
+        "year": str(parsed.get("year") or ""),
+        "authority": str(parsed.get("authority") or ""),
+        "doi_url": str(parsed.get("doi_url") or ""),
+        "evidence_level": str(parsed.get("evidence_level") or ""),
+    }
 
 _REL_SAFE = re.compile(r"[^A-Z0-9_]")
 _CLIENT_LOCK = threading.Lock()
@@ -56,10 +92,12 @@ class LocalGraphClient:
         path = csv_path or DEFAULT_CSV_PATH
         self._rows = list(_load_graph_rows(str(path.resolve())))
         self._by_factor: dict[str, list[ChunkRow]] = {}
+        self._by_condition: dict[str, list[ChunkRow]] = {}
         self._by_chunk_id: dict[str, ChunkRow] = {}
         for row in self._rows:
             self._by_chunk_id[row.chunk_id] = row
             self._by_factor.setdefault(_norm_key(row.source_nodes), []).append(row)
+            self._by_condition.setdefault(_norm_key(row.parent_id), []).append(row)
 
     def close(self) -> None:
         return None
@@ -77,6 +115,7 @@ class LocalGraphClient:
         condition_eid = _synthetic_element_id("Condition", condition)
         chunk_eid = _synthetic_element_id("Chunk", row.chunk_id)
         rel = _sanitize_rel(row.edges)
+        citation = parse_evidence_citation(row.evidence, row.evidence_level)
         segments: list[PathSegment] = []
         path = row.path if row.path and row.path != "-" else ""
 
@@ -103,6 +142,9 @@ class LocalGraphClient:
                         "Rel", f"APPLIES_TO|{row.chunk_id}|{condition}"
                     ),
                     is_specific=row.is_specific,
+                    evidence=row.evidence,
+                    evidence_level=row.evidence_level,
+                    citation=dict(citation),
                 )
             )
 
@@ -135,6 +177,9 @@ class LocalGraphClient:
                         "Rel", f"APPLIES_TO|{row.chunk_id}|{condition}"
                     ),
                     is_specific=row.is_specific,
+                    evidence=row.evidence,
+                    evidence_level=row.evidence_level,
+                    citation=dict(citation),
                 )
             )
 
@@ -151,6 +196,18 @@ class LocalGraphClient:
                         continue
                     seen.add(key)
                     segments.append(seg)
+        return segments
+
+    def paths_for_condition(self, condition: str) -> list[PathSegment]:
+        segments: list[PathSegment] = []
+        seen: set[tuple[str, str, str, str, str]] = set()
+        for row in self._by_condition.get(_norm_key(condition), []):
+            for seg in self._row_to_segments(row):
+                key = _segment_key(seg)
+                if key in seen:
+                    continue
+                seen.add(key)
+                segments.append(seg)
         return segments
 
     def paths_for_chunks(self, chunk_ids: list[str]) -> list[PathSegment]:
@@ -214,8 +271,11 @@ class LocalGraphClient:
             )
 
         for seg in segments:
-            add_node(seg.factor_element_id, "Factor", seg.factor)
-            add_node(seg.condition_element_id, "Condition", seg.condition)
+            cit = segment_citation_entry(seg)
+            cit_props = {"citations": [cit]} if cit is not None else {}
+
+            add_node(seg.factor_element_id, "Factor", seg.factor, dict(cit_props))
+            add_node(seg.condition_element_id, "Condition", seg.condition, dict(cit_props))
             if seg.chunk_element_id and seg.chunk_id:
                 add_node(
                     seg.chunk_element_id,
@@ -228,7 +288,7 @@ class LocalGraphClient:
                     },
                 )
             if seg.mediator and seg.mediator_element_id:
-                add_node(seg.mediator_element_id, "Factor", seg.mediator)
+                add_node(seg.mediator_element_id, "Factor", seg.mediator, dict(cit_props))
 
             if seg.relationship_element_id:
                 target_eid = (
@@ -236,26 +296,32 @@ class LocalGraphClient:
                     if seg.via_mediation and seg.mediator_element_id
                     else seg.condition_element_id
                 )
+                edge_props = {
+                    "path_type": seg.path_type,
+                    "via_mediation": seg.via_mediation,
+                }
+                if cit is not None:
+                    edge_props["citations"] = [cit]
                 edges.append(
                     edge_from_record(
                         element_id=seg.relationship_element_id,
                         rel_type=seg.relationship,
                         start_element_id=seg.factor_element_id,
                         end_element_id=target_eid,
-                        properties={
-                            "path_type": seg.path_type,
-                            "via_mediation": seg.via_mediation,
-                        },
+                        properties=edge_props,
                     )
                 )
             if seg.contributes_element_id and seg.mediator_element_id:
+                contrib_props: dict = {"path_type": seg.path_type}
+                if cit is not None:
+                    contrib_props["citations"] = [cit]
                 edges.append(
                     edge_from_record(
                         element_id=seg.contributes_element_id,
                         rel_type="CONTRIBUTES_TO",
                         start_element_id=seg.mediator_element_id,
                         end_element_id=seg.condition_element_id,
-                        properties={"path_type": seg.path_type},
+                        properties=contrib_props,
                     )
                 )
             if seg.describes_element_id and seg.chunk_element_id:

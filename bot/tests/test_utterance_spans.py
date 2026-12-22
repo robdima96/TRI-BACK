@@ -86,7 +86,7 @@ def test_local_minibert_labels(monkeypatch):
     monkeypatch.setattr(
         settings, "query_classifier_dir", r"E:\TRI-BACK\miniBERT_query_classifier"
     )
-    monkeypatch.setattr(settings, "query_classifier_load", True)
+    monkeypatch.setattr(settings, "local_encoders_load", True)
     assert query_classifier_configured()
     assert classify_span_kind("should I press on it?") == "question"
     assert classify_span_kind("if I stay still") == "statement"
@@ -102,7 +102,7 @@ def test_local_sat_splits_unpunctuated_mixed(monkeypatch):
 
     reset_utterance_models()
     monkeypatch.setattr(settings, "sat_splitter_dir", r"E:\TRI-BACK\sat-3l-sm")
-    monkeypatch.setattr(settings, "sat_splitter_load", True)
+    monkeypatch.setattr(settings, "local_encoders_load", True)
     assert sat_splitter_configured()
     from app.services.utterance_spans import _get_sat
 

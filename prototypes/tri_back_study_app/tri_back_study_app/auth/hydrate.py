@@ -26,22 +26,3 @@ def auth_fields_from_token(token: str) -> dict[str, Any] | None:
         "login_count": int(data.get("login_count") or 0),
         "login_at": str(data.get("login_at") or ""),
     }
-
-
-def auth_fields_from_session(session_file_id: str) -> dict[str, Any] | None:
-    """Load auth-related fields from a known session file id (not a cookie)."""
-    sid = (session_file_id or "").strip()
-    if not sid:
-        return None
-    data = load_session(sid)
-    if not data:
-        return None
-    return {
-        "is_authenticated": True,
-        "study_id": str(data.get("study_id") or ""),
-        "role": str(data.get("role") or ""),
-        "group_id": int(data.get("group_id") or 1),
-        "session_id": sid,
-        "login_count": int(data.get("login_count") or 0),
-        "login_at": str(data.get("login_at") or ""),
-    }

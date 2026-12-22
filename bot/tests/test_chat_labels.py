@@ -200,3 +200,40 @@ def test_question_turn_keeps_question_reason_without_brief_labels():
     assert fields["primary_condition"] == ""
     assert fields["graph_minimum_triage_level"] == ""
     assert fields["question_reason"] == "slot:mechanical"
+    assert fields["agent_below_floor_clamped"] is False
+    assert fields["turn_interventions"] == []
+
+
+def test_disposition_response_exposes_floor_clamp_and_turn_interventions():
+    fields = chat_outcome_fields(
+        {
+            "session_phase": "dormant",
+            "disposition_brief": {
+                "primary_condition": "CES",
+                "minimum_triage_level": "emergency_care",
+                "graph_minimum_triage_level": "emergency_care",
+                "agent_triage_level": "urgent_care",
+                "agent_below_floor_clamped": True,
+            },
+            "agent_trace": {
+                "agent_below_floor_clamped": True,
+                "notes": [
+                    "rail_override:triage_floor_clamped:urgent_care->emergency_care",
+                    "step2_retry:malformed_json",
+                ],
+            },
+        },
+        None,
+    )
+    response = ChatResponse(
+        session_id="s-clamp",
+        response="Please go to the emergency department.",
+        citations=[],
+        escalated=False,
+        safety_reason=None,
+        disposition_turn=True,
+        **fields,
+    )
+    assert response.agent_below_floor_clamped is True
+    assert response.turn_interventions == ["triage_floor_clamped", "step2_retry"]
+

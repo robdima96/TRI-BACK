@@ -13,15 +13,6 @@ except ImportError:
     pass
 
 
-def _env_pref(*names: str) -> str:
-    """First non-empty env among names; TRI_BACK_* callers should also pass TRI_BACK_*."""
-    for name in names:
-        val = (os.getenv(name) or "").strip()
-        if val:
-            return val
-    return ""
-
-
 def public_reflex_settings(*, public: bool) -> dict:
     """Local ports, or same-origin API URL for the Cloud Run / Caddy export.
 
@@ -42,7 +33,7 @@ def public_reflex_settings(*, public: bool) -> dict:
     }
 
 
-_public = _env_pref("TRI_BACK_PUBLIC_ACCESS", "TRI_BACK_PUBLIC_ACCESS").lower() in (
+_public = (os.getenv("TRI_BACK_PUBLIC_ACCESS") or "").strip().lower() in (
     "1",
     "true",
     "yes",

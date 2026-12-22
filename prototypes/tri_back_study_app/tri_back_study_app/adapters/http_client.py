@@ -12,6 +12,7 @@ import httpx
 
 from tri_back_study_app.adapters.base import ChatTurnResult
 from tri_back_study_app.config import BOT_API_KEY, CHATBOT_BASE_URL
+from tri_back_study_app.models.chat_types import normalize_reasoning_steps
 
 _log = logging.getLogger(__name__)
 
@@ -168,14 +169,10 @@ async def async_bot_headers(
     return _compose_bot_headers(key, id_token)
 
 
-def _bot_headers() -> dict[str, str]:
-    return bot_headers()
-
-
 async def ping_bot_ready(*, timeout: float = 120.0) -> bool:
     """Wake the bot Cloud Run instance / confirm readiness (best-effort).
 
-    Hits ``GET /ready`` so a cold start pays GliNER/Vertex lifespan warmup
+    Hits ``GET /ready`` so a cold start pays graph/Vertex lifespan warmup
     before the user's first real chat turn. Failures are logged, not raised.
     """
     url = f"{CHATBOT_BASE_URL}/ready"
@@ -227,25 +224,36 @@ def chat_turn_from_payload(
         disposition_turn=bool(data.get("disposition_turn")),
         closing_prompt=bool(data.get("closing_prompt")),
         graph_traversal=data.get("graph_traversal"),
-        intake_traversal=data.get("intake_traversal"),
         matched_factors=list(data.get("matched_factors") or []),
         candidate_conditions=list(data.get("candidate_conditions") or []),
         traversed_chunk_ids=list(data.get("traversed_chunk_ids") or []),
         clinical_checklist=list(data.get("clinical_checklist") or []),
         extraction_history=list(data.get("extraction_history") or []),
         turn_extraction=data.get("turn_extraction"),
+        reasoning_steps=[
+            dict(step)
+            for step in normalize_reasoning_steps(data.get("reasoning_steps"))
+        ],
         round_trip_ms=round_trip_ms,
     )
 
 
-async def call_chat_api(session_id: str, message: str) -> ChatTurnResult:
+async def call_chat_api(
+    session_id: str,
+    message: str,
+    *,
+    triage_profile_id: str | None = None,
+) -> ChatTurnResult:
     url = f"{CHATBOT_BASE_URL}/api/v1/chat"
     headers = await async_bot_headers()
     started = time.perf_counter()
+    payload: dict[str, Any] = {"session_id": session_id, "message": message}
+    if triage_profile_id is not None and triage_profile_id.strip():
+        payload["triage_profile_id"] = triage_profile_id.strip()
     client = _get_async_client(timeout=120.0)
     resp = await client.post(
         url,
-        json={"session_id": session_id, "message": message},
+        json=payload,
         headers=headers,
         timeout=120.0,
     )

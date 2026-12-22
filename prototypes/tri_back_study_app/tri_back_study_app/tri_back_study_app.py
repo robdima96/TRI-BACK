@@ -11,7 +11,7 @@ from tri_back_study_app.state.chat_state import ChatState
 init_schema()
 
 app = rx.App(
-    stylesheets=["/theme.css"],
+    stylesheets=["/theme.css", "/tri_back_cytoscape.css"],
     head_components=[
         rx.script(src="https://unpkg.com/cytoscape@3.30.4/dist/cytoscape.min.js"),
         rx.script(src="/tri_back_cytoscape.js"),

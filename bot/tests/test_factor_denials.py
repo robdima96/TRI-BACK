@@ -1,4 +1,4 @@
-"""Denial-aware factor matching (Phase 1 adversarial fixtures)."""
+"""Denial-aware factor verification, traversal exclusion, and persistence."""
 
 from __future__ import annotations
 
@@ -12,18 +12,19 @@ from langchain_core.messages import HumanMessage
 from app.config import settings
 from app.main import app
 from app.orchestrator.graph import build_chat_graph
-from app.schemas import ChecklistItem
-from app.services.graphrag.orchestrator import traverse_from_turn
-from app.services.rag.factor_matcher import (
+from app.services.graphrag.ontology import load_ontology
+from app.services.amie_kg import analyzer as analyzer_mod
+from app.services.amie_kg import reasoner as reasoner_mod
+from app.services.amie_kg.analyzer import analyze_and_ground_turn
+from app.services.amie_kg.kg_board import (
     affirmed_factor_names,
-    match_checklist_to_factors,
-    merge_factor_states,
+    build_factor_matches_from_state,
 )
+from app.services.graphrag.orchestrator import traverse_from_turn
 from app.session_store import session_file_path
 
 client = TestClient(app)
 
-# Actor denies every CES / DVT / infection red flag using the bot's own vocabulary.
 DENIAL_FIXTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("no bladder problems", ("Bladder dysfunction",)),
     ("no numbness in the saddle area", ("Saddle anaesthesia",)),
@@ -41,181 +42,200 @@ DENIAL_FIXTURES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def _item(text: str) -> ChecklistItem:
-    return ChecklistItem(text=text, kind="symptom", source="slot_answer", label="symptom")
+def _analyze_json(factor_updates: list[dict], *, chart_updates: list[dict] | None = None) -> str:
+    return json.dumps(
+        {
+            "thought": "test extraction",
+            "chart_updates": chart_updates or [],
+            "factor_updates": factor_updates,
+            "symptoms_changed": False,
+            "patient_question": "",
+        }
+    )
 
 
-def test_denial_fixtures_affirm_nothing_and_record_denied_states():
-    all_matches = []
-    states: dict[str, str] = {}
-    expected_denied: set[str] = set()
+def test_denial_fixtures_reject_hallucinated_affirms_via_polarity_gate():
+    ontology = load_ontology()
     for text, factors in DENIAL_FIXTURES:
-        expected_denied.update(factors)
-        matches = match_checklist_to_factors([_item(text)], source_message=text)
-        all_matches.extend(matches)
-        states = merge_factor_states(states, matches)
-        asserted = affirmed_factor_names(matches)
-        assert asserted == [], f"{text!r} affirmed {asserted}"
+        # Even if a small LLM mistakenly proposed state="affirmed" for a negated span,
+        # the deterministic factor_polarity verification gate must reject it.
+        bad_payload = _analyze_json(
+            [{"factor": f, "state": "affirmed", "evidence_span": text} for f in factors]
+        )
+        res = analyze_and_ground_turn(
+            {"message": text, "message_normalized": text, "clinical_checklist": [], "factor_states": {}},
+            ontology=ontology,
+            model=lambda _msgs: bad_payload,
+        )
+        assert res.matched_factors == [], f"{text!r} affirmed {res.matched_factors}"
+        reasons = {r.get("reason") for r in res.extraction_entry["rejected_factors"]}
+        assert "negated_evidence_span" in reasons
+
+        # Proper denied factor updates persist cleanly without affirming.
+        good_payload = _analyze_json(
+            [{"factor": f, "state": "denied", "evidence_span": text} for f in factors]
+        )
+        res_ok = analyze_and_ground_turn(
+            {"message": text, "message_normalized": text, "clinical_checklist": [], "factor_states": {}},
+            ontology=ontology,
+            model=lambda _msgs: good_payload,
+        )
+        assert res_ok.matched_factors == []
         for factor in factors:
-            assert states.get(factor) == "denied", (
-                f"{text!r} did not deny {factor}; states={states}"
-            )
-
-    assert affirmed_factor_names(all_matches) == []
-    for factor in expected_denied:
-        assert states[factor] == "denied"
+            assert res_ok.factor_states[factor] == "denied"
 
 
-def test_denial_fixtures_do_not_seed_traversal_or_escalate():
+def test_denied_factors_do_not_seed_traversal():
     for text, factors in DENIAL_FIXTURES:
+        matches = build_factor_matches_from_state(
+            [],
+            {f: "denied" for f in factors},
+        )
+        assert affirmed_factor_names(matches) == []
         trace = traverse_from_turn(
-            checklist=[_item(text)],
+            checklist=[],
+            factor_matches=matches,
             chunk_matches=[],
             trace_id="denial-fixture",
         )
         for factor in factors:
-            assert factor not in trace.matched_factors, (
-                f"{text!r} seeded traversal with {factor}"
-            )
+            assert factor not in trace.matched_factors, f"{text!r} seeded {factor}"
         assert "CES" not in trace.candidate_conditions
         assert "DVT" not in trace.candidate_conditions
 
 
-@pytest.mark.parametrize(
-    "text",
-    [phrase for phrase, _ in DENIAL_FIXTURES],
-)
-def test_denial_phrases_do_not_escalate(text: str):
-    graph = build_chat_graph()
-    state = graph.invoke(
+def test_denials_and_unknowns_are_sticky_until_affirmed():
+    ontology = load_ontology()
+    turn1 = analyze_and_ground_turn(
         {
-            "session_id": "denial-escalate",
-            "messages": [HumanMessage(content=text)],
+            "message": "no bladder problems",
+            "message_normalized": "no bladder problems",
+            "clinical_checklist": [],
+            "factor_states": {},
         },
-        {"configurable": {"thread_id": f"denial-escalate-{hash(text)}"}},
+        ontology=ontology,
+        model=lambda _m: _analyze_json(
+            [{"factor": "Bladder dysfunction", "state": "denied", "evidence_span": "no bladder problems"}]
+        ),
     )
-    assert state.get("escalated") is False
-    assert not affirmed_factor_names(
-        match_checklist_to_factors([_item(text)], source_message=text)
+    assert turn1.factor_states["Bladder dysfunction"] == "denied"
+
+    # Unrelated follow-up preserves prior denial and unknown cannot erase it.
+    turn2 = analyze_and_ground_turn(
+        {
+            "message": "the pain is still there",
+            "message_normalized": "the pain is still there",
+            "clinical_checklist": turn1.clinical_checklist,
+            "factor_states": {**turn1.factor_states, "Saddle anaesthesia": "unknown"},
+        },
+        ontology=ontology,
+        model=lambda _m: _analyze_json(
+            [{"factor": "Bladder dysfunction", "state": "unknown", "evidence_span": "bare_reply"}]
+        ),
     )
-    for _phrase, factors in DENIAL_FIXTURES:
-        if _phrase != text:
-            continue
-        for factor in factors:
-            assert (state.get("factor_states") or {}).get(factor) == "denied"
+    assert turn2.factor_states["Bladder dysfunction"] == "denied"
+    assert turn2.factor_states["Saddle anaesthesia"] == "unknown"
 
-
-def test_mixed_sentence_affirms_saddle_and_denies_bladder():
-    text = "I have saddle numbness but no bladder problems"
-    matches = match_checklist_to_factors([_item(text)], source_message=text)
-    states = merge_factor_states({}, matches)
-    assert "Saddle anaesthesia" in affirmed_factor_names(matches)
-    assert states["Saddle anaesthesia"] == "affirmed"
-    assert states["Bladder dysfunction"] == "denied"
-    assert "Bladder dysfunction" not in affirmed_factor_names(matches)
-
-
-def test_mixed_sentence_does_not_deny_back_pain_span():
-    text = "my back is killing me but no bowel problems"
-    matches = match_checklist_to_factors([_item(text)], source_message=text)
-    states = merge_factor_states({}, matches)
-    assert states.get("Bowel dysfunction") == "denied"
-    assert "Bowel dysfunction" not in affirmed_factor_names(matches)
-    for name in affirmed_factor_names(matches):
-        assert name != "Bowel dysfunction"
-
-
-def test_bare_bladder_without_cue_does_not_match():
-    matches = match_checklist_to_factors([_item("my bladder")], source_message="my bladder")
-    assert matches[0].factor_name is None
-    assert merge_factor_states({}, matches) == {}
-
-
-def test_bladder_issues_still_affirms():
-    text = "bladder issues since Tuesday"
-    matches = match_checklist_to_factors([_item(text)], source_message=text)
-    assert "Bladder dysfunction" in affirmed_factor_names(matches)
-    assert merge_factor_states({}, matches)["Bladder dysfunction"] == "affirmed"
-
-
-def test_not_sure_stays_unknown():
-    text = "I'm not sure if I have bladder problems"
-    matches = match_checklist_to_factors([_item(text)], source_message=text)
-    states = merge_factor_states({}, matches)
-    assert "Bladder dysfunction" not in affirmed_factor_names(matches)
-    assert states.get("Bladder dysfunction") != "denied"
-
-
-def test_source_message_negation_rescues_stripped_entity():
-    items = [_item("bladder problems")]
-    matches = match_checklist_to_factors(
-        items, source_message="no bladder problems"
+    # Explicit affirmation updates both.
+    turn3 = analyze_and_ground_turn(
+        {
+            "message": "now I have saddle numbness and bladder issues",
+            "message_normalized": "now i have saddle numbness and bladder issues",
+            "clinical_checklist": turn2.clinical_checklist,
+            "factor_states": turn2.factor_states,
+        },
+        ontology=ontology,
+        model=lambda _m: _analyze_json(
+            [
+                {"factor": "Saddle anaesthesia", "state": "affirmed", "evidence_span": "saddle numbness"},
+                {"factor": "Bladder dysfunction", "state": "affirmed", "evidence_span": "bladder issues"},
+            ]
+        ),
     )
-    assert affirmed_factor_names(matches) == []
-    assert merge_factor_states({}, matches)["Bladder dysfunction"] == "denied"
+    assert turn3.factor_states["Saddle anaesthesia"] == "affirmed"
+    assert turn3.factor_states["Bladder dysfunction"] == "affirmed"
 
 
-def test_denials_are_sticky_until_affirm():
-    denied = match_checklist_to_factors(
-        [_item("no bladder problems")], source_message="no bladder problems"
-    )
-    states = merge_factor_states({}, denied)
-    assert states["Bladder dysfunction"] == "denied"
-    idle = match_checklist_to_factors([_item("the pain is still there")])
-    states = merge_factor_states(states, idle)
-    assert states["Bladder dysfunction"] == "denied"
-    affirmed = match_checklist_to_factors(
-        [_item("I can't control my bladder")],
-        source_message="I can't control my bladder",
-    )
-    states = merge_factor_states(states, affirmed)
-    assert states["Bladder dysfunction"] == "affirmed"
+def test_factor_states_round_trip_checkpointer(monkeypatch: pytest.MonkeyPatch):
+    analyze_replies = [
+        _analyze_json([{"factor": "Bladder dysfunction", "state": "denied", "evidence_span": "no bladder problems"}]),
+        _analyze_json([], chart_updates=[{"slot": "age", "text": "42", "verbatim": "I'm 42"}]),
+    ]
+    reason_replies = [
+        json.dumps(
+            {
+                "thought": "Ask age next.",
+                "decision": "ask",
+                "target_factors": [],
+                "target_slots": ["age"],
+                "concluded_condition": "",
+                "triage_level": "",
+                "cited_factors": ["Bladder dysfunction"],
+                "rationale": "Need age.",
+            }
+        ),
+        json.dumps({"patient_response": "How old are you?", "named_factors": [], "named_conditions": []}),
+        json.dumps(
+            {
+                "thought": "Ask fever next.",
+                "decision": "ask",
+                "target_factors": ["Fever"],
+                "target_slots": [],
+                "concluded_condition": "",
+                "triage_level": "",
+                "cited_factors": ["Bladder dysfunction"],
+                "rationale": "Screen fever.",
+            }
+        ),
+        json.dumps({"patient_response": "Have you had any fever?", "named_factors": [], "named_conditions": []}),
+    ]
+    monkeypatch.setattr(analyzer_mod, "generate_from_messages", lambda *a, **kw: analyze_replies.pop(0))
+    monkeypatch.setattr(reasoner_mod, "generate_from_messages", lambda *a, **kw: reason_replies.pop(0))
 
-
-def test_unknown_is_sticky_until_affirm():
-    states = merge_factor_states(
-        {"Saddle anaesthesia": "unknown"},
-        match_checklist_to_factors([_item("the pain is still there")]),
-    )
-    assert states["Saddle anaesthesia"] == "unknown"
-    affirmed = match_checklist_to_factors(
-        [_item("I have saddle numbness")],
-        source_message="I have saddle numbness",
-    )
-    states = merge_factor_states(states, affirmed)
-    assert states["Saddle anaesthesia"] == "affirmed"
-
-
-def test_factor_states_round_trip_checkpointer():
     graph = build_chat_graph()
     cfg = {"configurable": {"thread_id": "factor-states-rt"}}
     graph.invoke(
-        {
-            "session_id": "factor-states-rt",
-            "messages": [HumanMessage(content="no bladder problems")],
-        },
+        {"session_id": "factor-states-rt", "messages": [HumanMessage(content="no bladder problems")]},
         cfg,
     )
     s1 = graph.get_state(cfg)
     assert (s1.values.get("factor_states") or {}).get("Bladder dysfunction") == "denied"
 
     graph.invoke(
-        {
-            "session_id": "factor-states-rt",
-            "messages": [HumanMessage(content="I'm 42")],
-        },
+        {"session_id": "factor-states-rt", "messages": [HumanMessage(content="I'm 42")]},
         cfg,
     )
     s2 = graph.get_state(cfg)
     assert (s2.values.get("factor_states") or {}).get("Bladder dysfunction") == "denied"
 
 
-def test_factor_states_appear_in_session_json():
-    sid = "sess-factor-states-1"
-    r = client.post(
-        "/api/v1/chat",
-        json={"session_id": sid, "message": "no bowel dysfunction"},
+def test_factor_states_appear_in_session_json(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        analyzer_mod,
+        "generate_from_messages",
+        lambda *a, **kw: _analyze_json(
+            [{"factor": "Bowel dysfunction", "state": "denied", "evidence_span": "no bowel dysfunction"}]
+        ),
     )
+    reason_replies = [
+        json.dumps(
+            {
+                "thought": "Ask age next.",
+                "decision": "ask",
+                "target_factors": [],
+                "target_slots": ["age"],
+                "concluded_condition": "",
+                "triage_level": "",
+                "cited_factors": ["Bowel dysfunction"],
+                "rationale": "Need age.",
+            }
+        ),
+        json.dumps({"patient_response": "How old are you?", "named_factors": [], "named_conditions": []}),
+    ]
+    monkeypatch.setattr(reasoner_mod, "generate_from_messages", lambda *a, **kw: reason_replies.pop(0))
+
+    sid = "sess-factor-states-1"
+    r = client.post("/api/v1/chat", json={"session_id": sid, "message": "no bowel dysfunction"})
     assert r.status_code == 200
     assert r.json()["escalated"] is False
     path = session_file_path(sid, root=Path(settings.session_store_dir))

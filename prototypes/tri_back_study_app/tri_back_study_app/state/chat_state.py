@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 
 import reflex as rx
@@ -16,11 +17,13 @@ from tri_back_study_app.config import (
     INTRO_MESSAGE_ID,
 )
 from tri_back_study_app.auth.logout import should_complete_logout
+from tri_back_study_app.graph.reasoning_formatter import reasoning_steps_from_text
 from tri_back_study_app.models.chat_types import (
     ChatMessageItem,
     CitationItem,
     empty_message,
     normalize_citations,
+    normalize_reasoning_steps,
 )
 from tri_back_study_app.session_store import load_session, save_session
 from tri_back_study_app.state.auth_state import AuthState
@@ -72,6 +75,10 @@ def _messages_to_session(messages: list[ChatMessageItem]) -> list[dict]:
                 "role": m["role"],
                 "content": m["content"],
                 "reasoning_text": m["reasoning_text"] or None,
+                "reasoning_steps": [
+                    dict(s)
+                    for s in normalize_reasoning_steps(m.get("reasoning_steps"))
+                ],
                 "graph_json": m["graph_json"] or None,
                 "has_graph": m["has_graph"],
                 "citations": m["citations"],
@@ -94,13 +101,18 @@ def _session_messages_to_chat(items: list[dict] | None) -> list[ChatMessageItem]
             continue
         feedback = raw.get("feedback") or {}
         graph_json = str(raw.get("graph_json") or "")
+        reasoning_text_val = str(raw.get("reasoning_text") or "")
+        steps = normalize_reasoning_steps(raw.get("reasoning_steps"))
+        if not steps and reasoning_text_val:
+            steps = reasoning_steps_from_text(reasoning_text_val)
         out.append(
             empty_message(
                 message_id=str(raw.get("message_id") or ""),
                 role=str(raw.get("role") or ""),
                 content=str(raw.get("content") or ""),
                 timestamp=str(raw.get("timestamp") or ""),
-                reasoning_text=str(raw.get("reasoning_text") or ""),
+                reasoning_text=reasoning_text_val,
+                reasoning_steps=steps,
                 graph_json=graph_json,
                 has_graph=bool(raw.get("has_graph")) or bool(graph_json),
                 citations=normalize_citations(raw.get("citations")),
@@ -169,6 +181,8 @@ class ChatState(AuthState):
     escalated: bool = False
     safety_reason: str = ""
     turn_count: int = 0
+    _last_active_ts: float = 0.0
+    _active_accum_sec: float = 0.0
 
     @staticmethod
     def _merge_citations(
@@ -185,11 +199,15 @@ class ChatState(AuthState):
         return merged
 
     def _load_chat_from_session(self) -> None:
-        fields = chat_view_from_session(load_session(self._file_id()))
+        session = load_session(self._file_id())
+        fields = chat_view_from_session(session)
         self.messages = fields["messages"]
         self.turn_count = fields["turn_count"]
         self.escalated = fields["escalated"]
         self.safety_reason = fields["safety_reason"]
+        self._active_accum_sec = float((session or {}).get("time_on_task_sec") or 0.0)
+        if self._last_active_ts <= 0.0:
+            self._last_active_ts = time.monotonic()
 
     def _clear_chat_ui(self) -> None:
         self.messages = []
@@ -199,6 +217,8 @@ class ChatState(AuthState):
         self.escalated = False
         self.safety_reason = ""
         self.turn_count = 0
+        self._last_active_ts = 0.0
+        self._active_accum_sec = 0.0
 
     @rx.event
     def request_logout(self):
@@ -298,10 +318,15 @@ class ChatState(AuthState):
             if not text or self.loading:
                 return
 
-            tracker = EngagementTracker(IDLE_TIMEOUT_SEC)
+            tracker = EngagementTracker(
+                IDLE_TIMEOUT_SEC,
+                last_active=self._last_active_ts if self._last_active_ts > 0.0 else None,
+                active_accum=self._active_accum_sec,
+            )
             self.loading = True
             self.error = ""
             tracker.note_idle_before_turn()
+            tracker.mark_active()
             words, chars = word_char_counts(text)
             turn_index = self.turn_count
             user_msg = empty_message(
@@ -336,6 +361,7 @@ class ChatState(AuthState):
                 content=result.response,
                 timestamp=_now_iso(),
                 reasoning_text=result.reasoning_text or "",
+                reasoning_steps=normalize_reasoning_steps(result.reasoning_steps),
                 graph_json=result.graph_json or "",
                 has_graph=result.has_graph,
                 citations=normalize_citations(result.citations),
@@ -360,6 +386,8 @@ class ChatState(AuthState):
                 }
             )
             time_on_task = tracker.time_on_task_sec()
+            self._last_active_ts = tracker.last_active
+            self._active_accum_sec = tracker.active_accum
             engagement = recompute_engagement(engagement, time_on_task_sec=time_on_task)
             msg_dicts = _messages_to_session(self.messages)
             up, down = feedback_tallies(msg_dicts)

@@ -7,7 +7,7 @@
  * Source of truth: shared/tri_back_cytoscape/tri_back_cytoscape.js
  * Sync copies into study assets + Graphs/app public via scripts/sync_tri_back_cytoscape.py
  *
- * Global: window.TriBackCy (alias window.DigiMskCy)
+ * Global: window.TriBackCy
  */
 (function (global) {
   "use strict";
@@ -27,6 +27,9 @@
   function nodeMetrics(nodeType, name, roomy) {
     const text = String(name || nodeType || "").trim() || String(nodeType || "Node");
     const n = text.length;
+    if (nodeType === "TurnLabel") {
+      return { size: 24, textMaxWidth: 140 };
+    }
     if (nodeType === "Chunk") {
       return { size: 44, textMaxWidth: 40 };
     }
@@ -167,9 +170,6 @@
         selector: "edge[confirmAgainst = 'yes']",
         style: {
           "line-style": "dashed",
-          "line-color": "#7c3aed",
-          "target-arrow-color": "#7c3aed",
-          color: "#6d28d9",
         },
       },
       {
@@ -193,11 +193,35 @@
     };
     style.push(
       {
+        selector: "node[scope = 'other'][nodeType = 'Factor']",
+        style: {
+          "background-color": "#e2e8f0",
+          "background-opacity": 0.92,
+          "border-color": "#94a3b8",
+          "border-width": 2,
+          "border-style": "solid",
+          color: "#334155",
+          ...opaqueText,
+        },
+      },
+      {
+        selector: "node[polarity = 'mediator'], node[polarity = 'unknown'], node[polarity = '']",
+        style: {
+          "background-color": "#f1f5f9",
+          "background-opacity": 1,
+          "border-color": "#64748b",
+          "border-width": 2,
+          "border-style": "solid",
+          color: "#0f172a",
+          ...opaqueText,
+        },
+      },
+      {
         selector: "node[polarity = 'affirmed']",
         style: {
-          "background-color": "#bbf7d0",
-          "background-opacity": 0.5,
-          "border-color": "#000000",
+          "background-color": "#86efac",
+          "background-opacity": 0.85,
+          "border-color": "#15803d",
           "border-width": 2,
           "border-style": "solid",
           color: "#000000",
@@ -207,9 +231,9 @@
       {
         selector: "node[polarity = 'denied']",
         style: {
-          "background-color": "#fecdd3",
-          "background-opacity": 0.5,
-          "border-color": "#000000",
+          "background-color": "#fdba74",
+          "background-opacity": 0.85,
+          "border-color": "#c2410c",
           "border-width": 2,
           "border-style": "solid",
           color: "#000000",
@@ -217,14 +241,14 @@
         },
       },
       {
-        selector: "node[polarity = 'unknown'], node[polarity = '']",
+        selector: "node[polarity = 'asked']",
         style: {
-          "background-color": "#ffffff",
-          "background-opacity": 1,
-          "border-color": "#64748b",
+          "background-color": "#e0f2fe",
+          "background-opacity": 0.9,
+          "border-color": "#0284c7",
           "border-width": 2,
           "border-style": "solid",
-          color: "#000000",
+          color: "#0f172a",
           ...opaqueText,
         },
       },
@@ -232,8 +256,8 @@
         selector: "node[nodeType = 'Condition']",
         style: {
           "background-color": "#dc2626",
-          "background-opacity": 0.5,
-          "border-color": "#000000",
+          "background-opacity": 0.85,
+          "border-color": "#7f1d1d",
           "border-width": 2,
           "border-style": "solid",
           color: "#ffffff",
@@ -244,10 +268,6 @@
         },
       },
       {
-        selector: "node[dimmed = 'yes']",
-        style: { opacity: 1 },
-      },
-      {
         selector: "edge, edge:selected, edge[confirmAgainst = 'yes'], edge[active = 'yes']",
         style: {
           color: "#000000",
@@ -255,19 +275,95 @@
         },
       },
       {
-        selector: "node[askTarget = 'yes']",
+        selector: "node[scope = 'other'][nodeType = 'Condition']",
         style: {
-          "border-width": 4,
+          "background-color": "#cbd5e1",
+          "background-opacity": 0.92,
+          "border-color": "#64748b",
+          "border-width": 2,
           "border-style": "solid",
-          "border-color": "#f59e0b",
+          color: "#0f172a",
+          "text-outline-width": 0,
+          ...opaqueText,
         },
       },
       {
-        selector: "node[highlighted = 'yes']",
+        selector: "edge[scope = 'other']",
         style: {
-          "border-width": 4,
+          "line-color": "#cbd5e1",
+          "target-arrow-color": "#cbd5e1",
+          color: "#64748b",
+          "text-opacity": 0.9,
+          width: 1.5,
+        },
+      },
+      {
+        selector: "node[replayPending = 'yes'][nodeType = 'Condition']",
+        style: {
+          "background-color": "#cbd5e1",
+          "background-opacity": 0.92,
+          "border-color": "#64748b",
+          "border-width": 2,
           "border-style": "solid",
-          "border-color": "#f59e0b",
+          color: "#0f172a",
+          "text-outline-width": 0,
+          ...opaqueText,
+        },
+      },
+      {
+        selector: "edge[replayPending = 'yes']",
+        style: {
+          "line-color": "#cbd5e1",
+          "target-arrow-color": "#cbd5e1",
+          color: "#64748b",
+          "text-opacity": 0.9,
+          width: 1.5,
+        },
+      },
+      {
+        selector: "node[preview = 'yes']",
+        style: {
+          "background-color": "#f1f5f9",
+          "background-opacity": 0.92,
+          "border-color": "#cbd5e1",
+          "border-width": 1.5,
+          "border-style": "solid",
+          color: "#64748b",
+          "text-outline-width": 0,
+          events: "no",
+          ...opaqueText,
+        },
+      },
+      {
+        selector: "edge[preview = 'yes']",
+        style: {
+          "line-style": "dotted",
+          "line-color": "#cbd5e1",
+          "target-arrow-color": "#cbd5e1",
+          color: "#94a3b8",
+          "text-opacity": 0.85,
+          width: 1.5,
+          events: "no",
+        },
+      },
+      {
+        selector: "node[nodeType = 'TurnLabel']",
+        style: {
+          shape: "rectangle",
+          "background-color": "#ffffff",
+          "background-opacity": 0,
+          "border-width": 0,
+          "border-opacity": 0,
+          color: "#475569",
+          "font-size": 11,
+          "font-weight": 700,
+          "text-valign": "center",
+          "text-halign": "center",
+          "text-wrap": "none",
+          "text-max-width": 140,
+          width: 96,
+          height: 24,
+          events: "no",
         },
       },
       {
@@ -276,6 +372,46 @@
           "border-width": 5,
           "border-style": "solid",
           "border-color": "#0f172a",
+        },
+      },
+      {
+        selector: "edge[active = 'yes']",
+        style: {
+          width: 5,
+          "line-color": "#1d4ed8",
+          "target-arrow-color": "#1d4ed8",
+        },
+      },
+      {
+        selector: "node[focus = 'yes']",
+        style: {
+          "border-width": 4,
+          "border-style": "solid",
+          "border-color": "#1d4ed8",
+          "z-index": 20,
+        },
+      },
+      {
+        selector: "edge[focus = 'yes']",
+        style: {
+          width: 3.5,
+          "line-color": "#1d4ed8",
+          "target-arrow-color": "#1d4ed8",
+          color: "#1e3a8a",
+          "text-opacity": 1,
+          "z-index": 15,
+        },
+      },
+      {
+        selector: "node[dimmed = 'yes']",
+        style: {
+          opacity: 0.22,
+        },
+      },
+      {
+        selector: "edge[dimmed = 'yes']",
+        style: {
+          opacity: 0.18,
         },
       }
     );
@@ -345,9 +481,34 @@
     return list.map((el) => {
       const data = (el && el.data) || {};
       if (data.source && data.target) {
-        return el;
+        return {
+          ...el,
+          data: {
+            ...data,
+            focus: "no",
+            dimmed: "no",
+            replayPending: "no",
+          },
+        };
       }
       const nodeType = data.nodeType || "Factor";
+      if (nodeType === "TurnLabel") {
+        return {
+          ...el,
+          data: {
+            ...data,
+            nodeType: "TurnLabel",
+            color: "transparent",
+            borderColor: "transparent",
+            textColor: "#475569",
+            size: 24,
+            textMaxWidth: 140,
+            focus: "no",
+            dimmed: "no",
+            replayPending: "no",
+          },
+        };
+      }
       const name = data.label || data.fullLabel || nodeType;
       const metrics = nodeMetrics(nodeType, name, roomy);
       const colors = colorsFor(nodeType);
@@ -360,6 +521,9 @@
           textColor: colors.text,
           size: metrics.size,
           textMaxWidth: metrics.textMaxWidth,
+          focus: "no",
+          dimmed: "no",
+          replayPending: "no",
         },
       };
     });
@@ -376,7 +540,6 @@
   };
 
   global.TriBackCy = api;
-  global.DigiMskCy = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   }

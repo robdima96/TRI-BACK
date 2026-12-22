@@ -1,11 +1,12 @@
-"""Clinical checklist merge and stable row identity helpers."""
+"""Clinical checklist merge, row serialization, formatting, and stable identity helpers."""
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from app.schemas import ChecklistItem
+from app.schemas import ChecklistItem, ChecklistItemDump
 
 
 def new_checklist_id() -> str:
@@ -41,38 +42,55 @@ def ensure_checklist_ids(checklist: list[dict[str, Any]]) -> list[dict[str, Any]
     return [ensure_row_identity(row) for row in checklist]
 
 
-def content_dedupe_key(d: dict[str, Any] | ChecklistItem) -> tuple[str, str, str, str]:
-    """Dedupe key ignores id/confirmed so the same clinical fact is not duplicated."""
-    if isinstance(d, ChecklistItem):
-        return (d.text, d.kind, d.source, d.label)
+def checklist_row_key(row: Mapping[str, Any] | ChecklistItem) -> tuple[str, str, str, str]:
+    """Dedupe key ``(text, kind, source, label)`` ignoring id/confirmed."""
+    if isinstance(row, ChecklistItem):
+        return (row.text, row.kind, row.source, row.label)
     return (
-        str(d.get("text", "")),
-        str(d.get("kind", "")),
-        str(d.get("source", "")),
-        str(d.get("label", "")),
+        str(row.get("text", "")),
+        str(row.get("kind", "")),
+        str(row.get("source", "")),
+        str(row.get("label", "")),
     )
 
 
-# Clinical topic family for modify guards (confirmed rows cannot jump families).
-_NER_LABEL_FAMILY: dict[str, str] = {
-    "symptom": "symptom",
-    "symptom duration": "duration",
-    "symptom quality": "symptom_quality",
-    "symptom severity": "severity",
-    "symptom provocative factor": "provocative",
-    "symptom palliative factor": "palliative",
-    "body part": "body_part",
-    "sign": "sign",
-}
+content_dedupe_key = checklist_row_key
 
 
-def kind_family(kind: str, label: str = "") -> str:
-    """Map kind(+ner label) to a clinical family used by confirmed-row modify guards."""
-    k = (kind or "").strip().casefold()
-    lab = (label or "").strip().casefold()
-    if k == "ner_entity":
-        return _NER_LABEL_FAMILY.get(lab, f"ner_entity:{lab}" if lab else "ner_entity")
-    return k
+def dump_checklist_rows(
+    items: Sequence[ChecklistItem | Mapping[str, Any]] | None,
+) -> list[ChecklistItemDump]:
+    """Normalize a sequence of ``ChecklistItem`` or dict rows into plain dicts."""
+    rows: list[ChecklistItemDump] = []
+    for item in items or ():
+        if isinstance(item, ChecklistItem):
+            rows.append(item.model_dump(exclude_none=True))
+        elif isinstance(item, Mapping):
+            rows.append(dict(item))
+    return rows
+
+
+def format_checklist_summary(
+    clinical_checklist: Sequence[Mapping[str, Any] | ChecklistItem] | None,
+    *,
+    max_items: int | None = None,
+    empty_text: str = "  (none recorded yet)",
+    default_tag: str = "fact",
+) -> str:
+    """Render checklist rows as compact ``- [tag] text`` lines for LLM prompts."""
+    rows = dump_checklist_rows(clinical_checklist)
+    if max_items is not None:
+        rows = rows[:max_items]
+    lines: list[str] = []
+    for row in rows:
+        text = str(row.get("text") or "").strip()
+        if not text:
+            continue
+        kind = str(row.get("kind") or "").strip()
+        label = str(row.get("label") or "").strip()
+        tag = f"{kind}/{label}" if label and label != kind else (kind or default_tag)
+        lines.append(f"  - [{tag}] {text}")
+    return "\n".join(lines) if lines else empty_text
 
 
 def merge_checklist_items(
@@ -80,12 +98,11 @@ def merge_checklist_items(
     current_items: list[ChecklistItem],
 ) -> list[dict[str, Any]]:
     """Dedupe by (text, kind, source, label); append new items; preserve prior ids."""
-
     out: list[dict[str, Any]] = ensure_checklist_ids([dict(x) for x in prior])
-    seen = {content_dedupe_key(i) for i in out}
+    seen = {checklist_row_key(i) for i in out}
     for it in current_items:
         d = it.model_dump(exclude_none=True)
-        key = content_dedupe_key(d)
+        key = checklist_row_key(d)
         if key in seen:
             continue
         if not str(d.get("id") or "").strip():

@@ -81,19 +81,6 @@ class UtteranceAnalysis:
         }
 
 
-def analysis_from_dict(raw: dict[str, Any] | None) -> UtteranceAnalysis | None:
-    if not isinstance(raw, dict):
-        return None
-    return UtteranceAnalysis(
-        polarity_spans=[str(x) for x in (raw.get("polarity_spans") or []) if str(x).strip()],
-        statement_spans=[
-            str(x) for x in (raw.get("statement_spans") or []) if str(x).strip()
-        ],
-        question_spans=[str(x) for x in (raw.get("question_spans") or []) if str(x).strip()],
-        raw_spans=[str(x) for x in (raw.get("raw_spans") or []) if str(x).strip()],
-    )
-
-
 def sat_splitter_configured() -> bool:
     d = Path(settings.sat_splitter_dir).resolve()
     return d.is_dir() and (d / "config.json").is_file()
@@ -114,13 +101,12 @@ def reset_utterance_models() -> None:
 
 def _get_sat() -> Any:
     global _sat_model
+    if not settings.local_encoders_load:
+        return None
     if _sat_model is False:
         return None
     if _sat_model is not None:
         return _sat_model
-    if not settings.sat_splitter_load:
-        _sat_model = False
-        return None
     if not sat_splitter_configured():
         _log.warning("SaT splitter dir not found: %s", settings.sat_splitter_dir)
         _sat_model = False
@@ -140,13 +126,12 @@ def _get_sat() -> Any:
 
 def _get_query_classifier() -> tuple[Any, Any] | None:
     global _query_tokenizer, _query_model
+    if not settings.local_encoders_load:
+        return None
     if _query_model is False:
         return None
     if _query_model is not None and _query_tokenizer is not None:
         return _query_tokenizer, _query_model
-    if not settings.query_classifier_load:
-        _query_model = False
-        return None
     if not query_classifier_configured():
         _log.warning(
             "query classifier dir not found: %s", settings.query_classifier_dir

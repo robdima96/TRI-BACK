@@ -52,9 +52,6 @@ _USER_TURN_ID_SEQ_RE = re.compile(r"^msg_(\d+)_u$")
 # Study / admin login ids: roleOrStudyId_loginCount (e.g. admin_15, user_55, 425_1).
 _STUDY_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9]+_[0-9]+$")
 
-# Reference / non-session files that must not be treated as live sessions.
-_RESERVED_BASENAMES = frozenset({"test_log.json"})
-
 
 def _session_lock(session_id: str) -> threading.RLock:
     key = (session_id or "").strip()
@@ -132,9 +129,7 @@ def load_session(session_id: str) -> dict[str, Any] | None:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     return None
-                from app.services.disposition_brief import canonicalize_saved_session_briefs
-
-                return canonicalize_saved_session_briefs(data)
+                return data
             except json.JSONDecodeError as e:
                 if attempt == _READ_ATTEMPTS - 1:
                     _log.warning("session load failed %s: %s", path, e)
@@ -148,15 +143,42 @@ def load_session(session_id: str) -> dict[str, Any] | None:
         return None
 
 
+def _turn_record_fingerprint(row: dict[str, Any]) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    slots = tuple(
+        str(s).strip()
+        for s in (row.get("slots_being_asked") or ())
+        if isinstance(s, str) and s.strip()
+    )
+    factors = tuple(
+        str(f).strip()
+        for f in (row.get("asked_factors") or ())
+        if isinstance(f, str) and f.strip()
+    )
+    return (str(row.get("user_message") or ""), slots, factors)
+
+
+def _same_turn_record(prior: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    prior_fp = _turn_record_fingerprint(prior)
+    incoming_fp = _turn_record_fingerprint(incoming)
+    if any(prior_fp) or any(incoming_fp):
+        return prior_fp == incoming_fp
+    return True
+
+
 def _append_by_turn_index(
     history: list[dict[str, Any]] | None,
     record: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Append ``record``, or replace the last entry when turn_index matches."""
+    """Append ``record``, or replace the last entry when it is the same turn."""
     out = list(history or [])
     turn_index = record.get("turn_index")
     if out and turn_index is not None and out[-1].get("turn_index") == turn_index:
-        out[-1] = record
+        if _same_turn_record(out[-1], record):
+            out[-1] = record
+        else:
+            copied = dict(record)
+            copied["turn_index"] = int(out[-1].get("turn_index") or 0) + 1
+            out.append(copied)
     else:
         out.append(record)
     return out
@@ -185,6 +207,7 @@ def merge_messages_preserving_study(
         "message_id",
         "feedback",
         "reasoning_text",
+        "reasoning_steps",
         "graph_json",
         "has_graph",
         "timestamp",
@@ -289,10 +312,6 @@ def merge_messages_preserving_study(
     return prefix + new
 
 
-def _message_id_empty(msg: dict[str, Any]) -> bool:
-    return not str(msg.get("message_id") or "").strip()
-
-
 def _extract_turn_seq(message_id: Any) -> int | None:
     match = _TURN_ID_SEQ_RE.fullmatch(str(message_id or "").strip())
     if not match:
@@ -369,30 +388,6 @@ def _allocate_missing_turn_ids(
     return rows, next_seq
 
 
-def fill_missing_turn_ids(
-    messages: list[dict[str, Any]] | None,
-    *,
-    question_mode: bool | None = None,
-    start_seq: int = 0,
-) -> list[dict[str, Any]]:
-    """Assign monotonic study-style ids on rows that still have none.
-
-    User turn ``seq`` (intro excluded) is ``msg_{seq:03d}_u``. The assistant
-    that follows that user is ``msg_{seq:03d}``. A leading assistant with no
-    preceding user is the canned intro and is left unlabeled. Existing ids,
-    including ``msg_intro``, are kept and never shifted or re-bound.
-
-    When ``question_mode`` is provided, the newest paired assistant with an
-    empty ``question_mode`` receives it.
-    """
-    rows, _ = _allocate_missing_turn_ids(
-        messages,
-        question_mode=question_mode,
-        start_seq=start_seq,
-    )
-    return rows
-
-
 def newest_paired_assistant_id(messages: list[dict[str, Any]] | None) -> str | None:
     """Id of the assistant that follows the latest user turn, intro excluded."""
     user_i = -1
@@ -420,8 +415,10 @@ def _merge_turn_histories(
 ) -> list[dict[str, Any]]:
     """Keep earlier turns when a reset checkpoint would send a shorter history.
 
-    Same ``turn_index`` is replaced. If incoming looks like a restarted thread
-    (max index behind existing), append the latest incoming row as the next turn.
+    Same ``turn_index`` is replaced only when the transcript fingerprint matches.
+    A later turn stamped as index 1 is appended instead of clobbering turn 1.
+    If incoming looks like a restarted thread (max index behind existing), append
+    the latest incoming row as the next turn.
     """
     prior = [row for row in (existing or []) if isinstance(row, dict)]
     new = [row for row in (incoming or []) if isinstance(row, dict)]
@@ -437,11 +434,26 @@ def _merge_turn_histories(
             idx = row.get("turn_index")
             if idx is not None:
                 by_index[int(idx)] = row
+        overflow: list[dict[str, Any]] = []
+        next_idx = exist_max
         for row in new:
             idx = row.get("turn_index")
-            if idx is not None:
-                by_index[int(idx)] = row
-        return [by_index[k] for k in sorted(by_index)]
+            if idx is None:
+                overflow.append(row)
+                continue
+            idx = int(idx)
+            existing_row = by_index.get(idx)
+            if existing_row is not None and not _same_turn_record(existing_row, row):
+                overflow.append(row)
+            else:
+                by_index[idx] = row
+        out = [by_index[k] for k in sorted(by_index)]
+        for row in overflow:
+            next_idx += 1
+            copied = dict(row)
+            copied["turn_index"] = next_idx
+            out.append(copied)
+        return out
     last = dict(new[-1])
     last["turn_index"] = exist_max + 1
     return prior + [last]
@@ -530,8 +542,6 @@ def merge_session_fields(existing: dict[str, Any], fields: dict[str, Any]) -> di
         for key in DISPOSITION_SNAPSHOT_KEYS:
             if key in disposition:
                 merged[key] = disposition[key]
-        if disposition.get("intake_traversal") not in (None, {}, []):
-            merged["intake_traversal"] = disposition["intake_traversal"]
 
     # Stamp the newly allocated assistant message_id (0-based msg_{seq:03d}, intro
     # skipped) onto this turn's 1-based intake_history record so /api/v1/rephrase can
@@ -548,8 +558,6 @@ def merge_session_fields(existing: dict[str, Any], fields: dict[str, Any]) -> di
             merged.get("intake_history"),
             intake_row,
         )
-        if intake.get("intake_traversal") not in (None, {}, []):
-            merged["intake_traversal"] = intake["intake_traversal"]
         if isinstance(intake.get("factor_states"), dict) and intake["factor_states"]:
             prior_states = merged.get("factor_states")
             prior = prior_states if isinstance(prior_states, dict) else {}
@@ -630,21 +638,3 @@ def _write_session_file(path: Path, data: str) -> None:
             pass
     if last_exc is not None:
         raise last_exc
-
-
-def list_session_files(*, root: Path | None = None) -> list[dict[str, Any]]:
-    """Load all session JSON payloads under the store directory."""
-    base = root if root is not None else Path(settings.session_store_dir)
-    if not base.is_dir():
-        return []
-    out: list[dict[str, Any]] = []
-    for path in sorted(base.glob("*.json")):
-        if path.name in _RESERVED_BASENAMES:
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("session_id"):
-                out.append(data)
-        except (OSError, json.JSONDecodeError):
-            continue
-    return out

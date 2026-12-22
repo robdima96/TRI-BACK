@@ -2,13 +2,35 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from app.config import settings
-from app.schemas import ChecklistItem, Evidence
+from app.config import _normalize_ablation_toggles, default_ablation_toggles, settings
+from app.domains.registry import DEFAULT_DOMAIN_ID
+from app.orchestrator.checklist import checklist_row_key
+from app.orchestrator.messages import user_message_count
+from app.schemas import Evidence
 
-EXTRACTION_SOURCES: tuple[str, ...] = ("pattern", "gliner", "safety_phrase", "llm")
+# Ordered canonical per-turn intervention / retry keys aligned with Evaluation's
+# INTERVENTION_SPEC audit catalog.
+CANONICAL_BOT_INTERVENTION_KEYS: tuple[str, ...] = (
+    "triage_floor_clamped",
+    "policy_override",
+    "rail_fallback:top_kg_gap",
+    "rail_fallback:top_hpi_slot",
+    "rail_override:no_remaining_targets",
+    "rail_override:force_advise",
+    "threshold_gate_override_to_denied",
+    "threshold_gate_failed",
+    "bare_reply_override",
+    "bare_reply_backfill",
+    "negated_evidence_span",
+    "step1_retry",
+    "step2_retry",
+    "step3_wording_repair",
+    "system_failure",
+)
 
 # Top-level keys that hold the latest disposition snapshot. Never wipe these
 # when a later turn is question-mode / empty.
@@ -19,13 +41,11 @@ DISPOSITION_SNAPSHOT_KEYS: tuple[str, ...] = (
     "factor_matching_audit",
     "agent_trace",
     "graph_traversal",
+    "reasoning_steps",
 )
 
-# Question-turn graph payload. Empty incoming values must not wipe a prior slice.
-INTAKE_SNAPSHOT_KEYS: tuple[str, ...] = ("intake_traversal",)
-
 PRESERVE_IF_EMPTY_KEYS: tuple[str, ...] = (
-    DISPOSITION_SNAPSHOT_KEYS + INTAKE_SNAPSHOT_KEYS + ("clinical_checklist",)
+    DISPOSITION_SNAPSHOT_KEYS + ("clinical_checklist",)
 )
 
 
@@ -69,18 +89,12 @@ def is_disposition_turn(state: dict[str, Any]) -> bool:
     return (state.get("session_phase") or "") == "dormant"
 
 
-def exposed_chat_graph_fields(
-    state: dict[str, Any],
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Participant-facing graph payloads. Hidden on question, canned, or failed-generate turns."""
+def exposed_chat_graph(state: dict[str, Any]) -> dict[str, Any] | None:
+    """Participant-facing graph payload. Hidden on question, canned, or failed-generate turns."""
     if hide_participant_graphs(state):
-        return None, None
+        return None
     graph = state.get("graph_traversal")
-    intake = state.get("intake_traversal")
-    return (
-        graph if isinstance(graph, dict) else None,
-        intake if isinstance(intake, dict) else None,
-    )
+    return graph if isinstance(graph, dict) else None
 
 
 def _clean_slot_names(raw: Any) -> list[str]:
@@ -97,123 +111,12 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def _item_key(d: dict[str, Any]) -> tuple[str, str, str, str]:
-    return (
-        str(d.get("text", "")),
-        str(d.get("kind", "")),
-        str(d.get("source", "")),
-        str(d.get("label", "")),
-    )
-
-
-def checklist_item_dict(item: ChecklistItem | dict[str, Any]) -> dict[str, Any]:
-    if isinstance(item, ChecklistItem):
-        dumped = item.model_dump()
-        if not str(dumped.get("verbatim") or "").strip():
-            dumped.pop("verbatim", None)
-        if not str(dumped.get("kg_factors") or "").strip():
-            dumped.pop("kg_factors", None)
-        return dumped
-    out: dict[str, Any] = {
-        "text": str(item.get("text", "")),
-        "kind": str(item.get("kind", "")),
-        "source": str(item.get("source", "")),
-        "label": str(item.get("label", "")),
-    }
-    verbatim = str(item.get("verbatim") or "").strip()
-    if verbatim:
-        out["verbatim"] = verbatim
-    kg_factors = str(item.get("kg_factors") or "").strip()
-    if kg_factors:
-        out["kg_factors"] = kg_factors
-    raw_id = str(item.get("id") or "").strip()
-    if raw_id:
-        out["id"] = raw_id
-    if "confirmed" in item:
-        confirmed = item.get("confirmed")
-        if isinstance(confirmed, bool):
-            out["confirmed"] = confirmed
-        elif isinstance(confirmed, str):
-            out["confirmed"] = confirmed.strip().casefold() in {"true", "1", "yes"}
-        else:
-            out["confirmed"] = bool(confirmed)
-    for bound in ("start", "end"):
-        value = item.get(bound)
-        if isinstance(value, int) and not isinstance(value, bool):
-            out[bound] = value
-    return out
-
-
-def split_checklist_by_source(
-    items: list[ChecklistItem] | list[dict[str, str]],
-) -> dict[str, list[dict[str, str]]]:
-    """Group checklist rows by extractor source (pattern / gliner / safety_phrase)."""
-    grouped: dict[str, list[dict[str, str]]] = {src: [] for src in EXTRACTION_SOURCES}
-    for raw in items:
-        row = checklist_item_dict(raw)
-        src = row.get("source", "")
-        if src not in grouped:
-            grouped[src] = []
-        grouped[src].append(row)
-    return grouped
-
-
 def new_items_added(
-    prior: list[dict[str, str]],
-    merged: list[dict[str, str]],
-) -> list[dict[str, str]]:
-    seen = {_item_key(i) for i in prior}
-    return [dict(x) for x in merged if _item_key(x) not in seen]
-
-
-def build_turn_extraction_record(
-    *,
-    turn_index: int,
-    user_message: str,
-    turn_items: list[ChecklistItem] | list[dict[str, str]],
-    prior_checklist: list[dict[str, str]],
-    merged_checklist: list[dict[str, str]],
-    timestamp: str | None = None,
-    llm_enrichment: dict[str, Any] | None = None,
-    factor_matching: list[dict[str, Any]] | None = None,
-    llm_factor_grounding: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Per-turn extraction snapshot.
-
-    Cumulative checklist lives only at the session top level
-    (``clinical_checklist``). Each history row keeps ``new_items`` + ``by_source``
-    so the session checklist can be reconstructed turn-by-turn without tripling
-    the full list inside extraction / graph payloads.
-    ``llm_factor_grounding`` is stored only when the KG factor grounder ran
-    (including a no-op log). Omitted when the grounder was not invoked.
-    """
-    by_source = split_checklist_by_source(turn_items)
-    if llm_enrichment:
-        by_source.setdefault("llm", [])
-        for row in llm_enrichment.get("applied") or []:
-            item = checklist_item_dict(row)
-            if item not in by_source["llm"]:
-                by_source["llm"].append(item)
-        for change in llm_enrichment.get("modified") or []:
-            after = change.get("after") if isinstance(change, dict) else None
-            if after:
-                item = checklist_item_dict(after)
-                if item not in by_source["llm"]:
-                    by_source["llm"].append(item)
-    record: dict[str, Any] = {
-        "turn_index": turn_index,
-        "timestamp": timestamp or _now_iso(),
-        "user_message": user_message,
-        "by_source": by_source,
-        "new_items": new_items_added(prior_checklist, merged_checklist),
-    }
-    if llm_enrichment:
-        record["llm_enrichment"] = llm_enrichment
-    if factor_matching:
-        record["factor_matching"] = list(factor_matching)
-    if llm_factor_grounding is not None:
-        record["llm_factor_grounding"] = llm_factor_grounding
-    return record
+    prior: list[dict[str, Any]],
+    merged: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    seen = {checklist_row_key(i) for i in prior}
+    return [dict(x) for x in merged if checklist_row_key(x) not in seen]
 
 
 def append_turn_extraction(
@@ -311,32 +214,262 @@ def engagement_from_messages(
 
 
 def slim_coverage(coverage: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Compact coverage report for session JSON (drop checklist key tuples)."""
+    """Compact coverage report for session JSON."""
     if not coverage:
         return None
-    instances = []
-    for inst in coverage.get("symptom_instances") or []:
-        if not isinstance(inst, dict):
-            continue
-        instances.append(
-            {
-                "symptom_id": inst.get("symptom_id"),
-                "display_name": inst.get("display_name"),
-            }
-        )
     return {
-        "session_complete": bool(coverage.get("session_complete")),
-        "symptoms_complete": bool(coverage.get("symptoms_complete")),
         "ready_for_disposition": bool(coverage.get("ready_for_disposition")),
         "missing_slots": list(coverage.get("missing_slots") or []),
-        "active_symptom_id": coverage.get("active_symptom_id"),
-        "symptom_instances": instances,
     }
 
 
-def build_orchestrator_snapshot(state: dict[str, Any], *, turn_index: int) -> dict[str, Any]:
-    """Orchestrator outcome fields for the current turn (always logged)."""
+def _extract_step_thought(agent_trace: Any, status_name: str) -> str:
+    if not isinstance(agent_trace, dict):
+        return ""
+    for step in agent_trace.get("steps") or []:
+        if isinstance(step, dict) and str(step.get("status") or "") == status_name:
+            thought = str(step.get("thought") or "").strip()
+            if thought:
+                return thought
+    return ""
+
+
+def _enriched_agent_trace(state: dict[str, Any]) -> dict[str, Any] | None:
+    raw = state.get("agent_trace")
+    if not isinstance(raw, dict):
+        return raw
+    kg_board = state.get("kg_board")
+    consult_phase = state.get("consultation_phase") or (
+        kg_board.get("consultation_phase") if isinstance(kg_board, dict) else None
+    )
+    analyze_thought = str(state.get("analyze_thought") or "").strip() or _extract_step_thought(
+        raw, "analyze"
+    )
+    decide_thought = _extract_step_thought(raw, "decide")
+    if not any((consult_phase, analyze_thought, decide_thought)):
+        return raw
+    enriched = dict(raw)
+    if consult_phase:
+        enriched["consultation_phase"] = str(consult_phase)
+    if analyze_thought:
+        enriched["analyze_thought"] = analyze_thought
+    if decide_thought:
+        enriched["decide_thought"] = decide_thought
+    return enriched
+
+
+def _note_matches(note: str, prefix: str) -> bool:
+    return note == prefix or note.startswith(f"{prefix}:")
+
+
+def current_turn_extraction(
+    state: Mapping[str, Any],
+    *,
+    turn_index: int | None = None,
+) -> dict[str, Any] | None:
+    """Return the Step 1 extraction dict for the current turn only, or ``None``.
+
+    Avoids attributing a previous turn's ``extraction_history[-1]`` entry onto a
+    later turn where Step 1 did not run (e.g. hard-risk escalation, dormant
+    canned reply, ``free_llm``, or fail-closed Step 1).
+    """
+    if "turn_extraction" in state:
+        explicit = state.get("turn_extraction")
+        return dict(explicit) if isinstance(explicit, Mapping) else None
+
+    if (
+        state.get("escalated")
+        or state.get("canned_dormant")
+        or str(state.get("disposition_mode") or "").strip().casefold() == "free_llm"
+    ):
+        return None
+
+    history = state.get("extraction_history")
+    if not isinstance(history, list) or not history:
+        return None
+    candidate = history[-1]
+    if not isinstance(candidate, Mapping):
+        return None
+
+    expected_turn = turn_index
+    if expected_turn is None:
+        raw_msgs = state.get("messages")
+        if isinstance(raw_msgs, list) and raw_msgs:
+            expected_turn = user_message_count(raw_msgs) or None
+
+    cand_turn = candidate.get("turn_index")
+    if expected_turn is not None and cand_turn is not None:
+        try:
+            if int(cand_turn) != int(expected_turn):
+                return None
+        except (TypeError, ValueError):
+            pass
+
+    cand_msg = str(candidate.get("user_message") or "").strip()
+    cur_msg = str(state.get("message_normalized") or state.get("message") or "").strip()
+    if cand_msg and cur_msg and cand_msg != cur_msg:
+        return None
+
+    return dict(candidate)
+
+
+def extract_bot_turn_interventions(
+    state: Mapping[str, Any],
+    turn_extraction: Mapping[str, Any] | None = None,
+    *,
+    turn_index: int | None = None,
+) -> list[str]:
+    """Collect deduplicated canonical intervention/retry tags for the current turn."""
+    ext = (
+        dict(turn_extraction)
+        if isinstance(turn_extraction, Mapping)
+        else current_turn_extraction(state, turn_index=turn_index)
+    )
+    trace = state.get("agent_trace")
+    trace_map = trace if isinstance(trace, Mapping) else {}
+    raw_notes = trace_map.get("notes")
+    notes = [
+        str(n).strip()
+        for n in (raw_notes if isinstance(raw_notes, (list, tuple)) else ())
+        if str(n).strip()
+    ]
+
+    brief = state.get("disposition_brief")
+    brief_active = isinstance(brief, Mapping) and not (
+        state.get("question_mode")
+        or state.get("canned_dormant")
+        or state.get("closing_prompt")
+        or state.get("escalated")
+        or state.get("generator_failed")
+    )
+
+    rejected_reasons: set[str] = set()
+    accepted_sources: set[str] = set()
+    if isinstance(ext, Mapping):
+        for row in ext.get("rejected_factors") or ():
+            if isinstance(row, Mapping):
+                reason = str(row.get("reason") or "").strip()
+                if reason:
+                    rejected_reasons.add(reason)
+        for row in ext.get("accepted_factors") or ():
+            if isinstance(row, Mapping):
+                source = str(row.get("source") or "").strip()
+                if source:
+                    accepted_sources.add(source)
+
+    found: set[str] = set()
+
+    if (
+        (brief_active and bool(brief.get("agent_below_floor_clamped")))
+        or bool(trace_map.get("agent_below_floor_clamped"))
+        or any(_note_matches(n, "rail_override:triage_floor_clamped") for n in notes)
+    ):
+        found.add("triage_floor_clamped")
+
+    if bool(state.get("escalated")):
+        found.add("policy_override")
+
+    for note_key in (
+        "rail_fallback:top_kg_gap",
+        "rail_fallback:top_hpi_slot",
+        "rail_override:no_remaining_targets",
+        "rail_override:force_advise",
+    ):
+        if any(_note_matches(n, note_key) for n in notes):
+            found.add(note_key)
+
+    if (
+        "threshold_gate_override_to_denied" in rejected_reasons
+        or "threshold_gate_override_to_denied" in accepted_sources
+    ):
+        found.add("threshold_gate_override_to_denied")
+
+    if (
+        "threshold_gate_failed" in rejected_reasons
+        or "threshold_gate_contradicts_denial" in rejected_reasons
+    ):
+        found.add("threshold_gate_failed")
+
+    if (
+        "bare_reply_override" in rejected_reasons
+        or "bare_reply_override" in accepted_sources
+    ):
+        found.add("bare_reply_override")
+
+    if (
+        "bare_reply_backfill" in accepted_sources
+        or "bare_reply_backfill" in rejected_reasons
+    ):
+        found.add("bare_reply_backfill")
+
+    if "negated_evidence_span" in rejected_reasons:
+        found.add("negated_evidence_span")
+
+    ext_attempts = 0
+    if isinstance(ext, Mapping):
+        try:
+            ext_attempts = int(ext.get("llm_attempts") or 0)
+        except (TypeError, ValueError):
+            ext_attempts = 0
+    if (
+        (
+            isinstance(ext, Mapping)
+            and (
+                bool(ext.get("retried"))
+                or ext_attempts > 1
+                or bool(ext.get("retry_reasons"))
+            )
+        )
+        or any(_note_matches(n, "step1_retry") for n in notes)
+    ):
+        found.add("step1_retry")
+
+    if any(
+        _note_matches(n, "step2_retry") or _note_matches(n, "free_llm_retry")
+        for n in notes
+    ):
+        found.add("step2_retry")
+
+    if (
+        any(_note_matches(n, "step3_wording_repair") for n in notes)
+        or str(trace_map.get("status") or "").strip() == "recovered_after_repair"
+    ):
+        found.add("step3_wording_repair")
+
+    if bool(state.get("generator_failed")):
+        found.add("system_failure")
+
+    return [key for key in CANONICAL_BOT_INTERVENTION_KEYS if key in found]
+
+
+def build_orchestrator_snapshot(
+    state: dict[str, Any],
+    *,
+    turn_index: int,
+    turn_extraction: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Orchestrator outcome fields for the current turn (always logged).
+
+    ``kg_board`` is stored once at session root rather than duplicated inside
+    each per-turn orchestrator snapshot.
+    """
     coverage = state.get("coverage") or {}
+    kg_board = state.get("kg_board") if isinstance(state.get("kg_board"), dict) else None
+    consult_phase = (
+        str(state.get("consultation_phase") or "").strip()
+        or (str(kg_board.get("consultation_phase") or "").strip() if kg_board else "")
+        or None
+    )
+    trace = _enriched_agent_trace(state)
+    analyze_thought = str(state.get("analyze_thought") or "").strip() or _extract_step_thought(
+        trace, "analyze"
+    )
+    decide_thought = _extract_step_thought(trace, "decide")
+    turn_interventions = extract_bot_turn_interventions(
+        state,
+        turn_extraction,
+        turn_index=turn_index,
+    )
     return {
         "turn_index": turn_index,
         "timestamp": _now_iso(),
@@ -346,43 +479,34 @@ def build_orchestrator_snapshot(state: dict[str, Any], *, turn_index: int) -> di
         "question_mode": bool(state.get("question_mode")),
         "questions_asked": int(state.get("questions_asked") or 0),
         "question_reason": state.get("question_reason"),
-        "slot_being_asked": state.get("slot_being_asked"),
         "slots_being_asked": _clean_slot_names(state.get("slots_being_asked")),
-        "last_asked_slots": _clean_slot_names(state.get("last_asked_slots")),
-        "asked_factor": state.get("asked_factor"),
         "asked_factors": _clean_slot_names(state.get("asked_factors")),
         "asked_bundle_condition": state.get("asked_bundle_condition"),
-        "pending_condition_bundles": dict(state.get("pending_condition_bundles") or {}),
-        "bundled_conditions": _clean_slot_names(state.get("bundled_conditions")),
         "bundle_red_flag_neighbourhoods": (
             state.get("bundle_red_flag_neighbourhoods")
             if isinstance(state.get("bundle_red_flag_neighbourhoods"), bool)
             else bool(settings.bundle_red_flag_neighbourhoods)
         ),
-        "topic_choice": state.get("topic_choice"),
-        "slot_reply": state.get("slot_reply"),
-        "intake_ack": state.get("intake_ack"),
-        "last_rank_topic": state.get("last_rank_topic"),
-        "last_rank_tier": state.get("last_rank_tier"),
+        "ablation_toggles": _normalize_ablation_toggles(state.get("ablation_toggles")),
         "coverage_ready": bool(coverage.get("ready_for_disposition")),
         "coverage": slim_coverage(coverage if isinstance(coverage, dict) else None),
         "generator_failed": bool(state.get("generator_failed")),
         "generator_failure_kind": state.get("generator_failure_kind"),
         "wording_check": state.get("wording_check"),
-        "comorbidities_acknowledged": bool(state.get("comorbidities_acknowledged")),
-        "enricher_ran": bool(state.get("enricher_ran")),
         "session_phase": state.get("session_phase") or "intake",
+        "consultation_phase": consult_phase,
+        "closing_prompt": bool(state.get("closing_prompt")),
+        "closing_prompt_offered": bool(state.get("closing_prompt_offered")),
         "awaiting_closing_symptoms": bool(state.get("awaiting_closing_symptoms")),
-        "triage_profile_id": state.get("triage_profile_id") or "low_back",
+        "patient_question": str(state.get("patient_question") or ""),
+        "triage_profile_id": state.get("triage_profile_id") or DEFAULT_DOMAIN_ID,
         "disposition_mode": state.get("disposition_mode") or settings.disposition_mode,
         "factor_states": dict(state.get("factor_states") or {}),
-        "agent_trace": state.get("agent_trace"),
-        "checklist_notes": state.get("checklist_notes") or "",
-        "intake_traversal": compact_graph_for_session(
-            state.get("intake_traversal") if isinstance(state.get("intake_traversal"), dict) else None
-        )
-        if bool(state.get("question_mode"))
-        else None,
+        "opened_neighborhoods": _clean_slot_names(state.get("opened_neighborhoods")),
+        "analyze_thought": analyze_thought,
+        "decide_thought": decide_thought,
+        "turn_interventions": turn_interventions,
+        "agent_trace": trace,
     }
 
 
@@ -431,7 +555,7 @@ def build_disposition_record(
     """Append-only disposition artifact when this turn left question mode.
 
     Factor / condition lists and audits are stored once here (not also nested
-    under ``graph_traversal``).
+    under ``graph_traversal``); ``kg_board`` lives at session root.
     """
     if skip_disposition_record(state):
         return None
@@ -441,7 +565,7 @@ def build_disposition_record(
     conditions = list(state.get("candidate_conditions") or [])
     chunks = list(state.get("traversed_chunk_ids") or [])
     audit = slim_factor_matching_audit(state.get("factor_matching_audit"))
-    agent = state.get("agent_trace")
+    agent = _enriched_agent_trace(state)
     evidence = _evidence_rows(state.get("evidence"))
 
     # Risk-escalation / policy turns still count as disposition even without graph.
@@ -450,7 +574,7 @@ def build_disposition_record(
         if not (state.get("final_response") or state.get("draft_response")):
             return None
 
-    return {
+    record: dict[str, Any] = {
         "turn_index": turn_index,
         "timestamp": _now_iso(),
         "matched_factors": matched,
@@ -461,9 +585,7 @@ def build_disposition_record(
         "disposition_brief": state.get("disposition_brief"),
         "wording_check": state.get("wording_check"),
         "graph_traversal": compact_graph_for_session(graph if isinstance(graph, dict) else None),
-        "intake_traversal": compact_graph_for_session(
-            state.get("intake_traversal") if isinstance(state.get("intake_traversal"), dict) else None
-        ),
+        "reasoning_steps": list(state.get("reasoning_steps") or []),
         "evidence": evidence,
         "final_response": state.get("final_response"),
         "escalated": bool(state.get("escalated")),
@@ -471,6 +593,9 @@ def build_disposition_record(
         "risk_hits": list(state.get("risk_hits") or []),
         "question_reason": state.get("question_reason"),
     }
+    if state.get("consultation_phase"):
+        record["consultation_phase"] = str(state.get("consultation_phase"))
+    return record
 
 
 def build_intake_record(
@@ -481,27 +606,26 @@ def build_intake_record(
     """Append-only planner slice when this turn asked a question."""
     if not bool(state.get("question_mode")):
         return None
-    intake = state.get("intake_traversal")
-    if not (intake or state.get("asked_factor") or state.get("question_reason")):
+    if not (
+        state.get("asked_factors")
+        or state.get("slots_being_asked")
+        or state.get("question_reason")
+    ):
         return None
-    slots = _clean_slot_names(state.get("slots_being_asked"))
-    return {
+    record: dict[str, Any] = {
         "turn_index": turn_index,
         "timestamp": _now_iso(),
         "question_reason": state.get("question_reason"),
-        "asked_factor": state.get("asked_factor"),
         "asked_factors": _clean_slot_names(state.get("asked_factors")),
         "asked_bundle_condition": state.get("asked_bundle_condition"),
-        "slot_being_asked": state.get("slot_being_asked"),
-        "slots_being_asked": slots,
-        "last_asked_slots": _clean_slot_names(state.get("last_asked_slots")) or list(slots),
-        "topic_choice": state.get("topic_choice"),
-        "agent_trace": state.get("agent_trace"),
+        "slots_being_asked": _clean_slot_names(state.get("slots_being_asked")),
+        "agent_trace": _enriched_agent_trace(state),
         "factor_states": dict(state.get("factor_states") or {}),
-        "intake_traversal": compact_graph_for_session(
-            intake if isinstance(intake, dict) else None
-        ),
+        "opened_neighborhoods": _clean_slot_names(state.get("opened_neighborhoods")),
     }
+    if state.get("consultation_phase"):
+        record["consultation_phase"] = str(state.get("consultation_phase"))
+    return record
 
 
 def default_session_fields(session_id: str) -> dict[str, Any]:
@@ -518,15 +642,20 @@ def default_session_fields(session_id: str) -> dict[str, Any]:
         "intake_history": [],
         "matched_factors": [],
         "factor_states": {},
-        "checklist_notes": "",
+        "opened_neighborhoods": [],
+        "kg_board": None,
+        "consultation_phase": "intake",
+        "escalated": False,
+        "safety_reason": None,
         "candidate_conditions": [],
         "traversed_chunk_ids": [],
         "factor_matching_audit": None,
         "agent_trace": None,
         "graph_traversal": None,
-        "intake_traversal": None,
+        "reasoning_steps": [],
         "session_phase": "intake",
-        "triage_profile_id": "low_back",
+        "triage_profile_id": DEFAULT_DOMAIN_ID,
+        "ablation_toggles": default_ablation_toggles(),
         "generator_backend": settings.generator_backend,
         "generator_model": settings.generator_model,
     }

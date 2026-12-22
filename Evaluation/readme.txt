@@ -5,7 +5,7 @@ WHAT IT IS
 ----------
 A local FastAPI app for developers. It does not talk to study participants.
 
-Two modes, switched from the bar on every page:
+Three modes, switched from the bar on every page:
 
 - Sessions. Reads bot session JSON from ../bot/data/sessions. Open a row for
   the transcript, hover detail, checklist, orchestrator, disposition, factor
@@ -14,9 +14,8 @@ Two modes, switched from the bar on every page:
   saved session with the same hover. Those sessions also appear in the list.
 - Patient dialogues. Runs OSCE cards through the patient agent, keeps one bot
   log, and renders it as the three study arms. The metrics page edits the
-  system prompt and the conversation knobs. Stage A probes the patient model
-  without the bot. Stage B runs the best settings on three pilot cards that
-  are not the bank cards.
+  system prompt and the conversation knobs, and shows overall contingency
+  tables for leading condition and disposition.
 
 The patient agent lives in patient_agent/ inside this folder. That tree stays
 off Git. If it is not on the machine, the session list and manual chat still
@@ -50,11 +49,12 @@ Open:  http://127.0.0.1:8765
 Relative card paths (the default is "cards") are read from this folder.
 
 Derived transcripts are written under Evaluation/outputs/ and are not committed.
-The bot does not take a temperature setting here. Patient temperature is sent
-only when "Send temperature" is checked, and Vertex records whether it applied.
+The bot does not take a temperature setting here. Patient simulator settings
+apply only to automated patient runs; Bot disposition mode applies to both
+automated runs and manual chat.
 
 
 RELATED
 -------
-- Bot backend:   ../bot/readme.txt
+- Bot backend:   ../bot/README.md
 - Study UI:      ../prototypes/tri_back_study_app/readme.txt

@@ -9,10 +9,7 @@ import reflex as rx
 from tri_back_study_app.components.logout_button import logout_button
 from tri_back_study_app.db import login_events as login_db
 from tri_back_study_app.db import users as users_db
-from tri_back_study_app.session_store import (
-    session_detail_for_current_admin,
-    sessions_for_current_admin,
-)
+from tri_back_study_app.session_store import sessions_for_current_admin
 from tri_back_study_app.state.auth_state import AuthState
 
 
@@ -26,6 +23,7 @@ def _session_overview(session: dict) -> dict:
         "feedback_up_count": (session.get("engagement") or {}).get("feedback_up_count"),
         "feedback_down_count": (session.get("engagement") or {}).get("feedback_down_count"),
         "escalated": session.get("escalated"),
+        "safety_reason": session.get("safety_reason"),
         "last_active_at": session.get("last_active_at"),
     }
 
@@ -60,12 +58,6 @@ class AdminState(rx.State):
         else:
             self.selected_session_json = ""
 
-    @rx.event
-    async def select_session(self, session_id: str):
-        own_id = await self._own_session_id()
-        detail = session_detail_for_current_admin(own_id, session_id)
-        self.selected_session_json = json.dumps(detail, indent=2) if detail else ""
-
 
 def admin_page() -> rx.Component:
     return rx.box(
@@ -99,13 +91,7 @@ def admin_page() -> rx.Component:
                     class_name="admin-card",
                 ),
                 rx.box(
-                    rx.heading("Session detail (select from overview session_id)", size="4"),
-                    rx.input(
-                        placeholder="Paste session_id to inspect",
-                        on_change=AdminState.select_session,
-                        width="100%",
-                        margin_bottom="0.5rem",
-                    ),
+                    rx.heading("Current admin session JSON", size="4"),
                     rx.code_block(AdminState.selected_session_json, language="json", width="100%"),
                     class_name="admin-card",
                 ),

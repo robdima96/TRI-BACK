@@ -13,12 +13,17 @@ from tri_back_study_app.models.chat_types import ChatMessageItem
 def chat_message(msg: ChatMessageItem) -> rx.Component:
     # Citations (r_38, titled evidence chips, etc.) stay in session JSON for
     # analysis but are not shown in the participant chat UI.
+    bubble_cls = rx.cond(
+        msg["has_graph"],
+        "bubble-assistant bubble-has-graph",
+        "bubble-assistant",
+    )
     return rx.cond(
         msg["role"] == "user",
         rx.box(rx.text(msg["content"]), class_name="bubble-user"),
         rx.box(
             rx.text(msg["content"]),
-            reasoning_block(msg["reasoning_text"]),
+            reasoning_block(msg["reasoning_steps"], msg["reasoning_text"]),
             graph_block(msg["graph_json"], msg["message_id"]),
             feedback_row(
                 msg["message_id"],
@@ -26,6 +31,6 @@ def chat_message(msg: ChatMessageItem) -> rx.Component:
                 msg["question_mode"],
                 msg["rephrased"],
             ),
-            class_name="bubble-assistant",
+            class_name=bubble_cls,
         ),
     )

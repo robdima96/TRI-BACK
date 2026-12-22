@@ -51,6 +51,7 @@ $envVars = @(
   "CHATBOT_BASE_URL=$ChatbotBaseUrl",
   "TRI_BACK_STUDY_DB=/mnt/tri-back/study/tri_back.db",
   "TRI_BACK_SESSIONS_DIR=/mnt/tri-back/sessions",
+  "TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v6/red_flags_edges_v6_2026.12.20.csv",
   "REFLEX_REDIS_URL=redis://127.0.0.1:6379"
 ) -join ","
 
@@ -68,7 +69,7 @@ $deployArgs = @(
   "--allow-unauthenticated",
   "--port=8080",
   "--service-account=$ServiceAccount",
-  "--add-volume=name=tri-back-gcs,type=cloud-storage,bucket=$Bucket",
+  "--add-volume=name=tri-back-gcs,type=cloud-storage,bucket=$Bucket,mount-options=metadata-cache-ttl-secs=0",
   "--add-volume-mount=volume=tri-back-gcs,mount-path=/mnt/tri-back",
   "--set-env-vars=$envVars",
   "--set-secrets=TRI_BACK_BOT_API_KEY=${BotApiKeySecret}:latest,TRI_BACK_ADMIN_PASSWORD=${AdminPasswordSecret}:latest"

@@ -11,7 +11,7 @@ from tri_back_study_app.adapters.presentation import (
     get_presentation_adapter,
     simplify_disposition,
 )
-from tri_back_study_app.graph import BotTraversalClient, reasoning_text
+from tri_back_study_app.graph import parse_traversal_payload, reasoning_text
 from tri_back_study_app.graph.schemas import GraphTraversalTrace, TraversalStep, ConditionTraversal
 from tri_back_study_app.models.chat_types import filter_display_citations
 
@@ -95,6 +95,27 @@ def test_agentic_reasoning_names_inspected_conditions_not_a_leader():
     text = reasoning_text(trace)
     assert "Conditions inspected, in the order they were opened, were AAA" in text
     assert "leading triage concern" not in text.casefold()
+
+
+def test_llm_reasoning_without_concluded_condition_stays_unranked():
+    trace = GraphTraversalTrace(
+        trace_id="llm",
+        title="AMIE-KG trace",
+        inference="llm",
+        condition_traversals=[
+            ConditionTraversal(condition="AAA", risk_score=0.0, rank=1, path_count=1),
+            ConditionTraversal(
+                condition="Non-specific Mechanical Cause",
+                risk_score=0.0,
+                rank=2,
+                path_count=1,
+            ),
+        ],
+    )
+    text = reasoning_text(trace)
+    assert "Conditions inspected, in the order they were opened, were AAA" in text
+    assert "leading triage concern" not in text.casefold()
+    assert "lower priority" not in text.casefold()
 
 
 def test_reasoning_is_narrative_not_debug_dump():
@@ -225,12 +246,9 @@ def test_filter_display_citations_drops_debug_stubs():
     assert "title:" in filtered[0]["source"]
 
 
-def test_traversal_client_parses_response():
-    client = BotTraversalClient()
-    result = ChatTurnResult(
-        session_id="s1",
-        response="ok",
-        graph_traversal={
+def test_parse_traversal_payload_parses_dict():
+    trace = parse_traversal_payload(
+        {
             "trace_id": "t1",
             "title": "x",
             "matched_factors": [],
@@ -239,11 +257,11 @@ def test_traversal_client_parses_response():
             "highlight": {"node_ids": [], "edge_ids": []},
             "nodes": [],
             "edges": [],
-        },
+        }
     )
-    trace = client.from_chat_response(result)
     assert trace is not None
     assert trace.trace_id == "t1"
+    assert parse_traversal_payload(None) is None
 
 
 def test_arm2_gets_reasoning_not_graph(monkeypatch):
@@ -447,7 +465,7 @@ def test_arm1_trims_a_later_recommendation(monkeypatch):
     assert "in-person assessment" in result.response
 
 
-def test_arm3_gets_graph_not_reasoning(monkeypatch):
+def test_arm3_gets_flat_single_condition_graph_not_reasoning(monkeypatch):
     async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
         return ChatTurnResult(
             session_id="s1",
@@ -455,6 +473,7 @@ def test_arm3_gets_graph_not_reasoning(monkeypatch):
             graph_traversal={
                 "trace_id": "t1",
                 "title": "Traversal",
+                "concluded_condition": "AAA",
                 "matched_factors": ["Male sex"],
                 "candidate_conditions": ["AAA"],
                 "shared_steps": [],
@@ -465,29 +484,46 @@ def test_arm3_gets_graph_not_reasoning(monkeypatch):
                         "rank": 1,
                         "path_count": 1,
                         "supporting_factors": ["Male sex"],
-                        "steps": [],
+                        "steps": [
+                            {"step": 1, "action": "match_factor", "factor": "Male sex"},
+                            {"step": 2, "action": "deny_factor", "factor": "Fever"},
+                        ],
                         "nodes": [
                             {
                                 "id": "n1",
                                 "elementId": "n1",
                                 "label": "Factor",
                                 "name": "Male sex",
-                            }
+                                "properties": {"polarity": "affirmed"},
+                            },
+                            {
+                                "id": "n2",
+                                "elementId": "n2",
+                                "label": "Factor",
+                                "name": "Fever",
+                                "properties": {"polarity": "denied"},
+                            },
+                            {
+                                "id": "m1",
+                                "elementId": "m1",
+                                "label": "Factor",
+                                "name": "Vascular risk",
+                                "properties": {"polarity": "mediator"},
+                            },
+                            {
+                                "id": "c1",
+                                "elementId": "c1",
+                                "label": "Condition",
+                                "name": "AAA",
+                            },
                         ],
                         "edges": [],
-                        "highlight": {"node_ids": ["n1"], "edge_ids": []},
+                        "highlight": {"node_ids": ["n1", "n2", "m1", "c1"], "edge_ids": []},
                     }
                 ],
                 "steps": [],
                 "highlight": {"node_ids": [], "edge_ids": []},
-                "nodes": [
-                    {
-                        "id": "n1",
-                        "elementId": "n1",
-                        "label": "Factor",
-                        "name": "Male sex",
-                    }
-                ],
+                "nodes": [],
                 "edges": [],
             },
         )
@@ -501,49 +537,44 @@ def test_arm3_gets_graph_not_reasoning(monkeypatch):
     assert result.has_graph is True
     assert result.graph_json
     payload = json.loads(result.graph_json)
-    assert payload["mode"] in {"traversal", "both"}
-    assert payload["disposition"]
-    assert payload["disposition"]["conditions"][0]["condition"] == "AAA"
+    assert payload["condition"] == "AAA"
+    assert payload["supportingFactors"] == ["Male sex"]
+    assert payload["deniedFactors"] == ["Fever"]
+    assert payload["hasMediators"] is True
+    assert len(payload["steps"]) == 2
+    assert len(payload["elements"]) == 4
+    assert "mode" not in payload
+    assert "intake" not in payload
+    assert "disposition" not in payload
 
 
-def test_arm3_question_turn_hides_intake_slice(monkeypatch):
+def test_arm3_question_turn_hides_graph(monkeypatch):
     async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
         return ChatTurnResult(
             session_id="s1",
             response="Have you noticed numbness around the groin?",
             question_mode=True,
-            intake_traversal={
-                "trace_id": "in1",
-                "mode": "intake_gap",
-                "title": "Intake",
+            graph_traversal={
+                "trace_id": "t-q",
+                "title": "Traversal",
+                "concluded_condition": "CES",
                 "matched_factors": ["Neuro sensory deficit"],
                 "candidate_conditions": ["CES"],
-                "shared_steps": [
-                    {
-                        "step": 1,
-                        "action": "ask_factor",
-                        "factor": "Saddle anaesthesia",
-                        "note": "rank:t1:CES:Saddle anaesthesia",
-                    }
-                ],
                 "condition_traversals": [
                     {
                         "condition": "CES",
-                        "risk_score": 0.0,
+                        "risk_score": 1.0,
                         "rank": 1,
                         "path_count": 1,
-                        "supporting_factors": ["Saddle anaesthesia"],
+                        "supporting_factors": ["Neuro sensory deficit"],
                         "steps": [],
                         "nodes": [
                             {
                                 "id": "n1",
                                 "elementId": "n1",
                                 "label": "Factor",
-                                "name": "Saddle anaesthesia",
-                                "properties": {
-                                    "ask_target": True,
-                                    "polarity": "unknown",
-                                },
+                                "name": "Neuro sensory deficit",
+                                "properties": {"polarity": "affirmed"},
                             }
                         ],
                         "edges": [],
@@ -552,15 +583,7 @@ def test_arm3_question_turn_hides_intake_slice(monkeypatch):
                 ],
                 "steps": [],
                 "highlight": {"node_ids": ["n1"], "edge_ids": []},
-                "nodes": [
-                    {
-                        "id": "n1",
-                        "elementId": "n1",
-                        "label": "Factor",
-                        "name": "Saddle anaesthesia",
-                        "properties": {"ask_target": True, "polarity": "unknown"},
-                    }
-                ],
+                "nodes": [],
                 "edges": [],
             },
         )
@@ -572,117 +595,6 @@ def test_arm3_question_turn_hides_intake_slice(monkeypatch):
     result = asyncio.run(PresentationAdapter(3).send_message("s1", "hi"))
     assert result.has_graph is False
     assert result.graph_json is None
-
-
-def test_arm3_disposition_shows_question_path_and_advice(monkeypatch):
-    async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
-        return ChatTurnResult(
-            session_id="s1",
-            response="Please attend your nearest emergency department.",
-            question_mode=False,
-            intake_traversal={
-                "trace_id": "in-final",
-                "mode": "intake_gap",
-                "title": "Intake path",
-                "matched_factors": ["Neuro sensory deficit"],
-                "candidate_conditions": ["CES"],
-                "shared_steps": [
-                    {
-                        "step": 1,
-                        "action": "match_factor",
-                        "factor": "Neuro sensory deficit",
-                        "note": "Affirmed factor 'Neuro sensory deficit'",
-                    }
-                ],
-                "condition_traversals": [
-                    {
-                        "condition": "CES",
-                        "risk_score": 0.0,
-                        "rank": 1,
-                        "path_count": 1,
-                        "supporting_factors": ["Neuro sensory deficit"],
-                        "steps": [],
-                        "nodes": [
-                            {
-                                "id": "n1",
-                                "elementId": "n1",
-                                "label": "Factor",
-                                "name": "Neuro sensory deficit",
-                                "properties": {
-                                    "ask_target": False,
-                                    "polarity": "affirmed",
-                                },
-                            }
-                        ],
-                        "edges": [],
-                        "highlight": {"node_ids": ["n1"], "edge_ids": []},
-                    }
-                ],
-                "steps": [],
-                "highlight": {"node_ids": ["n1"], "edge_ids": []},
-                "nodes": [
-                    {
-                        "id": "n1",
-                        "elementId": "n1",
-                        "label": "Factor",
-                        "name": "Neuro sensory deficit",
-                        "properties": {"ask_target": False, "polarity": "affirmed"},
-                    }
-                ],
-                "edges": [],
-            },
-            graph_traversal={
-                "trace_id": "t1",
-                "title": "Traversal",
-                "matched_factors": ["Male sex"],
-                "candidate_conditions": ["AAA"],
-                "shared_steps": [],
-                "condition_traversals": [
-                    {
-                        "condition": "AAA",
-                        "risk_score": 1.0,
-                        "rank": 1,
-                        "path_count": 1,
-                        "supporting_factors": ["Male sex"],
-                        "steps": [],
-                        "nodes": [
-                            {
-                                "id": "n2",
-                                "elementId": "n2",
-                                "label": "Factor",
-                                "name": "Male sex",
-                            }
-                        ],
-                        "edges": [],
-                        "highlight": {"node_ids": ["n2"], "edge_ids": []},
-                    }
-                ],
-                "steps": [],
-                "highlight": {"node_ids": [], "edge_ids": []},
-                "nodes": [
-                    {
-                        "id": "n2",
-                        "elementId": "n2",
-                        "label": "Factor",
-                        "name": "Male sex",
-                    }
-                ],
-                "edges": [],
-            },
-        )
-
-    monkeypatch.setattr(
-        "tri_back_study_app.adapters.presentation.call_chat_api",
-        fake_chat,
-    )
-    result = asyncio.run(PresentationAdapter(3).send_message("s1", "hi"))
-    assert result.has_graph is True
-    payload = json.loads(result.graph_json)
-    assert payload["mode"] == "both"
-    assert payload["intake"]
-    assert payload["disposition"]
-    assert payload["intake"]["conditions"][0]["condition"] == "CES"
-    assert payload["disposition"]["conditions"][0]["condition"] == "AAA"
 
 
 def _sample_turn() -> ChatTurnResult:
@@ -765,3 +677,64 @@ def test_chat_turn_from_payload_maps_flags():
     assert turn.coverage_ready is True
     assert turn.questions_asked == 2
     assert turn.round_trip_ms == 12.5
+
+
+def test_call_chat_api_triage_profile_id_optional(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from tri_back_study_app.adapters import http_client
+
+    sent_payloads: list[dict] = []
+
+    async def fake_post(_url, *, json, headers, timeout):
+        sent_payloads.append(json)
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"session_id": json["session_id"], "response": "ok"}
+        return resp
+
+    fake_client = MagicMock()
+    fake_client.post = AsyncMock(side_effect=fake_post)
+    monkeypatch.setattr(http_client, "_get_async_client", lambda timeout=120.0: fake_client)
+    monkeypatch.setattr(http_client, "async_bot_headers", AsyncMock(return_value={}))
+
+    asyncio.run(http_client.call_chat_api("s1", "hello"))
+    asyncio.run(http_client.call_chat_api("s2", "knee pain", triage_profile_id="knee"))
+
+    assert sent_payloads[0] == {"session_id": "s1", "message": "hello"}
+    assert sent_payloads[1] == {
+        "session_id": "s2",
+        "message": "knee pain",
+        "triage_profile_id": "knee",
+    }
+
+
+def test_arm2_zero_factor_concluded_mechanical_lists_denied_factors():
+    from tri_back_study_app.graph.reasoning_formatter import format_reasoning_steps
+    from tri_back_study_app.graph.schemas import (
+        ConditionTraversal,
+        GraphTraversalTrace,
+        TraversalStep,
+    )
+
+    trace = GraphTraversalTrace(
+        trace_id="t-mech-0",
+        title="zero-factor mechanical",
+        concluded_condition="Non-specific Mechanical Cause",
+        condition_traversals=[
+            ConditionTraversal(
+                condition="Non-specific Mechanical Cause",
+                rank=1,
+                risk_score=0.0,
+                supporting_factors=[],
+                steps=[
+                    TraversalStep(step=1, action="deny_factor", factor="Fever"),
+                    TraversalStep(step=2, action="deny_factor", factor="Saddle anaesthesia"),
+                ],
+            )
+        ],
+    )
+    lines = format_reasoning_steps(trace)
+    joined = " ".join(lines)
+    assert "Non-specific Mechanical Cause" in joined
+    assert "not present" in joined
+    assert "Fever" in joined
+    assert "shares red-flag markers" not in joined

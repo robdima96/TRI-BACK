@@ -43,12 +43,6 @@ def list_login_events(limit: int = 500) -> list[dict[str, Any]]:
         return [dict(r) for r in rows]
 
 
-def get_admin_meta() -> dict[str, Any]:
-    with db_connection() as conn:
-        row = conn.execute("SELECT * FROM admin_meta WHERE id = 1").fetchone()
-        return dict(row) if row else {"login_count": 0}
-
-
 def increment_admin_login() -> dict[str, Any]:
     now = _now_iso()
     with db_connection() as conn:

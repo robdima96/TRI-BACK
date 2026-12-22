@@ -4,18 +4,18 @@ from app.orchestrator.checklist import merge_checklist_items
 from app.schemas import ChecklistItem
 from app.session_enrichment import (
     build_disposition_record,
+    build_intake_record,
     build_orchestrator_snapshot,
-    build_turn_extraction_record,
     compact_graph_for_session,
     default_engagement,
     default_session_fields,
     engagement_from_messages,
-    exposed_chat_graph_fields,
+    exposed_chat_graph,
     hide_participant_graphs,
     is_disposition_turn,
+    new_items_added,
     skip_disposition_record,
     slim_factor_matching_audit,
-    split_checklist_by_source,
 )
 from app.session_store import (
     is_study_session_id,
@@ -25,69 +25,18 @@ from app.session_store import (
 )
 
 
-def test_split_checklist_by_source():
-    items = [
-        ChecklistItem(text="70", kind="demographic", source="pattern", label="age"),
-        ChecklistItem(text="pain", kind="symptom", source="gliner", label="symptom"),
-    ]
-    grouped = split_checklist_by_source(items)
-    assert len(grouped["pattern"]) == 1
-    assert len(grouped["gliner"]) == 1
-    assert grouped["safety_phrase"] == []
-
-
-def test_turn_extraction_record_tracks_new_items_without_full_checklist():
+def test_new_items_added_tracks_incremental_checklist_changes():
     prior = [
-        {"text": "70", "kind": "demographic", "source": "pattern", "label": "age"},
+        {"text": "70", "kind": "age", "source": "llm", "label": "age"},
     ]
     current = [
-        ChecklistItem(text="70", kind="demographic", source="pattern", label="age"),
-        ChecklistItem(text="pain", kind="symptom", source="gliner", label="symptom"),
+        ChecklistItem(text="70", kind="age", source="llm", label="age"),
+        ChecklistItem(text="pain", kind="symptom", source="llm", label="symptom"),
     ]
     merged = merge_checklist_items(prior, current)
-    record = build_turn_extraction_record(
-        turn_index=2,
-        user_message="back pain",
-        turn_items=current,
-        prior_checklist=prior,
-        merged_checklist=merged,
-        timestamp="2026-07-03T12:00:00-07:00",
-    )
-    assert record["turn_index"] == 2
-    assert len(record["by_source"]["gliner"]) == 1
-    assert len(record["new_items"]) == 1
-    assert record["new_items"][0]["text"] == "pain"
-    assert "clinical_checklist" not in record
-
-
-def test_turn_extraction_record_includes_llm_enrichment():
-    prior: list[dict[str, str]] = []
-    merged = [
-        {
-            "text": "low back pain",
-            "kind": "ner_entity",
-            "source": "enricher",
-            "label": "symptom",
-        }
-    ]
-    record = build_turn_extraction_record(
-        turn_index=1,
-        user_message="yes",
-        turn_items=[],
-        prior_checklist=prior,
-        merged_checklist=merged,
-        llm_enrichment={
-            "status": "applied",
-            "summary_reason": "Confirmed chief complaint.",
-            "applied": merged,
-            "proposed": merged,
-            "rejected": [],
-            "comorbidities_acknowledged": False,
-        },
-    )
-    assert record["llm_enrichment"]["summary_reason"] == "Confirmed chief complaint."
-    assert record["by_source"]["llm"][0]["text"] == "low back pain"
-    assert record["new_items"] == merged
+    added = new_items_added(prior, merged)
+    assert len(added) == 1
+    assert added[0]["text"] == "pain"
 
 
 def test_engagement_from_messages_counts_user_turns():
@@ -148,7 +97,8 @@ def test_slim_factor_audit_drops_partitions():
     assert slim["items"]
 
 
-def test_orchestrator_snapshot_includes_safety_fields():
+def test_orchestrator_snapshot_includes_safety_fields_and_does_not_duplicate_kg_board():
+    board = {"consultation_phase": "intake", "budget": {"questions_asked": 2}}
     snap = build_orchestrator_snapshot(
         {
             "risk_hits": ["cancer_history"],
@@ -159,6 +109,8 @@ def test_orchestrator_snapshot_includes_safety_fields():
             "coverage": {"ready_for_disposition": True, "missing_slots": []},
             "generator_failed": False,
             "generator_failure_kind": None,
+            "kg_board": board,
+            "agent_trace": {"mode": "amie_kg", "status": "ok", "steps": []},
         },
         turn_index=3,
     )
@@ -169,21 +121,52 @@ def test_orchestrator_snapshot_includes_safety_fields():
     assert snap["factor_states"] == {}
     assert snap["generator_failed"] is False
     assert snap["generator_failure_kind"] is None
+    assert "kg_board" not in snap
+    assert "kg_board" not in (snap["agent_trace"] or {})
 
-
-def test_orchestrator_snapshot_includes_slot_reply_and_ack():
-    snap = build_orchestrator_snapshot(
+    intake = build_intake_record(
         {
             "question_mode": True,
-            "slot_reply": "unusable",
-            "intake_ack": None,
-            "slot_being_asked": "age",
+            "slots_being_asked": ["age"],
+            "asked_factors": [],
+            "kg_board": board,
+            "agent_trace": {"mode": "amie_kg", "status": "ok", "steps": []},
+        },
+        turn_index=1,
+    )
+    assert intake is not None
+    assert "kg_board" not in intake
+    assert "kg_board" not in (intake["agent_trace"] or {})
+
+    disp = build_disposition_record(
+        {
+            "question_mode": False,
+            "final_response": "Please arrange routine care.",
+            "kg_board": board,
+            "agent_trace": {"mode": "amie_kg", "status": "ok", "steps": []},
         },
         turn_index=2,
     )
-    assert snap["slot_reply"] == "unusable"
-    assert snap["intake_ack"] is None
-    assert snap["slot_being_asked"] == "age"
+    assert disp is not None
+    assert "kg_board" not in disp
+    assert "kg_board" not in (disp["agent_trace"] or {})
+
+
+def test_orchestrator_snapshot_tracks_plural_ask_targets():
+    snap = build_orchestrator_snapshot(
+        {
+            "question_mode": True,
+            "slots_being_asked": ["age", "sex"],
+            "asked_factors": ["Saddle anaesthesia"],
+        },
+        turn_index=2,
+    )
+    assert snap["slots_being_asked"] == ["age", "sex"]
+    assert snap["asked_factors"] == ["Saddle anaesthesia"]
+    assert "slot_being_asked" not in snap
+    assert "asked_factor" not in snap
+    assert "slot_reply" not in snap
+    assert "intake_ack" not in snap
 
 
 def test_orchestrator_snapshot_includes_generator_failure_kind():
@@ -292,7 +275,7 @@ def test_merge_preserves_disposition_after_question_turn():
     merged = merge_session_fields(
         existing,
         {
-            "clinical_checklist": [{"text": "pain", "kind": "symptom", "source": "gliner", "label": ""}],
+            "clinical_checklist": [{"text": "pain", "kind": "symptom", "source": "llm", "label": "symptom"}],
             "orchestrator": {
                 "turn_index": 3,
                 "question_mode": True,
@@ -353,9 +336,9 @@ def test_intake_stamp_uses_paired_assistant_id_not_turn_index():
             "orchestrator": {"question_mode": True, "questions_asked": 1},
             "intake": {
                 "turn_index": 1,
-                "slot_being_asked": "age",
-                "asked_factor": None,
-                "question_reason": "template",
+                "slots_being_asked": ["age"],
+                "asked_factors": [],
+                "question_reason": "amie_kg:ask_slot",
             },
         },
     )
@@ -363,7 +346,7 @@ def test_intake_stamp_uses_paired_assistant_id_not_turn_index():
     assert merged["messages"][1]["message_id"] == "msg_000_u"
     assert merged["messages"][2]["message_id"] == "msg_000"
     assert merged["intake_history"][0]["message_id"] == "msg_000"
-    assert merged["intake_history"][0]["slot_being_asked"] == "age"
+    assert merged["intake_history"][0]["slots_being_asked"] == ["age"]
 
     later = merge_session_fields(
         merged,
@@ -377,16 +360,16 @@ def test_intake_stamp_uses_paired_assistant_id_not_turn_index():
             ],
             "intake": {
                 "turn_index": 2,
-                "slot_being_asked": "sex",
-                "asked_factor": None,
+                "slots_being_asked": ["sex"],
+                "asked_factors": [],
             },
         },
     )
     assert later["intake_history"][0]["message_id"] == "msg_000"
-    assert later["intake_history"][0]["slot_being_asked"] == "age"
+    assert later["intake_history"][0]["slots_being_asked"] == ["age"]
     assert later["messages"][4]["message_id"] == "msg_001"
     assert later["intake_history"][1]["message_id"] == "msg_001"
-    assert later["intake_history"][1]["slot_being_asked"] == "sex"
+    assert later["intake_history"][1]["slots_being_asked"] == ["sex"]
 
 
 def test_merge_appends_intake_history_and_preserves_on_disposition():
@@ -401,15 +384,13 @@ def test_merge_appends_intake_history_and_preserves_on_disposition():
         {
             "intake": {
                 "turn_index": 2,
-                "asked_factor": "Saddle anaesthesia",
-                "question_reason": "rank:t1:CES:Saddle anaesthesia",
+                "asked_factors": ["Saddle anaesthesia"],
+                "question_reason": "amie_kg:ask_factor",
                 "factor_states": {"Neuro sensory deficit": "affirmed"},
-                "intake_traversal": {"trace_id": "in1", "mode": "intake_gap"},
             }
         },
     )
     assert len(merged["intake_history"]) == 1
-    assert merged["intake_traversal"]["trace_id"] == "in1"
 
     later = merge_session_fields(
         merged,
@@ -419,76 +400,44 @@ def test_merge_appends_intake_history_and_preserves_on_disposition():
                 "matched_factors": ["Neuro sensory deficit"],
                 "graph_traversal": {"trace_id": "d1"},
             },
-            "intake_traversal": None,
         },
     )
     assert later["graph_traversal"]["trace_id"] == "d1"
-    assert later["intake_traversal"]["trace_id"] == "in1"
+    assert len(later["intake_history"]) == 1
     assert later["factor_states"]["Neuro sensory deficit"] == "affirmed"
 
 
-def test_merge_disposition_replaces_intake_snapshot():
-    existing = {
-        "session_id": "s1",
-        "intake_history": [
-            {
-                "turn_index": 2,
-                "intake_traversal": {"trace_id": "in1", "mode": "intake_gap"},
-            }
-        ],
-        "intake_traversal": {"trace_id": "in1", "mode": "intake_gap"},
-        "disposition_history": [],
-    }
-    merged = merge_session_fields(
-        existing,
-        {
-            "disposition": {
-                "turn_index": 4,
-                "matched_factors": ["Neuro sensory deficit"],
-                "graph_traversal": {"trace_id": "d1"},
-                "intake_traversal": {"trace_id": "final-path", "mode": "intake_gap"},
-            }
-        },
-    )
-    assert merged["graph_traversal"]["trace_id"] == "d1"
-    assert merged["intake_traversal"]["trace_id"] == "final-path"
-    assert merged["intake_history"][0]["intake_traversal"]["trace_id"] == "in1"
-
-
-def test_exposed_chat_graph_fields_hidden_on_question_turns():
-    graph, intake = exposed_chat_graph_fields(
+def test_exposed_chat_graph_hidden_on_question_turns():
+    graph = exposed_chat_graph(
         {
             "question_mode": True,
             "graph_traversal": {"trace_id": "g1"},
-            "intake_traversal": {"trace_id": "in1"},
         }
     )
     assert graph is None
-    assert intake is None
 
 
-def test_exposed_chat_graph_fields_on_disposition():
-    graph, intake = exposed_chat_graph_fields(
+def test_exposed_chat_graph_on_disposition():
+    graph = exposed_chat_graph(
         {
             "question_mode": False,
             "graph_traversal": {"trace_id": "g1"},
-            "intake_traversal": {"trace_id": "in1"},
         }
     )
     assert graph == {"trace_id": "g1"}
-    assert intake == {"trace_id": "in1"}
 
 
-def test_exposed_chat_graph_fields_hidden_on_canned_and_generator_failure():
+def test_exposed_chat_graph_hidden_on_canned_and_generator_failure():
     payload = {
         "question_mode": False,
         "graph_traversal": {"trace_id": "g1"},
-        "intake_traversal": {"trace_id": "in1"},
     }
     assert hide_participant_graphs({**payload, "canned_dormant": True})
-    assert exposed_chat_graph_fields({**payload, "canned_dormant": True}) == (None, None)
+    assert exposed_chat_graph({**payload, "canned_dormant": True}) is None
     assert hide_participant_graphs({**payload, "generator_failed": True})
-    assert exposed_chat_graph_fields({**payload, "generator_failed": True}) == (None, None)
+    assert exposed_chat_graph({**payload, "generator_failed": True}) is None
+    assert hide_participant_graphs({**payload, "closing_prompt": True})
+    assert exposed_chat_graph({**payload, "closing_prompt": True}) is None
 
 
 def test_merge_messages_preserves_feedback_and_message_id():
@@ -529,7 +478,6 @@ def test_merge_messages_keeps_study_intro_prefix_and_feedback():
             "feedback": {"rating": "down", "rated_at": "t1"},
         },
     ]
-    # Bot LangGraph transcript has no canned intro.
     incoming = [
         {"role": "user", "content": "low back pain"},
         {"role": "assistant", "content": "How old are you?"},
@@ -648,11 +596,124 @@ def test_engagement_from_messages_counts_feedback_ratings():
     assert engagement["feedback_down_count"] == 1
 
 
-def test_default_session_fields_include_generator_provenance():
+def test_default_session_fields_include_generator_provenance_and_escalation():
     from app.config import settings
 
     fields = default_session_fields("425_1")
     assert fields["generator_backend"] == settings.generator_backend
     assert fields["generator_model"] == settings.generator_model
-    assert "generator_model" in fields
-    assert "generator_backend" in fields
+    assert fields["escalated"] is False
+    assert fields["safety_reason"] is None
+    assert "checklist_notes" not in fields
+
+
+def test_extract_bot_turn_interventions_covers_all_canonical_keys_in_order():
+    from app.session_enrichment import (
+        CANONICAL_BOT_INTERVENTION_KEYS,
+        extract_bot_turn_interventions,
+    )
+
+    state = {
+        "escalated": True,
+        "generator_failed": True,
+        "agent_trace": {
+            "agent_below_floor_clamped": True,
+            "notes": [
+                "rail_override:triage_floor_clamped:urgent_care->emergency_care",
+                "rail_fallback:top_kg_gap",
+                "rail_fallback:top_hpi_slot",
+                "rail_override:no_remaining_targets",
+                "rail_override:force_advise",
+                "step2_retry:malformed_json",
+                "free_llm_retry",
+                "step3_wording_repair:1",
+                "rail_fallback:top_kg_gap",  # duplicate must be deduplicated
+            ],
+        },
+    }
+    turn_ext = {
+        "llm_attempts": 2,
+        "retried": True,
+        "retry_reasons": ["empty_extraction"],
+        "rejected_factors": [
+            {"factor": "Age over 50", "reason": "threshold_gate_override_to_denied"},
+            {"factor": "Severe pain", "reason": "threshold_gate_failed"},
+            {"factor": "Fever", "reason": "bare_reply_override"},
+            {"factor": "Chills", "reason": "negated_evidence_span"},
+        ],
+        "accepted_factors": [
+            {"factor": "Night sweats", "source": "bare_reply_backfill"},
+        ],
+    }
+    tags = extract_bot_turn_interventions(state, turn_ext)
+    assert tags == list(CANONICAL_BOT_INTERVENTION_KEYS)
+
+
+def test_extract_bot_turn_interventions_does_not_leak_previous_turn_extraction():
+    from app.session_enrichment import (
+        build_orchestrator_snapshot,
+        current_turn_extraction,
+        extract_bot_turn_interventions,
+    )
+
+    prev_ext = {
+        "turn_index": 1,
+        "user_message": "I am 35 with back pain",
+        "llm_attempts": 2,
+        "retried": True,
+        "rejected_factors": [{"factor": "Age over 50", "reason": "threshold_gate_failed"}],
+    }
+
+    # Turn 2 escalated: Step 1 did not run; must NOT attribute Turn 1's extraction
+    escalated_state = {
+        "escalated": True,
+        "extraction_history": [prev_ext],
+        "messages": [
+            {"role": "user", "content": "I am 35 with back pain"},
+            {"role": "assistant", "content": "Tell me more."},
+            {"role": "user", "content": "I have chest pain"},
+        ],
+        "message": "I have chest pain",
+    }
+    assert current_turn_extraction(escalated_state, turn_index=2) is None
+    snap = build_orchestrator_snapshot(escalated_state, turn_index=2)
+    assert snap["turn_interventions"] == ["policy_override"]
+
+    # Turn 2 with explicit turn_extraction=None (cleared in preprocess) must not fall back
+    cleared_state = {
+        "turn_extraction": None,
+        "extraction_history": [prev_ext],
+        "generator_failed": True,
+        "agent_trace": {"notes": ["step1_retry:malformed_json"]},
+    }
+    assert current_turn_extraction(cleared_state, turn_index=2) is None
+    assert extract_bot_turn_interventions(cleared_state) == [
+        "step1_retry",
+        "system_failure",
+    ]
+
+    # Turn 2 non-escalated with stale turn_index=1 in extraction_history
+    stale_state = {
+        "extraction_history": [prev_ext],
+        "messages": [
+            {"role": "user", "content": "I am 35 with back pain"},
+            {"role": "assistant", "content": "How severe is it?"},
+            {"role": "user", "content": "okay thanks"},
+        ],
+        "message": "okay thanks",
+    }
+    assert current_turn_extraction(stale_state, turn_index=2) is None
+    assert build_orchestrator_snapshot(stale_state, turn_index=2)["turn_interventions"] == []
+
+    # Matching turn_index=1 extracts cleanly
+    matching_state = {
+        "extraction_history": [prev_ext],
+        "messages": [{"role": "user", "content": "I am 35 with back pain"}],
+        "message": "I am 35 with back pain",
+    }
+    assert current_turn_extraction(matching_state, turn_index=1) == prev_ext
+    assert build_orchestrator_snapshot(matching_state, turn_index=1)["turn_interventions"] == [
+        "threshold_gate_failed",
+        "step1_retry",
+    ]
+

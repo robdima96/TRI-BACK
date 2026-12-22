@@ -6,50 +6,85 @@
       <p class="brand">Manual chat</p>
       <h1>Talk to TRI-BACK</h1>
       <p class="sub">
-        Each message is <code>POST /api/v1/chat</code>. The saved session stays in the list on
-        <a href="/">Sessions</a>.
+        Posts directly to <code>POST /api/v1/chat</code>.
         {% if session_id %}
-          Open the raw log: <a href="/session/{{ session_id }}">{{ session_id }}</a>.
-          {% if activity %} Last activity {{ activity }}.{% endif %}
+          Session <code>{{ session_id }}</code>
+          {% if session_file_key %}
+            · <a href="/session/{{ session_file_key }}">Open session inspector</a>
+          {% endif %}
+          {% if activity %} · last activity {{ activity }}{% endif %}
         {% endif %}
       </p>
     </div>
+    {% if session_id %}
+      <div class="top-actions">
+        <a class="meta-pill" href="/chat">New chat</a>
+      </div>
+    {% endif %}
   </header>
 
   <div class="metrics-layout">
-  <section>
-  <div class="card chat" id="chat">
-    {% for t in turns %}
-      {% if t.user is not none %}
-        <div class="bubble user">
-          <div class="role">User · turn {{ t.turn_index }}{% if t.user_timestamp %} · {{ t.user_timestamp | timestamp }}{% endif %}</div>
-          <div class="body">{{ t.user }}</div>
-        </div>
-      {% endif %}
-      {% if t.assistant is not none %}
-        <div class="bubble bot" data-turn-popup data-turn="{{ t | tojson | forceescape }}">
-          <div class="role">Bot · turn {{ t.turn_index }}{% if t.assistant_timestamp %} · {{ t.assistant_timestamp | timestamp }}{% endif %}</div>
-          <div class="body">{{ t.assistant }}</div>
-          <div class="hover-hint">Hover for checklist + coverage</div>
-        </div>
-      {% endif %}
-    {% else %}
-      <div class="empty-state">Send a first message. The bot must be running.</div>
-    {% endfor %}
-  </div>
-  <div id="turn-popup" role="tooltip" aria-hidden="true"></div>
+    <section>
+      <div class="card chat" id="chat">
+        {% for t in turns %}
+          {% if t.user is not none %}
+            <div class="bubble user">
+              <div class="role">User · turn {{ t.turn_index }}{% if t.user_timestamp %} · {{ t.user_timestamp | timestamp }}{% endif %}</div>
+              <div class="body">{{ t.user }}</div>
+            </div>
+          {% endif %}
+          {% if t.assistant is not none %}
+            <div class="bubble bot">
+              <div class="bubble-head">
+                <div class="role">Bot · turn {{ t.turn_index }}{% if t.assistant_timestamp %} · {{ t.assistant_timestamp | timestamp }}{% endif %}</div>
+                <div class="bubble-actions">
+                  {% if t.popup and t.popup.has_rail_or_clamp %}
+                    <span class="chip rail-flag" title="Safety rail or triage clamping involved">{{ t.popup.rail_pill_label }}</span>
+                  {% endif %}
+                  <button
+                    type="button"
+                    class="turn-audit-btn"
+                    data-turn-toggle
+                    data-turn="{{ t.popup | tojson | forceescape }}"
+                    aria-expanded="false"
+                  >Turn audit</button>
+                </div>
+              </div>
+              <div class="body">{{ t.assistant }}</div>
+            </div>
+          {% endif %}
+        {% else %}
+          <div class="empty-state">Send a first message. The bot must be running at <code>{{ bot_url }}</code>.</div>
+        {% endfor %}
+      </div>
+      <div id="turn-popup" role="dialog" aria-label="Turn audit details" aria-hidden="true"></div>
 
-  <form class="composer" method="post" action="/chat">
-    <input type="hidden" name="session_id" value="{{ session_id }}" />
-    <input type="text" name="message" placeholder="Describe the back pain…" autofocus />
-    <button type="submit">Send</button>
-  </form>
-  </section>
-  {% with next="/chat" ~ ("?session_id=" ~ session_id if session_id else "") %}
-    {% include "knobs.html" %}
-  {% endwith %}
+      <form class="composer" method="post" action="/chat">
+        <input type="hidden" name="session_id" value="{{ session_id }}" />
+        <input type="text" name="message" placeholder="Describe the back pain…" autofocus />
+        <button type="submit">Send</button>
+      </form>
+    </section>
+
+    <form class="card side-card" method="post" action="/knobs" style="padding:16px">
+      <input type="hidden" name="next" value="/chat{{ '?session_id=' ~ session_id if session_id else '' }}" />
+      <h2 style="margin:0 0 6px;font-size:1.05rem">Bot settings</h2>
+      <p class="sub" style="margin:0 0 12px;font-size:0.85rem">Target bot: <code>{{ bot_url }}</code></p>
+      <div class="stack-field">
+        <label>Bot disposition mode
+          <select name="disposition_mode">
+            {% for option, label in [("llm", "LLM (AMIE-KG)"), ("bayesian", "Bayesian"), ("free_llm", "Free LLM (KG-free baseline)")] %}
+              <option value="{{ option }}" {{ "selected" if cfg.disposition_mode == option else "" }}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit">Save mode</button>
+      </div>
+    </form>
   </div>
 {% endblock %}
 {% block scripts %}
-  <script src="/static/session.js"></script>
+  <script src="{{ asset_url('/static/session.js') }}"></script>
 {% endblock %}

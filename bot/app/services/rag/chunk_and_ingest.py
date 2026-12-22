@@ -184,17 +184,6 @@ def resolve_run_paths(
     )
 
 
-# Backward-compatible aliases
-def red_flags_kb_dir(repo_root_path: Path | None = None) -> Path:
-    return default_kb_dir(repo_root_path)
-
-
-def default_red_flags_paths(
-    repo_root_path: Path | None = None,
-) -> tuple[Path, Path, Path]:
-    return resolve_kb_paths(default_kb_dir(repo_root_path))
-
-
 def load_sources_table(sources_dir: Path) -> dict[str, dict[str, str]]:
     """Map source_id -> row dict (header keys lowercased)."""
     csv_files = sorted(sources_dir.glob("*.csv"))
@@ -783,36 +772,6 @@ def ingest_chunks_from_csv(
     )
 
 
-def ingest_chunks_from_registry(
-    *,
-    sub_collection: str,
-    kb_dir: Path | None = None,
-    chunks_csv: Path | None = None,
-    chunks_registry_name: str | None = None,
-    registry_format: RegistryFormat = "extracted",
-) -> int:
-    """
-    Upsert a chunk registry CSV into Chroma (backward-compatible wrapper).
-
-    Resolves ``chunks_csv`` from ``kb_dir`` using ``registry_format`` when the path
-    is omitted (default: ``chunks/extracted/<slug>_extracted.csv``).
-    """
-    if chunks_csv is None:
-        if kb_dir is None:
-            raise ValueError("ingest_chunks_from_registry requires kb_dir or chunks_csv")
-        reg = registry_format if registry_format != "auto" else "extracted"
-        _, _, chunks_csv = resolve_kb_paths(
-            kb_dir,
-            chunks_registry_name=chunks_registry_name,
-            registry=reg,
-        )
-    return ingest_chunks_from_csv(
-        sub_collection=sub_collection,
-        chunks_csv=chunks_csv,
-        registry_format=registry_format,
-    )
-
-
 def run_chunk_catalog(
     *,
     kb_dir: Path,
@@ -910,7 +869,3 @@ def run_chunk_catalog(
         chunks_csv,
     )
     return 0 if csv_rows else 2
-
-
-# Backward-compatible alias
-run_chunk_and_ingest = run_chunk_catalog

@@ -6,23 +6,27 @@ import pytest
 
 from app.config import settings
 from app.services.generator import (
-    DISPOSITION_THINKING_LEVEL,
     GENERATOR_SYSTEM_FAILURE_TEXT,
-    _SYSTEM_INSTRUCTION,
-    extract_answer_text,
+    _generate_local_messages,
+    default_system_instruction,
     generate_from_messages,
     generator_model_configured,
     generator_status_detail,
     is_generator_system_failure,
-    looks_like_instruction_echo,
 )
 from app.services.generator_backends import (
     DEFAULT_THINKING_LEVEL,
     GenerationEmptyError,
+    GenerationTruncatedError,
     _extract_response_text,
     _split_system_messages,
     _to_contents,
+    _to_openai_strict_schema,
+    bumped_output_tokens,
+    clear_openai_schema_fallback_cache,
+    generate_openai_compat,
     generate_vertex,
+    normalize_system_messages,
     vertex_location_is_regional,
     vertex_location_problem,
 )
@@ -107,7 +111,6 @@ def test_generator_system_failure_copy_is_non_clinical():
     assert is_generator_system_failure("Please go to urgent care.") is False
     assert "emergency department" not in GENERATOR_SYSTEM_FAILURE_TEXT.lower()
     assert "[source:" not in GENERATOR_SYSTEM_FAILURE_TEXT
-    assert DISPOSITION_THINKING_LEVEL == "MINIMAL"
 
 
 @patch("app.services.generator_backends.generate_vertex")
@@ -115,6 +118,7 @@ def test_generate_from_messages_prepends_shared_system_instruction(
     mock_vertex, vertex_settings
 ):
     mock_vertex.return_value = "ok"
+    expected_instruction = default_system_instruction()
     generate_from_messages(
         [
             {"role": "system", "content": "Caller task rules."},
@@ -123,7 +127,7 @@ def test_generate_from_messages_prepends_shared_system_instruction(
     )
     sent = mock_vertex.call_args.args[0]
     assert sent[0]["role"] == "system"
-    assert sent[0]["content"] == _SYSTEM_INSTRUCTION
+    assert sent[0]["content"] == expected_instruction
     assert "knowledge graph" in sent[0]["content"]
     assert "<thinking>" not in sent[0]["content"]
     assert "Write only the patient-facing recommendation" not in sent[0]["content"]
@@ -134,20 +138,15 @@ def test_generate_from_messages_prepends_shared_system_instruction(
 
     generate_from_messages(sent)
     again = mock_vertex.call_args.args[0]
-    assert again[0]["content"] == _SYSTEM_INSTRUCTION
-    assert again[1]["content"] != _SYSTEM_INSTRUCTION
+    assert again[0]["content"] == expected_instruction
+    assert again[1]["content"] != expected_instruction
 
-
-def test_extract_answer_text_unclosed_answer_and_echo_guard():
-    leaked = (
-        "`.\n2.  **Accuracy:** Strictly follow the `graph disposition brief`.\n"
-        "</thinking>\n<answer>\nPlease go to the emergency department now."
+    generate_from_messages(
+        [{"role": "user", "content": "hello"}],
+        system_instruction="Custom domain system prompt.",
     )
-    assert extract_answer_text(leaked) == "Please go to the emergency department now."
-    assert looks_like_instruction_echo(leaked) is False
-    assert looks_like_instruction_echo(
-        "2. **Accuracy:** Strictly follow the graph disposition brief."
-    )
+    custom = mock_vertex.call_args.args[0]
+    assert custom[0] == {"role": "system", "content": "Custom domain system prompt."}
 
 
 def test_extract_response_text_raises_on_empty_max_tokens():
@@ -390,7 +389,9 @@ def _fake_vertex_stack(monkeypatch, generate_content):
     class FakeGenConfig:
         def __init__(self, **kwargs):
             self.thinking_config = kwargs.get("thinking_config")
+            self.max_output_tokens = kwargs.get("max_output_tokens")
             captured["config"] = kwargs
+            captured.setdefault("configs", []).append(kwargs)
 
     class FakeTypes:
         Part = FakePart
@@ -506,3 +507,631 @@ def test_generate_vertex_does_not_retry_404(vertex_settings, monkeypatch):
             max_new_tokens=64,
             thinking_level="MINIMAL",
         )
+
+
+def _nonempty_max_tokens_response(text: str = '{"thought": "partial'):
+    part = MagicMock()
+    part.thought = False
+    part.text = text
+    content = MagicMock(parts=[part])
+    candidate = MagicMock(
+        content=content, finish_reason="MAX_TOKENS", safety_ratings=None
+    )
+    return MagicMock(candidates=[candidate], text=text, usage_metadata=None)
+
+
+def test_extract_response_text_rejects_non_empty_max_tokens_when_flag_true():
+    response = _nonempty_max_tokens_response()
+    with pytest.raises(GenerationTruncatedError) as exc:
+        _extract_response_text(response, reject_max_tokens=True)
+    assert isinstance(exc.value, GenerationEmptyError)
+    assert "MAX_TOKENS" in str(exc.value)
+    assert _extract_response_text(response, reject_max_tokens=False) == '{"thought": "partial'
+
+
+def test_generate_vertex_bumps_budget_on_max_tokens_at_minimal(vertex_settings, monkeypatch):
+    calls = {"n": 0}
+
+    def generate_content(*, model, contents, config):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _nonempty_max_tokens_response()
+        answer = MagicMock(thought=False, text='{"thought": "ok", "decision": "ask"}')
+        content = MagicMock(parts=[answer])
+        candidate = MagicMock(
+            content=content, finish_reason="STOP", safety_ratings=None
+        )
+        return MagicMock(
+            candidates=[candidate],
+            text='{"thought": "ok", "decision": "ask"}',
+        )
+
+    captured = _fake_vertex_stack(monkeypatch, generate_content)
+    out = generate_vertex(
+        [{"role": "user", "content": "hi"}],
+        max_new_tokens=64,
+        thinking_level="MINIMAL",
+        response_mime_type="application/json",
+    )
+    assert out == '{"thought": "ok", "decision": "ask"}'
+    assert calls["n"] == 2
+    assert captured["thinking_levels"] == ["MINIMAL", "MINIMAL"]
+    assert [c.get("max_output_tokens") for c in captured["configs"]] == [64, 128]
+
+
+def test_generate_vertex_logs_near_cap_usage(vertex_settings, monkeypatch, caplog):
+    def generate_content(*, model, contents, config):
+        answer = MagicMock(thought=False, text="ok")
+        content = MagicMock(parts=[answer])
+        candidate = MagicMock(
+            content=content, finish_reason="STOP", safety_ratings=None
+        )
+        usage = MagicMock()
+        usage.candidates_token_count = 50
+        usage.thoughts_token_count = 10
+        return MagicMock(candidates=[candidate], text="ok", usage_metadata=usage)
+
+    _fake_vertex_stack(monkeypatch, generate_content)
+    with caplog.at_level("WARNING", logger="app.services.generator_backends"):
+        out = generate_vertex(
+            [{"role": "user", "content": "hi"}],
+            max_new_tokens=64,
+            thinking_level="MINIMAL",
+        )
+    assert out == "ok"
+    joined = " ".join(rec.message for rec in caplog.records)
+    assert "vertex output near cap" in joined
+    assert "candidates=50" in joined
+    assert "thoughts=10" in joined
+
+
+@pytest.fixture
+def openai_settings(monkeypatch: pytest.MonkeyPatch):
+    clear_openai_schema_fallback_cache()
+    monkeypatch.setattr(settings, "generator_backend", "openai_compat")
+    monkeypatch.setattr(settings, "generator_model", "gpt-4o-mini")
+    monkeypatch.setattr(settings, "openai_base_url", "https://api.example.test/v1")
+    monkeypatch.setattr(settings, "openai_api_key", "sk-test")
+    monkeypatch.setattr(settings, "openai_strict_schema", True)
+    import app.services.generator_backends as gb
+
+    monkeypatch.setattr(gb, "_RETRY_SLEEP_SEC", 0)
+    yield
+    clear_openai_schema_fallback_cache()
+
+
+def _fake_http_response(
+    status_code: int = 200,
+    *,
+    json_data: dict | None = None,
+    text: str = "",
+):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.text = text
+    resp.json.return_value = json_data if json_data is not None else {}
+
+    def _raise():
+        if status_code >= 400:
+            raise RuntimeError(f"HTTP {status_code}: {text}")
+
+    resp.raise_for_status.side_effect = _raise
+    return resp
+
+
+def test_normalize_system_messages_merges_system_and_drops_empty_turns():
+    merged = normalize_system_messages(
+        [
+            {"role": "system", "content": "Shared domain rules."},
+            {"role": "system", "content": "   "},
+            {"role": "user", "content": "   "},
+            {"role": "system", "content": "Task-specific contract."},
+            {"role": "user", "content": "My lower back hurts."},
+            {"role": "assistant", "content": ""},
+            {"role": "assistant", "content": "When did it start?"},
+            {"role": "user", "content": "Yesterday."},
+        ]
+    )
+    assert merged == [
+        {
+            "role": "system",
+            "content": "Shared domain rules.\n\nTask-specific contract.",
+        },
+        {"role": "user", "content": "My lower back hurts."},
+        {"role": "assistant", "content": "When did it start?"},
+        {"role": "user", "content": "Yesterday."},
+    ]
+
+    no_sys = normalize_system_messages(
+        [
+            {"role": "system", "content": "  "},
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "   "},
+        ]
+    )
+    assert no_sys == [{"role": "user", "content": "hello"}]
+
+
+def test_to_openai_strict_schema_enforces_recursive_strict_mode_and_lowercase_types():
+    vertex_style_schema = {
+        "type": "OBJECT",
+        "properties": {
+            "decision": {"type": "STRING", "enum": ["ask", "advise"]},
+            "meta": {
+                "type": "OBJECT",
+                "properties": {
+                    "confidence": {"type": ["NUMBER", "NULL"]},
+                },
+            },
+            "updates": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "factor": {"type": "STRING"},
+                        "state": {"type": "STRING"},
+                    },
+                },
+            },
+            "extra": {
+                "anyOf": [
+                    {
+                        "type": "OBJECT",
+                        "properties": {"note": {"type": "STRING"}},
+                    },
+                    {"type": "NULL"},
+                ]
+            },
+        },
+    }
+    strict = _to_openai_strict_schema(vertex_style_schema)
+
+    # Original input schema must not be mutated
+    assert vertex_style_schema["type"] == "OBJECT"
+    assert "additionalProperties" not in vertex_style_schema
+
+    assert strict["type"] == "object"
+    assert strict["additionalProperties"] is False
+    assert strict["required"] == ["decision", "meta", "updates", "extra"]
+
+    meta = strict["properties"]["meta"]
+    assert meta["type"] == "object"
+    assert meta["additionalProperties"] is False
+    assert meta["required"] == ["confidence"]
+    assert meta["properties"]["confidence"]["type"] == ["number", "null"]
+
+    item = strict["properties"]["updates"]["items"]
+    assert strict["properties"]["updates"]["type"] == "array"
+    assert item["type"] == "object"
+    assert item["additionalProperties"] is False
+    assert item["required"] == ["factor", "state"]
+
+    branch = strict["properties"]["extra"]["anyOf"][0]
+    assert branch["type"] == "object"
+    assert branch["additionalProperties"] is False
+    assert branch["required"] == ["note"]
+    assert strict["properties"]["extra"]["anyOf"][1]["type"] == "null"
+
+
+def test_generate_openai_compat_merges_system_and_sends_strict_json_schema(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    sent_payloads: list[dict] = []
+
+    def fake_post(url, *, headers, json, timeout):
+        sent_payloads.append({"url": url, "headers": headers, "json": json})
+        return _fake_http_response(
+            200,
+            json_data={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"decision": "ask", "items": []}'},
+                    }
+                ]
+            },
+        )
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "decision": {"type": "STRING"},
+            "items": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {"name": {"type": "STRING"}},
+                },
+            },
+        },
+    }
+    out = generate_openai_compat(
+        [
+            {"role": "system", "content": "System A."},
+            {"role": "system", "content": "System B."},
+            {"role": "user", "content": "   "},
+            {"role": "user", "content": "Back pain."},
+        ],
+        max_new_tokens=128,
+        temperature=0.1,
+        response_mime_type="application/json",
+        response_schema=schema,
+        schema_name="triage_decision",
+    )
+    assert out == '{"decision": "ask", "items": []}'
+    assert len(sent_payloads) == 1
+    body = sent_payloads[0]["json"]
+    assert body["messages"] == [
+        {"role": "system", "content": "System A.\n\nSystem B."},
+        {"role": "user", "content": "Back pain."},
+    ]
+    rf = body["response_format"]
+    assert rf["type"] == "json_schema"
+    assert rf["json_schema"]["name"] == "triage_decision"
+    assert rf["json_schema"]["strict"] is True
+    strict_schema = rf["json_schema"]["schema"]
+    assert strict_schema["type"] == "object"
+    assert strict_schema["additionalProperties"] is False
+    assert strict_schema["required"] == ["decision", "items"]
+    nested_item = strict_schema["properties"]["items"]["items"]
+    assert nested_item["type"] == "object"
+    assert nested_item["additionalProperties"] is False
+    assert nested_item["required"] == ["name"]
+
+
+def test_generate_from_messages_routes_openai_compat_with_schema(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    captured: dict = {}
+
+    def fake_openai(messages, **kwargs):
+        captured["messages"] = messages
+        captured["kwargs"] = kwargs
+        return '{"ok": true}'
+
+    monkeypatch.setattr(
+        "app.services.generator_backends.generate_openai_compat", fake_openai
+    )
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+    out = generate_from_messages(
+        [
+            {"role": "system", "content": "Caller task."},
+            {"role": "user", "content": "hello"},
+        ],
+        max_new_tokens=96,
+        temperature=0.15,
+        response_mime_type="application/json",
+        response_schema=schema,
+    )
+    assert out == '{"ok": true}'
+    assert captured["kwargs"]["response_mime_type"] == "application/json"
+    assert captured["kwargs"]["response_schema"] is schema
+    # Shared system instruction was prepended ahead of caller system turn
+    assert captured["messages"][0]["role"] == "system"
+    assert captured["messages"][1] == {"role": "system", "content": "Caller task."}
+
+
+def test_generate_openai_compat_schema_fallback_caches_and_drops_response_format(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    sent_rfs: list[object] = []
+    responses: list[object] = [
+        # Call 1 attempt 1: strict json_schema rejected with 400
+        _fake_http_response(
+            400,
+            text='{"error": "response_format json_schema strict is not supported"}',
+        ),
+        # Call 1 attempt 2: json_object succeeds
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": '{"ok": 1}'}}
+                ]
+            },
+        ),
+        # Call 2: cache hits -> immediately sends json_object and succeeds
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": '{"ok": 2}'}}
+                ]
+            },
+        ),
+    ]
+
+    def fake_post(url, *, headers, json, timeout):
+        sent_rfs.append(json.get("response_format"))
+        return responses.pop(0)
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    schema = {"type": "object", "properties": {"ok": {"type": "integer"}}}
+
+    out1 = generate_openai_compat(
+        [{"role": "user", "content": "first"}],
+        max_new_tokens=64,
+        response_mime_type="application/json",
+        response_schema=schema,
+    )
+    assert out1 == '{"ok": 1}'
+
+    out2 = generate_openai_compat(
+        [{"role": "user", "content": "second"}],
+        max_new_tokens=64,
+        response_mime_type="application/json",
+        response_schema=schema,
+    )
+    assert out2 == '{"ok": 2}'
+    assert [rf["type"] if isinstance(rf, dict) else rf for rf in sent_rfs] == [
+        "json_schema",
+        "json_object",
+        "json_object",
+    ]
+
+    # Fresh cache: 422 on json_schema -> 422 on json_object -> drops response_format
+    clear_openai_schema_fallback_cache()
+    sent_rfs.clear()
+    responses.extend(
+        [
+            _fake_http_response(
+                422,
+                text="additionalProperties in json_schema is unsupported",
+            ),
+            _fake_http_response(
+                422,
+                text="response_format is not supported for this model",
+            ),
+            _fake_http_response(
+                200,
+                json_data={
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": '{"ok": 3}'}}
+                    ]
+                },
+            ),
+        ]
+    )
+    out3 = generate_openai_compat(
+        [{"role": "user", "content": "third"}],
+        max_new_tokens=64,
+        response_mime_type="application/json",
+        response_schema=schema,
+    )
+    assert out3 == '{"ok": 3}'
+    assert [rf["type"] if isinstance(rf, dict) else rf for rf in sent_rfs] == [
+        "json_schema",
+        "json_object",
+        None,
+    ]
+
+
+def test_generate_openai_compat_respects_strict_schema_disabled(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "openai_strict_schema", False)
+    seen_payloads: list[dict] = []
+
+    def fake_post(url, *, headers, json, timeout):
+        seen_payloads.append(json)
+        return _fake_http_response(
+            200,
+            json_data={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": '{"ok": true}'}}
+                ]
+            },
+        )
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    out = generate_openai_compat(
+        [{"role": "user", "content": "hi"}],
+        max_new_tokens=64,
+        response_mime_type="application/json",
+        response_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
+    )
+    assert out == '{"ok": true}'
+    assert seen_payloads[0]["response_format"] == {"type": "json_object"}
+
+
+def test_generate_openai_compat_bumps_max_tokens_on_length_empty_and_truncated_json(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    assert bumped_output_tokens(64) == 128
+    assert bumped_output_tokens(6000) == 8192
+    assert bumped_output_tokens(8192) is None
+
+    import httpx
+
+    # Case 1: finish_reason="length" with empty content -> bumps max_tokens once
+    seen_budgets: list[int] = []
+    empty_seq = [
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [{"finish_reason": "length", "message": {"content": ""}}]
+            },
+        ),
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": "Full reply."}}
+                ]
+            },
+        ),
+    ]
+
+    def fake_post_empty(url, *, headers, json, timeout):
+        seen_budgets.append(json["max_tokens"])
+        return empty_seq.pop(0)
+
+    monkeypatch.setattr(httpx, "post", fake_post_empty)
+    out_empty = generate_openai_compat(
+        [{"role": "user", "content": "hi"}],
+        max_new_tokens=64,
+    )
+    assert out_empty == "Full reply."
+    assert seen_budgets == [64, 128]
+
+    # Case 2: finish_reason="length" with truncated JSON -> bumps max_tokens once
+    seen_budgets.clear()
+    trunc_seq = [
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": '{"decision": "ask'},
+                    }
+                ]
+            },
+        ),
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"decision": "ask"}'},
+                    }
+                ]
+            },
+        ),
+    ]
+
+    def fake_post_trunc(url, *, headers, json, timeout):
+        seen_budgets.append(json["max_tokens"])
+        return trunc_seq.pop(0)
+
+    monkeypatch.setattr(httpx, "post", fake_post_trunc)
+    out_trunc = generate_openai_compat(
+        [{"role": "user", "content": "hi"}],
+        max_new_tokens=64,
+        response_mime_type="application/json",
+    )
+    assert out_trunc == '{"decision": "ask"}'
+    assert seen_budgets == [64, 128]
+
+
+def test_generate_local_messages_normalizes_system_turns_and_bumps_max_new_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import torch
+    import app.services.generator as gen_mod
+
+    class _FakeInputs(dict):
+        def to(self, _device):
+            return self
+
+    class _FakeTokenizer:
+        eos_token_id = 2
+
+        def __init__(self, decode_outputs: list[str]):
+            self.applied_messages: list[list[dict[str, str]]] = []
+            self._decode_outputs = list(decode_outputs)
+
+        def apply_chat_template(
+            self, messages, *, tokenize=False, add_generation_prompt=True
+        ):
+            self.applied_messages.append(messages)
+            return "PROMPT"
+
+        def __call__(self, prompt, return_tensors="pt"):
+            return _FakeInputs(input_ids=torch.tensor([[10, 11, 12]]))
+
+        def decode(self, tokens, skip_special_tokens=True):
+            return self._decode_outputs.pop(0)
+
+    class _FakeModel:
+        device = "cpu"
+
+        def __init__(self, generated_token_seqs: list[list[int]]):
+            self.seen_max_new_tokens: list[int] = []
+            self._seqs = list(generated_token_seqs)
+
+        def generate(self, **kwargs):
+            self.seen_max_new_tokens.append(kwargs["max_new_tokens"])
+            prompt_ids = kwargs["input_ids"][0].tolist()
+            gen_ids = self._seqs.pop(0)
+            return torch.tensor([prompt_ids + gen_ids])
+
+    monkeypatch.setattr(gen_mod, "_ensure_generator", lambda _d: True)
+
+    # Case 1: Multiple system turns normalized + truncated JSON hitting limit bumps once (4 -> 8)
+    tok_json = _FakeTokenizer(['{"decision": "as', '{"decision": "ask"}'])
+    mdl_json = _FakeModel(
+        [
+            [20, 21, 22, 23],  # length == 4, last != eos(2) -> hit_limit
+            [20, 21, 22, 2],  # ends with eos(2) -> complete
+        ]
+    )
+    monkeypatch.setattr(gen_mod, "_tok_gen", tok_json)
+    monkeypatch.setattr(gen_mod, "_mdl_gen", mdl_json)
+
+    out_json = _generate_local_messages(
+        [
+            {"role": "system", "content": "Shared instruction."},
+            {"role": "system", "content": "Step 2 contract."},
+            {"role": "user", "content": "   "},
+            {"role": "user", "content": "My back hurts."},
+        ],
+        max_new_tokens=4,
+        temperature=0.2,
+        response_mime_type="application/json",
+    )
+    assert out_json == '{"decision": "ask"}'
+    assert tok_json.applied_messages == [
+        [
+            {
+                "role": "system",
+                "content": "Shared instruction.\n\nStep 2 contract.",
+            },
+            {"role": "user", "content": "My back hurts."},
+        ]
+    ]
+    assert mdl_json.seen_max_new_tokens == [4, 8]
+
+    # Case 2: Empty decoded output hitting token limit bumps once (4 -> 8)
+    tok_empty = _FakeTokenizer(["", "Complete reply."])
+    mdl_empty = _FakeModel(
+        [
+            [30, 31, 32, 33],  # length == 4, last != eos(2), decoded == ""
+            [30, 31, 2],  # complete
+        ]
+    )
+    monkeypatch.setattr(gen_mod, "_tok_gen", tok_empty)
+    monkeypatch.setattr(gen_mod, "_mdl_gen", mdl_empty)
+
+    out_empty = _generate_local_messages(
+        [{"role": "user", "content": "Hello"}],
+        max_new_tokens=4,
+        temperature=0.2,
+    )
+    assert out_empty == "Complete reply."
+    assert mdl_empty.seen_max_new_tokens == [4, 8]
+
+    # Case 3: Non-JSON output hitting token limit is returned without retrying
+    tok_plain = _FakeTokenizer(["Partial plain prose"])
+    mdl_plain = _FakeModel([[40, 41, 42, 43]])
+    monkeypatch.setattr(gen_mod, "_tok_gen", tok_plain)
+    monkeypatch.setattr(gen_mod, "_mdl_gen", mdl_plain)
+
+    out_plain = _generate_local_messages(
+        [{"role": "user", "content": "Hello"}],
+        max_new_tokens=4,
+        temperature=0.2,
+        response_mime_type=None,
+    )
+    assert out_plain == "Partial plain prose"
+    assert mdl_plain.seen_max_new_tokens == [4]
+

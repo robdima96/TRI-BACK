@@ -1,10 +1,9 @@
 """Clause-bounded, span-scoped polarity resolution (``affirmed`` | ``denied`` | ``unknown``).
 
-Shared across :mod:`app.services.encoder`, :mod:`app.services.policy`,
-:mod:`app.services.rag.factor_matcher`, :mod:`app.orchestrator.factor_answers`,
-and :mod:`app.services.agentic_graph_rag.route_chart`.
+Shared across :mod:`app.services.policy`, :mod:`app.orchestrator.dormant`,
+and :mod:`app.services.amie_kg.analyzer`.
 
-Negation and uncertainty cues are inspected within an 8-token window *before* a
+Negation and uncertainty cues are inspected within a 14-token window *before* a
 candidate span, bounded on the left by punctuation or contrastive conjunctions
 (``but``, ``however``, ``although`` — intentionally *not* coordinating ``and`` / ``or``).
 Thus ``"no bladder or bowel problems"`` denies both findings, whereas
@@ -22,7 +21,6 @@ FactorPolarity = Literal["affirmed", "denied", "unknown"]
 FACTOR_STATE_UNKNOWN = "unknown"
 FACTOR_STATE_AFFIRMED = "affirmed"
 FACTOR_STATE_DENIED = "denied"
-ASKED_FACTOR_NOT_ANSWERED = "not_answered"
 
 # Contrastive / sentence boundaries — not coordinating "and"/"or", so
 # "no bladder or bowel problems" still sees the leading "no".
@@ -62,11 +60,15 @@ _NEGATION_RE = re.compile(
 )
 
 _LEADING_NEG_RE = re.compile(
-    r"^\s*(?:no|not|never|none|denies|denied|without|nothing\s+like)\b",
+    r"^\s*(?:no|not|never|none|neither|nor|denies|denied|denying|without|nothing\s+like|"
+    r"haven'?t(?:\s+had)?|hasn'?t(?:\s+had)?|"
+    r"have\s+not(?:\s+had)?|has\s+not(?:\s+had)?|"
+    r"don'?t|doesn'?t|didn'?t|"
+    r"do\s+not|does\s+not|did\s+not)\b",
     re.IGNORECASE,
 )
 
-_WINDOW_TOKENS = 8
+_WINDOW_TOKENS = 14
 
 
 def _clause_prefix(text: str, start: int) -> str:
@@ -186,7 +188,3 @@ def map_span_into_message(
             best_match = m
     idx = best_match.start()
     return msg, idx + start, idx + end
-
-
-def span_has_negation(text: str, start: int, end: int) -> bool:
-    return polarity_for_span(text, start, end) == FACTOR_STATE_DENIED

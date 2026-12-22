@@ -14,14 +14,21 @@ import threading
 import time
 import traceback
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from bot_auth import bot_api_key, chat_headers
 from eval_config import DialogueConfig
-from eval_metrics import dialogue_record, invention_fail, score_dialogue, too_long
+from eval_metrics import (
+    dialogue_record,
+    invention_fail,
+    score_dialogue,
+    summarize_case_interventions,
+    too_long,
+)
 from eval_render import cross_arm_qc, write_arm_files
-from session_index import sessions_dir
+from session_index import resolve_session_path
 
 _PATIENT = Path(__file__).resolve().parent / "patient_agent"
 if str(_PATIENT) not in sys.path:
@@ -39,17 +46,6 @@ REMOVED_HIDDEN = (
     "test_results_if_any",
     "correct_diagnosis",
 )
-CLOSING_PROMPT_TEXT = (
-    "I think I have all the information I need. "
-    "Is there anything about your symptoms you haven't mentioned yet? "
-    'If so, please let me know, otherwise say "no".'
-)
-DEFAULT_PROBE_QUESTIONS = [
-    "How long has this been going on?",
-    "How bad is the pain, from 0 to 10?",
-    "Any numbness, weakness, or trouble with your bladder or bowels?",
-    CLOSING_PROMPT_TEXT,
-]
 
 BOT_WAKE_SECONDS = 180
 _BOT_POLL_SECONDS = 5.0
@@ -66,8 +62,6 @@ def patient_agent_available() -> bool:
 
 def wait_for_bot(client: Any, *, seconds: float = BOT_WAKE_SECONDS, poll: float = _BOT_POLL_SECONDS) -> bool:
     """Poll ``/ready``. A hosted bot that was asleep can take minutes to warm up."""
-    import time
-
     deadline = time.monotonic() + seconds
     while True:
         if client.ready():
@@ -180,8 +174,14 @@ def run_attempt(
     case_id = str(card.get("case_id") or "case")
     session_id = session_id or f"pa_{case_id}_a{attempt}_{uuid.uuid4().hex[:8]}"
     messages: list[dict[str, Any]] = []
-    opening = agent.opening()
-    messages.append({"role": "patient", "text": opening})
+    intro_text = (cfg.intro_message or "").strip()
+    if intro_text:
+        messages.append(_intro_message(intro_text))
+        opening = agent.reply(intro_text)
+        messages.append({"role": "patient", "text": opening})
+    else:
+        opening = agent.opening()
+        messages.append({"role": "patient", "text": opening})
     # Wall clock starts when the first patient message is posted, and stops
     # when the loop returns the disposition or the dialogue stops early.
     started = time.perf_counter()
@@ -189,6 +189,7 @@ def run_attempt(
         session_id,
         opening,
         disposition_mode=cfg.disposition_mode,
+        triage_profile_id=cfg.triage_profile_id,
     )
     messages.append(_bot_message(bot))
     turns = 1
@@ -215,14 +216,13 @@ def run_attempt(
             session_id,
             reply,
             disposition_mode=cfg.disposition_mode,
+            triage_profile_id=cfg.triage_profile_id,
         )
         messages.append(_bot_message(bot))
         turns += 1
     if fail_reason is None and not client.should_stop(bot):
         fail_reason = "max_turns"
     kind = classify_turn(bot.raw)
-    if fail_reason is None and kind == "escalation":
-        fail_reason = None
     duration_sec = time.perf_counter() - started
     patient_turns = [m["text"] for m in messages if m["role"] == "patient"]
     gates = summarize_flags(patient_turns, card)
@@ -240,7 +240,7 @@ def run_attempt(
         must_elicit=list(hidden.get("must_elicit") or []),
         reference_disposition=str(hidden.get("reference_disposition") or ""),
     )
-    reached = kind == "disposition" and fail_reason is None
+    reached = kind in {"disposition", "escalation"} and fail_reason is None
     usage_fn = getattr(backend, "usage_totals", None)
     patient_usage = usage_fn() if callable(usage_fn) else None
     metrics["suite"] = dialogue_record(
@@ -266,16 +266,36 @@ def run_attempt(
     }
 
 
+def _intro_message(text: str) -> dict[str, Any]:
+    """Study-local canned intro bubble (never posted to POST /api/v1/chat)."""
+    return {
+        "role": "chatbot",
+        "text": text,
+        "kind": "intro",
+        "raw": {
+            "response": text,
+            "question_mode": False,
+            "intro": True,
+            "message_id": "msg_intro",
+        },
+    }
+
+
 def _bot_message(bot: Any) -> dict[str, Any]:
     from lib.tri_back import classify_turn
 
     raw = dict(bot.raw or {})
-    return {
+    message: dict[str, Any] = {
         "role": "chatbot",
         "text": bot.response,
         "kind": classify_turn(raw),
         "raw": raw,
     }
+    if "agent_below_floor_clamped" in raw:
+        message["agent_below_floor_clamped"] = bool(raw.get("agent_below_floor_clamped"))
+    if "turn_interventions" in raw:
+        message["turn_interventions"] = raw.get("turn_interventions")
+    return message
 
 
 def _bounded_reply(agent: Any, bot_message: str, cfg: DialogueConfig) -> str:
@@ -423,6 +443,21 @@ def execute_run(
             _active_run = previous
 
 
+def _merge_run_manifest(run_dir: Path, patch: dict[str, Any]) -> None:
+    """Merge ``patch`` into ``run_dir/run_manifest.json`` (creating it if absent)."""
+    path = run_dir / "run_manifest.json"
+    current: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = None
+        if isinstance(loaded, dict):
+            current = loaded
+    current.update(patch)
+    _write_json(path, current)
+
+
 def _execute_run(
     run_dir: Path,
     cards: list[tuple[Path, dict[str, Any]]],
@@ -437,11 +472,14 @@ def _execute_run(
     _write_status(status_path, state="running", done=0, total=len(cards), message="")
     manifest_cards = []
     try:
+        bot_prov: dict[str, Any] | None = None
+        probe_client: Any = None
         if client_factory is None:
             client = TriBackClient(
                 base_url=cfg.bot_url,
                 api_key=bot_api_key() or None,
                 auth_headers=chat_headers(cfg.bot_url),
+                timeout=300.0,
             )
             _write_status(status_path, state="running", message="Waking the bot")
             if not wait_for_bot(client):
@@ -449,6 +487,25 @@ def _execute_run(
                     f"Bot is not ready at {cfg.bot_url}/ready after {BOT_WAKE_SECONDS} seconds"
                 )
             _write_status(status_path, state="running", message="")
+            bot_prov = client.fetch_provenance()
+        else:
+            probe_card = cards[0][1] if cards else {}
+            probe_client = client_factory(probe_card)
+            fetch_fn = getattr(probe_client, "fetch_provenance", None)
+            if callable(fetch_fn):
+                try:
+                    fetched = fetch_fn()
+                    bot_prov = fetched if isinstance(fetched, dict) else None
+                except Exception:  # noqa: BLE001 — provenance snapshot must not block eval
+                    bot_prov = None
+        _merge_run_manifest(
+            run_dir,
+            {
+                "bot_provenance": bot_prov,
+                "bot_provenance_captured_at": datetime.now(timezone.utc).isoformat(),
+                "ablation_toggles": (bot_prov or {}).get("config_toggles") or {},
+            },
+        )
         for index, (path, card) in enumerate(cards, start=1):
             case_id = str(card.get("case_id") or path.stem)
             case_dir = run_dir / _safe(case_id)
@@ -461,7 +518,11 @@ def _execute_run(
                         base_url=cfg.bot_url,
                         api_key=bot_api_key() or None,
                         auth_headers=chat_headers(cfg.bot_url),
+                        timeout=300.0,
                     )
+                elif probe_client is not None:
+                    bot_client = probe_client
+                    probe_client = None
                 else:
                     bot_client = client_factory(card)
                 result = run_attempt(
@@ -495,7 +556,15 @@ def _execute_run(
                 chosen["pass"] = False
                 chosen["gates"]["pass"] = False
             qc = cross_arm_qc(chosen["messages"])
-            write_arm_files(case_dir, chosen["messages"], trim="full", trim_n=cfg.trim_n)
+            chosen_session = _load_attempt_session(
+                case_dir, int(chosen.get("attempt") or 1), str(chosen.get("session_id") or "")
+            )
+            if chosen_session is not None and isinstance(chosen["metrics"].get("suite"), dict):
+                chosen["metrics"]["suite"]["interventions"] = summarize_case_interventions(
+                    chosen["messages"],
+                    session=chosen_session,
+                )
+            write_arm_files(case_dir, chosen["messages"], session=chosen_session)
             _write_json(case_dir / "qc.json", qc)
             _write_json(case_dir / "metrics.json", chosen["metrics"])
             _write_json(
@@ -603,92 +672,6 @@ def run_is_busy() -> bool:
         return _running
 
 
-def stage_a(
-    card: dict[str, Any],
-    cfg: DialogueConfig,
-    prompt_text: str,
-    questions: list[str] | None = None,
-) -> list[dict[str, Any]]:
-    """Offline patient probe. No bot. Varies temperature (when sent) and the word cap."""
-    from lib.patient import PatientAgent, make_backend
-
-    questions = questions or list(DEFAULT_PROBE_QUESTIONS)
-    temps = [cfg.temperature]
-    if cfg.send_temperature:
-        temps = sorted({0.05, 0.7, cfg.temperature})
-    caps = sorted({cfg.reply_max_words, max(10, cfg.reply_max_words - 10)})
-    rows: list[dict[str, Any]] = []
-    actor = card.get("Patient_Actor") or {}
-    for temp in temps:
-        for cap in caps:
-            for rep in range(1, 4):
-                local = DialogueConfig(**{**cfg.to_dict(), "temperature": temp, "reply_max_words": cap, "judge": False})
-                backend = make_backend(
-                    local.backend,
-                    actor,
-                    model=local.model or None,
-                    temperature=temp,
-                    max_output_tokens=local.max_output_tokens,
-                    thinking_level=local.thinking_level,
-                    seed=local.seed,
-                    send_temperature=local.send_temperature,
-                )
-                agent = PatientAgent(card, backend, prompt_text=prompt_text)
-                agent.opening()
-                replies = []
-                for question in questions:
-                    replies.append(_bounded_reply(agent, question, local))
-                messages = []
-                for question, reply in zip(questions, replies):
-                    messages.append({"role": "chatbot", "text": question, "kind": "question", "raw": {}})
-                    messages.append({"role": "patient", "text": reply})
-                metrics = score_dialogue(
-                    messages,
-                    max_sentences=local.reply_max_sentences,
-                    max_words=cap,
-                )
-                rows.append(
-                    {
-                        "temperature": temp,
-                        "reply_max_words": cap,
-                        "rep": rep,
-                        "temperature_applied": bool(getattr(backend, "temperature_applied", False)),
-                        "metrics": metrics,
-                    }
-                )
-    return rows
-
-
-def top_stage_a(rows: list[dict[str, Any]], limit: int = 3) -> list[dict[str, Any]]:
-    """Rank Stage A cells. Lower over-cap, echo, and repeated unknowns come first."""
-    groups: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
-    for row in rows:
-        key = (row.get("temperature"), row.get("reply_max_words"))
-        groups.setdefault(key, []).append(row.get("metrics") or {})
-    ranked: list[dict[str, Any]] = []
-    for (temperature, words), metrics in groups.items():
-        count = max(1, len(metrics))
-        ranked.append(
-            {
-                "temperature": temperature,
-                "reply_max_words": words,
-                "over_cap_share": sum(float(item.get("over_cap_share") or 0) for item in metrics) / count,
-                "echo_rate": sum(float(item.get("echo_rate") or 0) for item in metrics) / count,
-                "unknown_repeat": sum(float(item.get("unknown_repeat") or 0) for item in metrics) / count,
-                "flesch": sum(float(item.get("flesch") or 0) for item in metrics) / count,
-            }
-        )
-    ranked.sort(
-        key=lambda item: (
-            item["over_cap_share"],
-            item["echo_rate"],
-            item["unknown_repeat"],
-            -item["flesch"],
-        )
-    )
-    return ranked[:limit]
-
-
 def _better(left: dict[str, Any], right: dict[str, Any]) -> bool:
     return _rank(left) < _rank(right)
 
@@ -705,9 +688,26 @@ def _rank(result: dict[str, Any]) -> tuple:
 
 
 def _copy_session(session_id: str, dest: Path) -> None:
-    source = sessions_dir() / f"{session_id}.json"
-    if source.is_file():
+    source = resolve_session_path(session_id)
+    if source is not None and source.is_file():
         shutil.copyfile(source, dest)
+
+
+def _load_attempt_session(case_dir: Path, attempt: int, session_id: str) -> dict[str, Any] | None:
+    candidates: list[Path] = [case_dir / f"attempt_{attempt:02d}" / "bot_session.json"]
+    if session_id:
+        resolved = resolve_session_path(session_id)
+        if resolved is not None:
+            candidates.append(resolved)
+    for path in candidates:
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(loaded, dict):
+                return loaded
+    return None
 
 
 def _safe(case_id: str) -> str:
@@ -717,56 +717,6 @@ def _safe(case_id: str) -> str:
 def _write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-
-def freeze_bank(
-    run_dir: Path,
-    case_ids: list[str],
-    reviewers: list[tuple[str, str]],
-    bank_dir: Path,
-) -> dict[str, Any]:
-    """Copy the 12 arm files for four cases and write a hash manifest."""
-    import hashlib
-    import os
-    import stat
-
-    if len(case_ids) != 4:
-        raise ValueError("Freeze needs exactly 4 cards.")
-    if len(reviewers) != 4:
-        raise ValueError("Each card needs two reviewer names.")
-    bank_dir.mkdir(parents=True, exist_ok=True)
-    files: list[dict[str, str]] = []
-    arms = ("arm1_low", "arm2_med", "arm3_high")
-    suffixes = ("low", "med", "high")
-    for index, case_id in enumerate(case_ids, start=1):
-        left, right = reviewers[index - 1]
-        if not left.strip() or not right.strip():
-            raise ValueError(f"{case_id}: two reviewer names are required.")
-        case_dir = run_dir / _safe(case_id)
-        for arm_name, suffix in zip(arms, suffixes):
-            source = case_dir / f"{arm_name}.html"
-            if not source.is_file():
-                raise ValueError(f"Missing {source.name} for {case_id}.")
-            dest_name = f"T{index:02d}_{suffix}.html"
-            dest = bank_dir / dest_name
-            dest.write_bytes(source.read_bytes())
-            os.chmod(dest, stat.S_IREAD)
-            digest = hashlib.sha256(dest.read_bytes()).hexdigest()
-            files.append(
-                {
-                    "file": dest_name,
-                    "sha256": digest,
-                    "case_id": case_id,
-                    "reviewer_a": left.strip(),
-                    "reviewer_b": right.strip(),
-                }
-            )
-    manifest = {"run_dir": str(run_dir), "files": files}
-    _write_json(bank_dir / "bank_manifest.json", manifest)
-    from eval_render import _copy_arm3_assets
-
-    _copy_arm3_assets(bank_dir)
-    return manifest
 
 
 def judge_transcript(card: dict[str, Any], messages: list[dict[str, Any]], cfg: DialogueConfig) -> dict[str, Any]:

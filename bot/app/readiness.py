@@ -1,15 +1,88 @@
-"""Aggregated dependency checks for ``GET /ready``."""
+"""Aggregated dependency checks for ``GET /ready`` and provenance for ``GET /meta``."""
 
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
 from pathlib import Path
 import sqlite3
+from typing import Any
 
 from app.config import settings
 from app.orchestrator.checkpointing import get_checkpointer
-from app.services.encoder import encoder_is_available, encoder_status_detail
 from app.services.generator import generator_model_configured, generator_status_detail
+
+# mtime/size cache: (resolved_path_str, mtime_ns, size) -> sha256 hex digest
+_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _file_sha256(path: Path | None) -> dict[str, Any]:
+    """Return ``{file, sha256, exists}`` without exposing host filesystem paths.
+
+    Cached by ``(resolved_path, mtime_ns, size)`` so live edits immediately
+    refresh the digest.
+    """
+    if path is None:
+        return {"file": None, "sha256": None, "exists": False}
+    name = path.name or None
+    try:
+        resolved = path.resolve()
+        if not resolved.is_file():
+            return {"file": name, "sha256": None, "exists": False}
+        st = resolved.stat()
+        key = (str(resolved), st.st_mtime_ns, st.st_size)
+        digest = _FILE_SHA256_CACHE.get(key)
+        if digest is None:
+            digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            _FILE_SHA256_CACHE[key] = digest
+        return {"file": resolved.name, "sha256": digest, "exists": True}
+    except OSError:
+        return {"file": name, "sha256": None, "exists": False}
+
+
+def bot_provenance_payload() -> dict[str, Any]:
+    """Return reproducible provenance metadata for the active bot configuration."""
+    from app.domains import get_domain_pack
+
+    pack = get_domain_pack()
+    graph_version = (pack.graph_version or "").strip() or (
+        pack.graph_csv.stem if pack.graph_csv and pack.graph_csv.name else ""
+    )
+    return {
+        "app_version": str(settings.app_version),
+        "domain_pack_id": str(pack.id),
+        "graph_version": graph_version,
+        "generator_backend": str(settings.generator_backend or ""),
+        "generator_model": str(settings.generator_model or ""),
+        "prompts": {
+            "system_instruction": _file_sha256(pack.system_instruction_path),
+            "step1_prompt_addendum": _file_sha256(pack.step1_prompt_addendum_path),
+            "step2_framework": _file_sha256(pack.step2_framework_path),
+            "step2_guidance": _file_sha256(pack.step2_guidance_path),
+        },
+        "knowledge_graph": {
+            "graph_csv": _file_sha256(pack.graph_csv),
+            "graph_factors": _file_sha256(pack.graph_factors),
+            "graph_inventory": _file_sha256(pack.graph_inventory),
+        },
+        "config_toggles": {
+            "disposition_mode": str(settings.disposition_mode),
+            "max_questions": int(settings.max_questions),
+            "bundle_red_flag_neighbourhoods": bool(
+                settings.bundle_red_flag_neighbourhoods
+            ),
+            "rag_load": bool(settings.rag_load),
+            "graphrag_load": bool(settings.graphrag_load),
+            "local_encoders_load": bool(settings.local_encoders_load),
+            "route_max_repair_calls": int(settings.route_max_repair_calls),
+            "route_max_reply_chars": int(settings.route_max_reply_chars),
+            "thinking_level": str(settings.thinking_level),
+            "openai_strict_schema": bool(settings.openai_strict_schema),
+            "triage_floor_clamp": bool(settings.triage_floor_clamp),
+            "closing_prompt": bool(settings.closing_prompt),
+            "kg_board_sort": str(settings.kg_board_sort),
+        },
+    }
 
 
 def probe_rag() -> tuple[bool, str]:
@@ -53,29 +126,57 @@ def probe_generator() -> tuple[bool, str]:
 
 
 def probe_encoder() -> tuple[bool, str]:
-    detail = encoder_status_detail()
-    if encoder_is_available():
-        return True, detail
-    return False, detail
+    """Probe optional local encoder models when ``TRI_BACK_LOCAL_ENCODERS=1``."""
+    if not settings.local_encoders_load:
+        return True, "skipped (TRI_BACK_LOCAL_ENCODERS=0)"
+
+    all_ok = True
+    parts: list[str] = []
+
+    from app.services.gliner_ner import gliner_configured, gliner_model_dir
+    from app.services.utterance_spans import (
+        query_classifier_configured,
+        sat_splitter_configured,
+    )
+
+    if gliner_configured():
+        parts.append("gliner=ok")
+    else:
+        all_ok = False
+        parts.append(f"gliner=missing ({gliner_model_dir()})")
+
+    if sat_splitter_configured():
+        parts.append("sat_splitter=ok")
+    else:
+        all_ok = False
+        parts.append(f"sat_splitter=missing ({settings.sat_splitter_dir})")
+
+    if query_classifier_configured():
+        parts.append("query_classifier=ok")
+    else:
+        all_ok = False
+        parts.append(f"query_classifier=missing ({settings.query_classifier_dir})")
+
+    return all_ok, "; ".join(parts)
 
 
 def probe_graph() -> tuple[bool, str]:
-    """Load the active triage pack (edges, factors, inventory) and its client."""
+    """Load the active domain pack (edges, factors, inventory) and its client."""
     if not settings.graphrag_load:
         return True, "skipped (TRI_BACK_GRAPH_RAG=0)"
     try:
-        from app.triage_profiles import (
-            get_triage_profile,
-            graph_client_for_profile,
-            load_ontology_for_profile,
+        from app.domains import (
+            get_domain_pack,
+            graph_client_for_pack,
+            load_ontology_for_pack,
         )
 
-        profile = get_triage_profile()
-        ontology = load_ontology_for_profile(profile)
-        graph_client_for_profile(profile)
+        pack = get_domain_pack()
+        ontology = load_ontology_for_pack(pack)
+        graph_client_for_pack(pack)
         return (
             True,
-            f"ok ({profile.id}: {len(ontology.conditions)} conditions, "
+            f"ok ({pack.id}: {len(ontology.conditions)} conditions, "
             f"{len(ontology.all_factors)} factors)",
         )
     except Exception as e:
@@ -105,4 +206,5 @@ def readiness_payload() -> dict:
             "encoder": {"ok": enc_ok, "detail": _public_detail(enc_ok, enc_detail)},
             "graph": {"ok": graph_ok, "detail": _public_detail(graph_ok, graph_detail)},
         },
+        "provenance": bot_provenance_payload(),
     }

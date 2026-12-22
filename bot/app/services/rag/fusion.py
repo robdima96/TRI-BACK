@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from app.schemas import ChecklistItem, ChecklistItemDump, ChunkMatch
-from app.services.graphrag.schemas import FactorMatch, GraphTraversalTrace
-from app.services.rag.factor_matcher import (
+from app.services.amie_kg.kg_board import (
     affirmed_factor_names,
-    factor_matches_from_states,
-    gap_fill_factor_states,
-    match_checklist_to_factors,
+    build_factor_matches_from_state,
 )
+from app.services.graphrag.factor_utils import normalize_factor_states
+from app.services.graphrag.schemas import FactorMatch, GraphTraversalTrace
 
 
 @dataclass
@@ -46,54 +46,25 @@ class TraversalSeeds:
         return ids
 
 
-def _parse_checklist(
-    checklist: list[ChecklistItem] | list[ChecklistItemDump],
-) -> list[ChecklistItem]:
-    parsed: list[ChecklistItem] = []
-    for row in checklist:
-        if isinstance(row, ChecklistItem):
-            parsed.append(row)
-        else:
-            parsed.append(ChecklistItem.model_validate(row))
-    return parsed
-
-
-def build_traversal_seeds(
-    checklist: list[ChecklistItem] | list[ChecklistItemDump],
-    *,
-    chunk_matches: list[ChunkMatch] | None = None,
-    source_message: str | None = None,
-) -> TraversalSeeds:
-    """Offline / smoke path: checklist rematch. Session disposition uses
-    :func:`build_disposition_seeds` instead."""
-    factor_matches = match_checklist_to_factors(
-        _parse_checklist(checklist), source_message=source_message
-    )
-    return TraversalSeeds(
-        factor_matches=factor_matches,
-        chunk_matches=list(chunk_matches or []),
-    )
-
-
 def build_disposition_seeds(
     *,
-    factor_states: dict[str, str] | None,
-    checklist: list[ChecklistItem] | list[ChecklistItemDump] | None = None,
+    factor_states: Mapping[str, str] | None = None,
+    matched_factors: Sequence[str] | None = None,
+    checklist: Sequence[ChecklistItem | ChecklistItemDump] | None = None,
     chunk_matches: list[ChunkMatch] | None = None,
 ) -> tuple[TraversalSeeds, dict[str, str], list[FactorMatch]]:
-    """Session disposition: synth FactorMatch from interview polarities + chunks.
+    """Session disposition: build ``FactorMatch`` seeds directly from verified states + chunks.
 
-    Optional regex-only leftover rematch (no current-turn ``source_message``)
-    gap-fills names never written during intake.
+    Does not run regex rematching over historical checklist text.
     """
-    leftover = match_checklist_to_factors(
-        _parse_checklist(checklist or []),
-        source_message=None,
+    filled = normalize_factor_states(
+        factor_states,
+        matched_factors=matched_factors,
+        checklist=checklist,
     )
-    filled = gap_fill_factor_states(factor_states, leftover)
-    synth = factor_matches_from_states(filled)
+    synth = build_factor_matches_from_state(checklist or [], filled)
     seeds = TraversalSeeds(
         factor_matches=synth,
         chunk_matches=list(chunk_matches or []),
     )
-    return seeds, filled, leftover
+    return seeds, filled, list(synth)

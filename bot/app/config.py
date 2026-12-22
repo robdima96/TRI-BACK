@@ -1,7 +1,9 @@
 import os
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 try:
     from dotenv import load_dotenv
@@ -11,16 +13,11 @@ except ImportError:
     pass
 
 
-def env_candidates(name: str) -> tuple[str, ...]:
-    return (name,)
-
-
 def env_lookup(name: str) -> str | None:
-    """First non-empty value among ``env_candidates(name)``."""
-    for key in env_candidates(name):
-        raw = os.environ.get(key)
-        if raw is not None and raw.strip() != "":
-            return raw.strip()
+    """Return stripped non-empty environment value for ``name``, or ``None``."""
+    raw = os.environ.get(name)
+    if raw is not None and raw.strip() != "":
+        return raw.strip()
     return None
 
 
@@ -84,52 +81,53 @@ DEFAULT_VERTEX_LOCATION = "us"
 
 def _normalize_generator_backend(raw: str | None) -> str:
     value = (raw or DEFAULT_GENERATOR_BACKEND).strip().lower()
-    aliases = {
-        "mistral": "local",
-        "hf": "local",
-        "huggingface": "local",
-        "gemini": "vertex",
-        "google": "vertex",
-        "gcp": "vertex",
-    }
-    normalized = aliases.get(value, value)
-    if normalized not in ("local", "vertex"):
+    if value not in ("local", "vertex", "openai_compat"):
         raise ValueError(
             f"unsupported TRI_BACK_GENERATOR_BACKEND: {raw!r} "
-            "(supported: local, vertex)"
+            "(supported: local, vertex, openai_compat)"
         )
-    return normalized
+    return value
 
 
-DEFAULT_DISPOSITION_MODE = "deterministic"
-DEFAULT_GRAPH_INFERENCE = "heuristic"
+DEFAULT_DISPOSITION_MODE = "llm"
+DEFAULT_GRAPH_INFERENCE = "unranked"
+DEFAULT_THINKING_LEVEL = "MINIMAL"
+_VALID_THINKING_LEVELS: frozenset[str] = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
+DEFAULT_KG_BOARD_SORT = "heuristic"
+_VALID_KG_BOARD_SORTS: frozenset[str] = frozenset({"heuristic", "alphabetical"})
+
+
+def _normalize_thinking_level(raw: str | None) -> str:
+    """Normalize Vertex thinking level, falling back to ``DEFAULT_THINKING_LEVEL``."""
+    value = (raw or DEFAULT_THINKING_LEVEL).strip().upper()
+    if value not in _VALID_THINKING_LEVELS:
+        return DEFAULT_THINKING_LEVEL
+    return value
+
+
+def _normalize_kg_board_sort(raw: str | None) -> str:
+    """Normalize KG board sort mode, falling back to ``DEFAULT_KG_BOARD_SORT``."""
+    value = (raw or DEFAULT_KG_BOARD_SORT).strip().lower()
+    if value not in _VALID_KG_BOARD_SORTS:
+        return DEFAULT_KG_BOARD_SORT
+    return value
 
 
 def _normalize_disposition_mode(raw: str | None) -> str:
-    """Disposition reasoning mode inside ``route``: heuristic traversal or Bayesian route.
+    """Disposition reasoning mode: ``llm``, ``bayesian``, or ``free_llm``.
 
-    ``bayesian`` orders factor questions and builds the disposition brief.
-    It is not an alias of ``TRI_BACK_GRAPH_INFERENCE``.
+    ``bayesian`` supplies advisory condition posteriors, moving-answer drivers,
+    and optional factor-ranking hints to AMIE Step 2 and logs them on the brief
+    and trace (fail-closed until a model is configured). It is independent of
+    ``TRI_BACK_GRAPH_INFERENCE``.
     """
     value = (raw or DEFAULT_DISPOSITION_MODE).strip().lower()
-    aliases = {
-        "det": "deterministic",
-        "default": "deterministic",
-        "graph": "deterministic",
-        # Legacy archived sessions and eval configs stamped "agentic"; map cleanly to "deterministic".
-        "agentic": "deterministic",
-        "agent": "deterministic",
-        "agentic_graph_rag": "deterministic",
-        "bn": "bayesian",
-        "probabilistic": "bayesian",
-    }
-    normalized = aliases.get(value, value)
-    if normalized not in ("deterministic", "bayesian"):
+    if value not in ("llm", "bayesian", "free_llm"):
         raise ValueError(
             f"unsupported TRI_BACK_DISPOSITION_MODE: {raw!r} "
-            "(supported: deterministic, bayesian)"
+            "(supported: llm, bayesian, free_llm)"
         )
-    return normalized
+    return value
 
 
 def bind_disposition_mode(state: dict) -> str:
@@ -172,20 +170,91 @@ def bundle_red_flag_neighbourhoods_enabled(state: dict | None = None) -> bool:
     return bool(settings.bundle_red_flag_neighbourhoods)
 
 
+def default_ablation_toggles() -> dict[str, Any]:
+    """Return a fresh dict of the current settings-backed validation ablation toggles."""
+    return {
+        "triage_floor_clamp": bool(settings.triage_floor_clamp),
+        "closing_prompt": bool(settings.closing_prompt),
+        "kg_board_sort": _normalize_kg_board_sort(settings.kg_board_sort),
+    }
+
+
+def _normalize_ablation_toggles(raw: Any) -> dict[str, Any]:
+    """Normalize a partial/stored ablation toggles dict, filling missing keys from settings."""
+    out = default_ablation_toggles()
+    if not isinstance(raw, Mapping):
+        return out
+    if isinstance(raw.get("triage_floor_clamp"), bool):
+        out["triage_floor_clamp"] = raw["triage_floor_clamp"]
+    if isinstance(raw.get("closing_prompt"), bool):
+        out["closing_prompt"] = raw["closing_prompt"]
+    raw_sort = raw.get("kg_board_sort")
+    if isinstance(raw_sort, str) and raw_sort.strip():
+        out["kg_board_sort"] = _normalize_kg_board_sort(raw_sort)
+    return out
+
+
+def bind_ablation_toggles(state: dict) -> dict[str, Any]:
+    """Stamp ``ablation_toggles`` on the first turn; later turns keep it."""
+    existing = state.get("ablation_toggles")
+    if isinstance(existing, dict):
+        normalized = _normalize_ablation_toggles(existing)
+        state["ablation_toggles"] = normalized
+        return normalized
+    toggles = default_ablation_toggles()
+    state["ablation_toggles"] = toggles
+    return toggles
+
+
+def triage_floor_clamp_enabled(state: Mapping[str, Any] | None = None) -> bool:
+    """Resolve effective triage floor clamp toggle for ``state``."""
+    if isinstance(state, Mapping):
+        toggles = state.get("ablation_toggles")
+        if isinstance(toggles, Mapping) and isinstance(
+            toggles.get("triage_floor_clamp"), bool
+        ):
+            return toggles["triage_floor_clamp"]
+    return bool(settings.triage_floor_clamp)
+
+
+def closing_prompt_enabled(state: Mapping[str, Any] | None = None) -> bool:
+    """Resolve effective pre-disposition closing prompt toggle for ``state``."""
+    if isinstance(state, Mapping):
+        toggles = state.get("ablation_toggles")
+        if isinstance(toggles, Mapping) and isinstance(
+            toggles.get("closing_prompt"), bool
+        ):
+            return toggles["closing_prompt"]
+    return bool(settings.closing_prompt)
+
+
+def effective_kg_board_sort(state: Mapping[str, Any] | None = None) -> str:
+    """Resolve effective KG board sort mode for ``state``."""
+    if isinstance(state, Mapping):
+        toggles = state.get("ablation_toggles")
+        if isinstance(toggles, Mapping):
+            raw_sort = toggles.get("kg_board_sort")
+            if isinstance(raw_sort, str) and raw_sort.strip():
+                return _normalize_kg_board_sort(raw_sort)
+    return _normalize_kg_board_sort(settings.kg_board_sort)
+
+
 def _normalize_graph_inference(raw: str | None) -> str:
-    """Graph condition inference backend (Bayesian is a future skeleton)."""
+    """Graph condition inference backend (unranked default; Bayesian is a future hook)."""
     value = (raw or DEFAULT_GRAPH_INFERENCE).strip().lower()
-    if value not in ("heuristic", "bayesian"):
+    if value not in ("unranked", "bayesian"):
         raise ValueError(
             f"unsupported TRI_BACK_GRAPH_INFERENCE: {raw!r} "
-            "(supported: heuristic, bayesian)"
+            "(supported: unranked, bayesian)"
         )
     return value
 
 
 class Settings(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     app_name: str = "TRI-BACK"
-    app_version: str = "0.1.2"
+    app_version: str = "0.1.5"
     environment: str = "dev"
     encoder_max_length: int = 256
     # RAG ingest + query embeddings (Clinical_sBERT via sentence-transformers by default).
@@ -193,68 +262,55 @@ class Settings(BaseModel):
     rag_embedding_backend: str = "sentence_transformers"
     rag_embedding_normalize: bool = True
     generator_model_dir: str = DEFAULT_GENERATOR_MODEL_DIR
-    # ``local`` (safetensors) or ``vertex`` (Gemini on Vertex AI).
+    # ``local`` (safetensors), ``vertex`` (Gemini on Vertex AI), or ``openai_compat`` (HTTP chat completions).
     generator_backend: str = DEFAULT_GENERATOR_BACKEND
     generator_model: str = DEFAULT_VERTEX_MODEL
+    thinking_level: str = DEFAULT_THINKING_LEVEL
     vertex_project_id: str | None = None
     vertex_location: str = DEFAULT_VERTEX_LOCATION
+    openai_base_url: str | None = None
+    openai_api_key: str | None = None
+    openai_strict_schema: bool = True
     chroma_persist_path: str = "data/chroma"
-    # Vector length for Chroma (probe Clinical_sBERT if unset; default 768 for common clinical SBERT).
+    # Vector length for Chroma (default 768 for common clinical SBERT).
     encoder_embedding_dim: int = 768
-    rag_top_k: int = 3
-    ner_load: bool = True
+    rag_top_k: int = 10
+    # Single toggle for all optional advisory local encoders (GliNER, SaT splitter, miniBERT query classifier).
+    # Default OFF for lean LLM-to-KG runs and Cloud Run.
+    local_encoders_load: bool = False
     gliner_model_dir: str = DEFAULT_GLINER_MODEL_DIR
-    gliner_load: bool = True
     gliner_ner_threshold: float = 0.5
     query_classifier_dir: str = DEFAULT_QUERY_CLASSIFIER_DIR
-    query_classifier_load: bool = True
     sat_splitter_dir: str = DEFAULT_SAT_SPLITTER_DIR
-    sat_splitter_load: bool = True
-    # Path 1: Clinical_sBERT + Chroma semantic search + checklist→chunk lexical match → generator evidence.
+    # Path 1: Clinical_sBERT + Chroma semantic search + checklist->chunk lexical match -> generator evidence.
     rag_load: bool = True
-    # Path 2: Local graph traversal (checklist→factors; optional chunk seeds when RAG enabled).
+    # Path 2: Local graph traversal (checklist->factors; optional chunk seeds when RAG enabled).
     graphrag_load: bool = True
-    graph_backend: str = "local"
-    # Clinical reasoner inside route: "deterministic" (heuristic graph scorer + 3-factor bar)
-    # or "bayesian" (Bayesian network factor ordering + posterior brief).
+    # Clinical reasoner: "llm" (LLM reasoning over unranked KG),
+    # "bayesian" (advisory BN posteriors, drivers, and optional factor hints for Step 2),
+    # or "free_llm" (KG-free single-call LLM baseline).
     disposition_mode: str = DEFAULT_DISPOSITION_MODE
-    # Legacy setting retained only as a harmless config field if referenced in older setups.
-    agentic_max_steps: int = 6
-    # Route-loop bounds. Printed nowhere and not shown in the study UI.
-    route_max_graph_calls: int = 6
-    route_max_matched_factor_calls: int = 1
-    route_max_touched_condition_calls: int = 1
-    route_max_factor_path_calls: int = 2
-    route_max_condition_evidence_calls: int = 2
-    route_max_brief_calls: int = 1
-    route_max_checklist_write_calls: int = 1
-    route_max_factors_per_path_call: int = 6
-    route_max_paths_per_result: int = 12
-    route_max_distinct_paths: int = 24
-    route_max_model_calls: int = 9
+    # Step 3 draft wording repair and length bounds.
     route_max_repair_calls: int = 1
-    route_max_observation_chars: int = 1400
-    route_max_notes_chars: int = 1200
     route_max_reply_chars: int = 1200
-    route_history_turns: int = 4
-    route_timeout_sec: int = 45
-    # Condition scorer used by deterministic graph traversal only.
+    # Condition scorer used by structural graph traversal only.
     # Independent of disposition_mode. ``bayesian`` here still fails closed.
     graph_inference: str = DEFAULT_GRAPH_INFERENCE
     # Reviewed Bayesian model file. Empty until a later loader patch.
     bayesian_model: str | None = None
     # Max intake questions per session before best-effort disposition.
-    # Floor is ~9 slots; 20 leaves ~11 discretionary graph turns.
-    max_questions: int = 20
+    max_questions: int = 10
     # Bundle newly opened red-flag condition neighbourhoods into a single multi-factor turn.
     # Set TRI_BACK_BUNDLE_RED_FLAG_NEIGHBOURHOODS=0 to revert to one-by-one factor questions.
     bundle_red_flag_neighbourhoods: bool = True
-    # Test/debug: force the next intake question to this canonical Factor name.
-    force_factor_ask: str | None = None
+    # Validation ablation toggles
+    triage_floor_clamp: bool = True
+    closing_prompt: bool = True
+    kg_board_sort: str = DEFAULT_KG_BOARD_SORT
     session_store_dir: str = "data/sessions"
     # LangGraph SqliteSaver; thread_id maps to chat session_id.
     checkpoint_sqlite_path: str = "data/langgraph_checkpoints.sqlite"
-    # Shared secret for study UI → bot chat calls.
+    # Shared secret for study UI -> bot chat calls.
     bot_api_key: str | None = None
     # When True, an empty bot_api_key is allowed (local and tests only).
     allow_open_api: bool = False
@@ -283,71 +339,49 @@ settings = Settings(
     or DEFAULT_GENERATOR_MODEL_DIR,
     generator_backend=_GENERATOR_BACKEND,
     generator_model=_env_str("TRI_BACK_GENERATOR_MODEL") or _DEFAULT_GENERATOR_MODEL,
+    thinking_level=_normalize_thinking_level(
+        _env_str("TRI_BACK_THINKING_LEVEL", DEFAULT_THINKING_LEVEL)
+    ),
     vertex_project_id=_env_str("TRI_BACK_VERTEX_PROJECT_ID"),
     vertex_location=_env_str("TRI_BACK_VERTEX_LOCATION", DEFAULT_VERTEX_LOCATION)
     or DEFAULT_VERTEX_LOCATION,
+    openai_base_url=_env_str("TRI_BACK_OPENAI_BASE_URL"),
+    openai_api_key=_env_str("TRI_BACK_OPENAI_API_KEY"),
+    openai_strict_schema=_env_bool("TRI_BACK_OPENAI_STRICT_SCHEMA", True),
     chroma_persist_path=_env_str("TRI_BACK_CHROMA_PATH", "data/chroma") or "data/chroma",
     encoder_embedding_dim=_env_int("TRI_BACK_ENCODER_DIM", 768),
     rag_top_k=_env_int("TRI_BACK_RAG_TOP_K", 10),
-    ner_load=_env_bool("TRI_BACK_LOAD_NER", True),
+    local_encoders_load=_env_bool("TRI_BACK_LOCAL_ENCODERS", False),
     gliner_model_dir=_env_str("TRI_BACK_GLINER_MODEL_DIR", DEFAULT_GLINER_MODEL_DIR)
     or DEFAULT_GLINER_MODEL_DIR,
-    gliner_load=_env_bool("TRI_BACK_LOAD_GLINER", True),
-    gliner_ner_threshold=_env_float(
-        "TRI_BACK_GLINER_NER_THRESHOLD",
-        _env_float("TRI_BACK_NER_SCORE_THRESHOLD", 0.5),
-    ),
+    gliner_ner_threshold=_env_float("TRI_BACK_GLINER_NER_THRESHOLD", 0.5),
     query_classifier_dir=_env_str(
         "TRI_BACK_QUERY_CLASSIFIER_DIR", DEFAULT_QUERY_CLASSIFIER_DIR
     )
     or DEFAULT_QUERY_CLASSIFIER_DIR,
-    query_classifier_load=_env_bool("TRI_BACK_LOAD_QUERY_CLASSIFIER", True),
     sat_splitter_dir=_env_str("TRI_BACK_SAT_SPLITTER_DIR", DEFAULT_SAT_SPLITTER_DIR)
     or DEFAULT_SAT_SPLITTER_DIR,
-    sat_splitter_load=_env_bool("TRI_BACK_LOAD_SAT_SPLITTER", True),
-    rag_load=_env_bool(
-        "TRI_BACK_RAG",
-        _env_bool("TRI_BACK_LOAD_RAG", True),
-    ),
-    graphrag_load=_env_bool(
-        "TRI_BACK_GRAPH_RAG",
-        _env_bool("TRI_BACK_LOAD_GRAPHRAG", True),
-    ),
-    graph_backend=_env_str("TRI_BACK_GRAPH_BACKEND", "local") or "local",
+    rag_load=_env_bool("TRI_BACK_RAG", True),
+    graphrag_load=_env_bool("TRI_BACK_GRAPH_RAG", True),
     disposition_mode=_normalize_disposition_mode(
         _env_str("TRI_BACK_DISPOSITION_MODE", DEFAULT_DISPOSITION_MODE)
     ),
-    agentic_max_steps=_env_int("TRI_BACK_AGENTIC_MAX_STEPS", 6),
-    route_max_graph_calls=_env_int("TRI_BACK_ROUTE_MAX_GRAPH_CALLS", 6),
-    route_max_matched_factor_calls=_env_int("TRI_BACK_ROUTE_MAX_MATCHED_FACTOR_CALLS", 1),
-    route_max_touched_condition_calls=_env_int(
-        "TRI_BACK_ROUTE_MAX_TOUCHED_CONDITION_CALLS", 1
-    ),
-    route_max_factor_path_calls=_env_int("TRI_BACK_ROUTE_MAX_FACTOR_PATH_CALLS", 2),
-    route_max_condition_evidence_calls=_env_int(
-        "TRI_BACK_ROUTE_MAX_CONDITION_EVIDENCE_CALLS", 2
-    ),
-    route_max_brief_calls=_env_int("TRI_BACK_ROUTE_MAX_BRIEF_CALLS", 1),
-    route_max_checklist_write_calls=_env_int("TRI_BACK_ROUTE_MAX_CHECKLIST_WRITE_CALLS", 1),
-    route_max_factors_per_path_call=_env_int("TRI_BACK_ROUTE_MAX_FACTORS_PER_PATH_CALL", 6),
-    route_max_paths_per_result=_env_int("TRI_BACK_ROUTE_MAX_PATHS_PER_RESULT", 12),
-    route_max_distinct_paths=_env_int("TRI_BACK_ROUTE_MAX_DISTINCT_PATHS", 24),
-    route_max_model_calls=_env_int("TRI_BACK_ROUTE_MAX_MODEL_CALLS", 9),
     route_max_repair_calls=_env_int("TRI_BACK_ROUTE_MAX_REPAIR_CALLS", 1),
-    route_max_observation_chars=_env_int("TRI_BACK_ROUTE_MAX_OBSERVATION_CHARS", 1400),
-    route_max_notes_chars=_env_int("TRI_BACK_ROUTE_MAX_NOTES_CHARS", 1200),
     route_max_reply_chars=_env_int("TRI_BACK_ROUTE_MAX_REPLY_CHARS", 1200),
-    route_history_turns=_env_int("TRI_BACK_ROUTE_HISTORY_TURNS", 4),
-    route_timeout_sec=_env_int("TRI_BACK_ROUTE_TIMEOUT_SEC", 45),
     graph_inference=_normalize_graph_inference(
         _env_str("TRI_BACK_GRAPH_INFERENCE", DEFAULT_GRAPH_INFERENCE)
     ),
     bayesian_model=_env_str("TRI_BACK_BAYESIAN_MODEL"),
-    max_questions=_env_int("TRI_BACK_MAX_QUESTIONS", 20),
+    max_questions=_env_int("TRI_BACK_MAX_QUESTIONS", 10),
     bundle_red_flag_neighbourhoods=_env_bool(
         "TRI_BACK_BUNDLE_RED_FLAG_NEIGHBOURHOODS", True
     ),
-    force_factor_ask=_env_str("TRI_BACK_FORCE_FACTOR_ASK"),
+    # Validation ablation toggles
+    triage_floor_clamp=_env_bool("TRI_BACK_TRIAGE_FLOOR_CLAMP", True),
+    closing_prompt=_env_bool("TRI_BACK_CLOSING_PROMPT", True),
+    kg_board_sort=_normalize_kg_board_sort(
+        _env_str("TRI_BACK_KG_BOARD_SORT", DEFAULT_KG_BOARD_SORT)
+    ),
     session_store_dir=_env_str("TRI_BACK_SESSION_STORE_DIR", "data/sessions")
     or "data/sessions",
     checkpoint_sqlite_path=_env_str(
@@ -362,8 +396,12 @@ settings = Settings(
 
 
 def validate_retrieval_paths() -> None:
-    """At least one evidence path (RAG or graph RAG) must be enabled."""
-    if not settings.rag_load and not settings.graphrag_load:
+    """At least one evidence path (RAG or graph RAG) must be enabled unless mode is free_llm."""
+    if (
+        not settings.rag_load
+        and not settings.graphrag_load
+        and _normalize_disposition_mode(settings.disposition_mode) != "free_llm"
+    ):
         raise ValueError(
             "At least one of TRI_BACK_RAG or TRI_BACK_GRAPH_RAG must be enabled."
         )

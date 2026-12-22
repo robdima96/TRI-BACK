@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import logging
 import re
-
-import chromadb
-from chromadb.api import Collection
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from app.config import settings
+
+if TYPE_CHECKING:
+    import chromadb
+    from chromadb.api import Collection
 
 _log = logging.getLogger(__name__)
 
@@ -37,21 +40,28 @@ def _slugify_sub_collection(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "_", name.strip()).lower().strip("_")
 
 
-def validate_sub_collection(name: str) -> str:
+def validate_sub_collection(
+    name: str,
+    *,
+    allowed_collections: Sequence[str] | None = None,
+) -> str:
     """Return the canonical Chroma sub-collection slug or raise ``ValueError``."""
+    allowed_tuple = tuple(allowed_collections) if allowed_collections else EVIDENCE_SUB_COLLECTIONS
     key = (name or "").strip()
-    if key in EVIDENCE_SUB_COLLECTIONS:
+    if key in allowed_tuple:
         return key
     slug = _slugify_sub_collection(key)
-    if slug in EVIDENCE_SUB_COLLECTIONS:
+    if slug in allowed_tuple:
         return slug
-    allowed = ", ".join(EVIDENCE_SUB_COLLECTIONS)
+    allowed = ", ".join(allowed_tuple)
     raise ValueError(f"Unknown sub-collection {name!r}; allowed: {allowed}")
 
 
 def get_chroma_client() -> chromadb.PersistentClient:
     global _chroma
     if _chroma is None:
+        import chromadb
+
         path = settings.chroma_persist_path
         _chroma = chromadb.PersistentClient(
             path=path,
@@ -61,9 +71,16 @@ def get_chroma_client() -> chromadb.PersistentClient:
     return _chroma
 
 
-def get_sub_collection(sub_collection: str) -> Collection:
+def get_sub_collection(
+    sub_collection: str,
+    *,
+    allowed_collections: Sequence[str] | None = None,
+) -> Collection:
     """Get or create one evidence sub-collection by slug."""
-    canonical = validate_sub_collection(sub_collection)
+    canonical = validate_sub_collection(
+        sub_collection,
+        allowed_collections=allowed_collections,
+    )
     cached = _collections.get(canonical)
     if cached is not None:
         return cached

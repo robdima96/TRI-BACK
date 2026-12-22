@@ -24,6 +24,10 @@ def test_ces_candidates_from_checklist():
     trace = traverse_from_turn(
         checklist=items,
         chunk_matches=[],
+        factor_states={
+            "Bladder dysfunction": "affirmed",
+            "Saddle anaesthesia": "affirmed",
+        },
         trace_id="ces-test",
     )
     assert any(s.action == "match_factor" for s in trace.steps)
@@ -51,6 +55,7 @@ def test_traverse_with_chunk_match():
     trace = traverse_from_turn(
         checklist=items,
         chunk_matches=chunks,
+        factor_states={"Severe pain": "affirmed"},
         trace_id="chunk-seed",
     )
     assert any(s.action == "match_chunk" for s in trace.steps)

@@ -16,18 +16,13 @@ def _pop_env(suffix: str) -> None:
 
 os.environ.setdefault("TRI_BACK_CHROMA_PATH", ".chroma_pytest")
 
-# Force both prefixes so a developer .env cannot disable retrieval under pytest.
+# Force RAG on so a developer .env cannot disable retrieval under pytest.
 _force_env("RAG", "1")
-_force_env("LOAD_RAG", "1")
 
 # Prevent pytest from probing real Windows model paths if .env overrides.
 _force_env("ENCODER_DIR", "__pytest_no_encoder__")
 _force_env("GLINER_MODEL_DIR", "__pytest_no_gliner__")
-
-_force_env("LOAD_NER", "0")
-_force_env("LOAD_GLINER", "0")
-_force_env("LOAD_QUERY_CLASSIFIER", "0")
-_force_env("LOAD_SAT_SPLITTER", "0")
+_force_env("LOCAL_ENCODERS", "0")
 _force_env("QUERY_CLASSIFIER_DIR", "__pytest_no_qc__")
 _force_env("SAT_SPLITTER_DIR", "__pytest_no_sat__")
 
@@ -35,13 +30,13 @@ _force_env("GENERATOR_DIR", "__pytest_no_generator__")
 _force_env("GENERATOR_BACKEND", "local")
 os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
 
-# Deterministic disposition in unit tests unless a test opts into bayesian.
-os.environ.setdefault("TRI_BACK_DISPOSITION_MODE", "deterministic")
+# LLM disposition & unranked graph inference in unit tests unless a test opts into bayesian.
+_force_env("DISPOSITION_MODE", "llm")
+_force_env("GRAPH_INFERENCE", "unranked")
 
 # Public-host API key must not break local chat route tests.
 _pop_env("BOT_API_KEY")
 _force_env("ALLOW_OPEN_API", "1")
-_pop_env("FORCE_FACTOR_ASK")
 
 
 @pytest.fixture(autouse=True)
@@ -51,13 +46,6 @@ def clear_bot_api_key_default(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(settings, "bot_api_key", None)
     monkeypatch.setattr(settings, "allow_open_api", True)
-
-
-@pytest.fixture(autouse=True)
-def clear_force_factor_ask(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.config import settings
-
-    monkeypatch.setattr(settings, "force_factor_ask", None)
 
 
 @pytest.fixture(autouse=True)

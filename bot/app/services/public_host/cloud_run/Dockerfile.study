@@ -17,6 +17,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TRI_BACK_PUBLIC_ACCESS=1 \
     REFLEX_REDIS_URL=redis://127.0.0.1:6379 \
     TRI_BACK_STUDY_DB=/mnt/tri-back/study/tri_back.db \
+    TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v6/red_flags_edges_v6_2026.12.20.csv \
     TRI_BACK_BOT_API_KEY=build-placeholder \
     TRI_BACK_ADMIN_PASSWORD=build-placeholder
 

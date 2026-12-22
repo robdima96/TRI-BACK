@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from app.config import settings
 from app.schemas import ChunkMatch, Evidence
 from app.services.graphrag.schemas import GraphTraversalTrace, TraversalStep
 from app.services.rag.chunk_retrieval import chunk_matches_to_evidence
+
+if TYPE_CHECKING:
+    from app.domains.base import DomainPack
 
 
 def _step_score(step: TraversalStep, default: float) -> float:
@@ -152,6 +157,8 @@ def evidence_from_chunk_ids(
     *,
     chunk_matches: list[ChunkMatch] | None = None,
     baseline: list[Evidence] | None = None,
+    graph_client: Any = None,
+    pack: DomainPack | None = None,
 ) -> list[Evidence]:
     """Rebuild / extend Evidence using agent-touched chunk ids.
 
@@ -185,9 +192,16 @@ def evidence_from_chunk_ids(
 
     if missing and settings.graphrag_load:
         try:
-            from app.services.graphrag import get_graph_client
+            if graph_client is not None:
+                client = graph_client
+            elif pack is not None:
+                from app.domains import graph_client_for_pack
 
-            client = get_graph_client()
+                client = graph_client_for_pack(pack)
+            else:
+                from app.services.graphrag import get_graph_client
+
+                client = get_graph_client()
             for cid in missing:
                 row = getattr(client, "_by_chunk_id", {}).get(cid)
                 if row is None:

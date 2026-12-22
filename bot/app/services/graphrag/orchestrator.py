@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import uuid
-from pathlib import Path
+from collections.abc import Mapping, Sequence
 
+from app.orchestrator.checklist import dump_checklist_rows
 from app.schemas import ChecklistItem, ChecklistItemDump, ChunkMatch
 from app.services.graphrag.condition_traversals import build_condition_traversals
 from app.services.graphrag.graph_client_protocol import PathSegment
@@ -18,25 +19,8 @@ from app.services.graphrag.schemas import (
     NodeRef,
     TraversalStep,
 )
-from app.services.rag.factor_matcher import (
-    affirmed_factor_names,
-    match_checklist_to_factors,
-    match_is_affirmed,
-)
 
 _log = logging.getLogger(__name__)
-
-
-def _checklist_rows(
-    items: list[ChecklistItem] | list[ChecklistItemDump],
-) -> list[ChecklistItemDump]:
-    rows: list[ChecklistItemDump] = []
-    for item in items:
-        if isinstance(item, ChecklistItem):
-            rows.append(item.model_dump())
-        else:
-            rows.append(dict(item))
-    return rows
 
 
 def _node_ref(label: str, name: str, element_id: str | None = None) -> NodeRef:
@@ -97,7 +81,11 @@ def _segment_steps(
             source=factor_ref,
             target=mediator_ref,
             element_id=segment.relationship_element_id,
-            properties={"path_type": segment.path_type, "via_mediation": True},
+            properties={
+                "path_type": segment.path_type,
+                "via_mediation": True,
+                "is_specific": bool(segment.is_specific),
+            },
         )
         steps.append(
             TraversalStep(
@@ -156,7 +144,11 @@ def _segment_steps(
             source=factor_ref,
             target=condition_ref,
             element_id=segment.relationship_element_id,
-            properties={"path_type": segment.path_type, "via_mediation": False},
+            properties={
+                "path_type": segment.path_type,
+                "via_mediation": False,
+                "is_specific": bool(segment.is_specific),
+            },
         )
         steps.append(
             TraversalStep(
@@ -232,13 +224,16 @@ def traverse_from_turn(
     checklist: list[ChecklistItem] | list[ChecklistItemDump],
     chunk_matches: list[ChunkMatch] | None = None,
     factor_matches: list[FactorMatch] | None = None,
+    factor_states: Mapping[str, str] | None = None,
+    matched_factors: Sequence[str] | None = None,
     trace_id: str | None = None,
     title: str | None = None,
     graph_client: LocalGraphClient | None = None,
+    graph_version: str = "",
     scorer=None,
 ) -> GraphTraversalTrace:
-    """Map checklist + chunk seeds to Conditions via local graph."""
-    rows = _checklist_rows(checklist)
+    """Map verified factor matches / states + chunk seeds to Conditions via local graph."""
+    rows = dump_checklist_rows(checklist)
     tid = trace_id or f"graphrag-{uuid.uuid4().hex[:12]}"
     display_title = title or f"Turn traversal ({len(rows)} checklist items)"
 
@@ -258,8 +253,22 @@ def traverse_from_turn(
             )
         )
 
-    matches = match_checklist_to_factors(rows) if factor_matches is None else factor_matches
-    matched_factors: list[str] = affirmed_factor_names(matches)
+    from app.services.amie_kg.kg_board import (
+        affirmed_factor_names,
+        build_factor_matches_from_state,
+        match_is_affirmed,
+    )
+
+    matches = (
+        build_factor_matches_from_state(
+            rows,
+            factor_states,
+            matched_factors=matched_factors,
+        )
+        if factor_matches is None
+        else list(factor_matches)
+    )
+    resolved_factors: list[str] = affirmed_factor_names(matches)
     unmatched_items: list[ChecklistItemDump] = []
 
     for match in matches:
@@ -317,8 +326,8 @@ def traverse_from_turn(
     nodes = []
     edges = []
 
-    if matched_factors or chunk_ids:
-        segments = client.paths_for_seeds(matched_factors, chunk_ids)
+    if resolved_factors or chunk_ids:
+        segments = client.paths_for_seeds(resolved_factors, chunk_ids)
         nodes, edges = client.build_subgraph(segments)
 
     factor_to_match = {m.factor_name: m for m in matches if m.factor_name}
@@ -361,8 +370,9 @@ def traverse_from_turn(
     return GraphTraversalTrace(
         trace_id=tid,
         title=display_title,
+        graph_version=graph_version,
         checklist_items=rows,
-        matched_factors=matched_factors,
+        matched_factors=resolved_factors,
         unmatched_items=unmatched_items,
         candidate_conditions=candidate_conditions,
         condition_risks=condition_risks,
@@ -375,48 +385,29 @@ def traverse_from_turn(
     )
 
 
-def traverse_from_checklist(
-    items: list[ChecklistItem] | list[ChecklistItemDump],
-    *,
-    trace_id: str | None = None,
-    title: str | None = None,
-    inventory_path: Path | None = None,
-    graph_client: LocalGraphClient | None = None,
-) -> GraphTraversalTrace:
-    """Backward-compatible entry: checklist-only traversal."""
-    _ = inventory_path
-    return traverse_from_turn(
-        checklist=items,
-        chunk_matches=None,
-        trace_id=trace_id,
-        title=title,
-        graph_client=graph_client,
-    )
-
-
 def attach_structural_trace(
     state: dict,
     *,
+    factor_matches: Sequence[FactorMatch] | None = None,
     scorer=None,
     title: str | None = None,
 ) -> GraphTraversalTrace | None:
     """Write the v4 structural trace onto ``state['graph_traversal']``.
 
-    Seeds, denied-factor drop, and the factor-matching audit match the
-    deterministic traversal node. ``inference`` is left unset so a deterministic
-    brief still applies the three-factor bar. Pass ``scorer`` to avoid
-    ``TRI_BACK_GRAPH_INFERENCE`` (agentic and Bayesian drawing use the heuristic
-    scorer). Returns None when GraphRAG is off.
+    Seeds directly from precomputed ``factor_matches`` or verified
+    ``state['factor_states']`` / ``state['matched_factors']`` via
+    :func:`app.services.rag.fusion.build_disposition_seeds`. Returns None when
+    GraphRAG is off.
     """
     from app.config import settings
+    from app.domains import graph_client_for_pack, pack_from_state
     from app.schemas import ChunkMatch
-    from app.services.graphrag import traverse_from_turn as run_traversal
-    from app.services.rag.factor_matcher import (
+    from app.services.amie_kg.kg_board import (
         build_factor_matching_audit,
         drop_denied_factor_matches,
     )
-    from app.services.rag.fusion import build_disposition_seeds
-    from app.triage_profiles import graph_client_for_profile, profile_from_state
+    from app.services.graphrag import traverse_from_turn as run_traversal
+    from app.services.rag.fusion import TraversalSeeds, build_disposition_seeds
 
     if not settings.graphrag_load:
         return None
@@ -427,16 +418,29 @@ def attach_structural_trace(
         if settings.rag_load
         else []
     )
-    seeds, filled_states, leftover = build_disposition_seeds(
-        factor_states=state.get("factor_states"),
-        checklist=state.get("clinical_checklist") or [],
-        chunk_matches=chunk_matches,
-    )
-    state["factor_states"] = filled_states
-    factor_audit = build_factor_matching_audit(leftover)
-    traversal_matches = drop_denied_factor_matches(
-        list(seeds.factor_matches), state.get("factor_states")
-    )
+    pack = pack_from_state(state)
+    if factor_matches is not None:
+        raw_matches = list(factor_matches)
+        seeds = TraversalSeeds(
+            factor_matches=raw_matches,
+            chunk_matches=chunk_matches,
+        )
+        factor_audit = build_factor_matching_audit(raw_matches)
+        traversal_matches = drop_denied_factor_matches(
+            raw_matches, state.get("factor_states")
+        )
+    else:
+        seeds, filled_states, audit_matches = build_disposition_seeds(
+            factor_states=state.get("factor_states"),
+            matched_factors=state.get("matched_factors"),
+            checklist=state.get("clinical_checklist") or [],
+            chunk_matches=chunk_matches,
+        )
+        state["factor_states"] = filled_states
+        factor_audit = build_factor_matching_audit(audit_matches)
+        traversal_matches = drop_denied_factor_matches(
+            list(seeds.factor_matches), state.get("factor_states")
+        )
     _log.info(
         "factor_matching_audit: matched=%s gaps=%s methods=%s",
         factor_audit["summary"]["matched_factors"],
@@ -448,7 +452,8 @@ def attach_structural_trace(
         chunk_matches=chunk_matches,
         factor_matches=list(traversal_matches),
         title=title or f"Chat turn: {state.get('session_id', '')}",
-        graph_client=graph_client_for_profile(profile_from_state(state)),
+        graph_client=graph_client_for_pack(pack),
+        graph_version=pack.graph_version,
         scorer=scorer,
     )
     _log.info(

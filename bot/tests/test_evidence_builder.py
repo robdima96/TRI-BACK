@@ -25,7 +25,15 @@ def test_evidence_from_ces_trace():
             label="symptom",
         ),
     ]
-    trace = traverse_from_turn(checklist=items, chunk_matches=[], trace_id="ev-test")
+    trace = traverse_from_turn(
+        checklist=items,
+        chunk_matches=[],
+        factor_states={
+            "Bladder dysfunction": "affirmed",
+            "Saddle anaesthesia": "affirmed",
+        },
+        trace_id="ev-test",
+    )
     evidence = evidence_from_trace(trace)
     assert evidence
     joined = " ".join(e.snippet for e in evidence)
@@ -46,6 +54,7 @@ def test_build_generator_evidence_graph_only(monkeypatch):
             ),
         ],
         chunk_matches=[],
+        factor_states={"Severe pain": "affirmed"},
         trace_id="graph-only",
     )
     chroma_hit = ChunkMatch(
@@ -73,6 +82,7 @@ def test_build_generator_evidence_merges_both_paths(monkeypatch):
             ),
         ],
         chunk_matches=[],
+        factor_states={"Severe pain": "affirmed"},
         trace_id="both-paths",
     )
     chroma_hit = ChunkMatch(

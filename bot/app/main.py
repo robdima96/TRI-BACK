@@ -7,9 +7,13 @@ from langchain_core.messages import HumanMessage
 
 from typing import Any
 
-from app.config import settings
-from app.config import validate_retrieval_paths
-from app.readiness import probe_graph as _default_probe_graph, readiness_payload
+from app.config import bind_ablation_toggles, settings, validate_retrieval_paths
+from app.domains import DEFAULT_DOMAIN_ID
+from app.readiness import (
+    bot_provenance_payload,
+    probe_graph as _default_probe_graph,
+    readiness_payload,
+)
 from app.orchestrator.checkpointing import close_checkpointer, get_checkpointer
 from app.orchestrator.graph import build_chat_graph
 from app.orchestrator.messages import transcript_from_messages, user_message_count
@@ -24,7 +28,9 @@ from app.session_enrichment import (
     build_disposition_record,
     build_intake_record,
     build_orchestrator_snapshot,
-    exposed_chat_graph_fields,
+    current_turn_extraction,
+    exposed_chat_graph,
+    extract_bot_turn_interventions,
     hide_participant_graphs,
     is_disposition_turn,
 )
@@ -42,7 +48,14 @@ _cached_graph_probe: tuple[bool, str] | None = None
 _cached_graph_probe_fn: Any = None
 
 
-def chat_outcome_fields(state: dict[str, Any], usage: dict[str, int] | None) -> dict[str, Any]:
+def chat_outcome_fields(
+    state: dict[str, Any],
+    usage: dict[str, int] | None,
+    *,
+    turn_extraction: dict[str, Any] | None = None,
+    turn_index: int | None = None,
+    turn_interventions: list[str] | None = None,
+) -> dict[str, Any]:
     """Labels from the disposition brief, plus the session token total.
 
     Question turns keep the labels empty. ``usage`` is still returned so the
@@ -53,6 +66,7 @@ def chat_outcome_fields(state: dict[str, Any], usage: dict[str, int] | None) -> 
     graph_floor = ""
     agent_triage = ""
     triage_escalated = False
+    agent_below_floor_clamped = False
     agent_triage_reason = ""
     if is_disposition_turn(state):
         brief = state.get("disposition_brief")
@@ -63,16 +77,39 @@ def chat_outcome_fields(state: dict[str, Any], usage: dict[str, int] | None) -> 
             raw_agent = brief.get("agent_triage_level")
             agent_triage = "" if raw_agent is None else str(raw_agent)
             triage_escalated = bool(brief.get("triage_escalated_by_agent"))
+            agent_below_floor_clamped = bool(brief.get("agent_below_floor_clamped"))
             agent_triage_reason = str(brief.get("agent_triage_reason") or "")
+        trace = state.get("agent_trace")
+        if not agent_below_floor_clamped and isinstance(trace, dict):
+            agent_below_floor_clamped = bool(trace.get("agent_below_floor_clamped"))
+    interventions = (
+        list(turn_interventions)
+        if turn_interventions is not None
+        else extract_bot_turn_interventions(
+            state,
+            turn_extraction,
+            turn_index=turn_index,
+        )
+    )
     question_reason = str(state.get("question_reason") or "")
+    from app.domains import pack_from_state
+
+    pack = pack_from_state(state)
+    graph_version = pack.graph_version or (pack.graph_csv.stem if pack.graph_csv else "")
     return {
         "primary_condition": primary,
         "triage_level": triage,
         "graph_minimum_triage_level": graph_floor,
         "agent_triage_level": agent_triage,
         "triage_escalated_by_agent": triage_escalated,
+        "agent_below_floor_clamped": agent_below_floor_clamped,
         "agent_triage_reason": agent_triage_reason,
         "question_reason": question_reason,
+        "turn_interventions": interventions,
+        "generator_backend": str(settings.generator_backend or ""),
+        "generator_model": str(settings.generator_model or ""),
+        "disposition_mode": str(state.get("disposition_mode") or settings.disposition_mode),
+        "graph_version": graph_version,
         "usage": usage,
     }
 
@@ -145,6 +182,34 @@ def ready() -> JSONResponse:
     code = 200 if body["status"] == "ready" else 503
     return JSONResponse(content=body, status_code=code)
 
+
+@app.get("/meta")
+def meta() -> dict[str, Any]:
+    """Reproducible bot provenance: prompt & KG SHA-256 digests and active toggles."""
+    return bot_provenance_payload()
+
+def _effective_chat_mode(req: ChatRequest, session_id: str) -> str:
+    """Resolve effective disposition_mode for pre-graph readiness gating."""
+    requested = (req.disposition_mode or "").strip().lower()
+    if requested:
+        return requested
+    default_mode = str(settings.disposition_mode or "").strip().lower()
+    if default_mode == "free_llm":
+        return "free_llm"
+    if not settings.graphrag_load:
+        try:
+            existing = load_session(session_id)
+        except Exception:
+            existing = None
+        if isinstance(existing, dict):
+            orch = existing.get("orchestrator")
+            if isinstance(orch, dict):
+                stored_mode = str(orch.get("disposition_mode") or "").strip().lower()
+                if stored_mode:
+                    return stored_mode
+    return default_mode
+
+
 # chat endpoint
 # every time a user sends a message, this endpoint is called
 @app.post(
@@ -158,13 +223,15 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
 
     sid = req.session_id.strip()
     enforce_chat_rate_limit(request, sid)
-    graph_ok, graph_detail = _chat_graph_ready()
-    if not graph_ok:
-        _log.error("chat refused session=%s graph not ready: %s", sid, graph_detail)
-        raise HTTPException(
-            status_code=503,
-            detail=_chat_failure_detail(f"graph not ready: {graph_detail}"),
-        )
+    effective_mode = _effective_chat_mode(req, sid)
+    if not (effective_mode == "free_llm" and not settings.graphrag_load):
+        graph_ok, graph_detail = _chat_graph_ready()
+        if not graph_ok:
+            _log.error("chat refused session=%s graph not ready: %s", sid, graph_detail)
+            raise HTTPException(
+                status_code=503,
+                detail=_chat_failure_detail(f"graph not ready: {graph_detail}"),
+            )
 
     config = {"configurable": {"thread_id": sid}} # LangGraph thread_id maps to chat session_id
     begin_turn_usage()
@@ -194,13 +261,17 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
 
     # JSON snapshot for logging / auditing (in addition to LangGraph checkpoints).
     extraction_history = list(state.get("extraction_history") or [])
-    turn_extraction = extraction_history[-1] if extraction_history else None
     transcript = transcript_from_messages(state["messages"])
     turn_index = user_message_count(transcript) or 1
-    graph_trace, intake_trace = exposed_chat_graph_fields(state)
+    turn_extraction = current_turn_extraction(state, turn_index=turn_index)
+    graph_trace = exposed_chat_graph(state)
     hide_graphs = hide_participant_graphs(state)
     factor_audit = None if hide_graphs else state.get("factor_matching_audit")
-    orchestrator = build_orchestrator_snapshot(state, turn_index=turn_index)
+    orchestrator = build_orchestrator_snapshot(
+        state,
+        turn_index=turn_index,
+        turn_extraction=turn_extraction,
+    )
     disposition = build_disposition_record(state, turn_index=turn_index)
     intake = build_intake_record(state, turn_index=turn_index)
 
@@ -212,12 +283,21 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         "extraction_history": extraction_history,
         "orchestrator": orchestrator,
         "factor_states": dict(state.get("factor_states") or {}),
-        "checklist_notes": state.get("checklist_notes") or "",
+        "opened_neighborhoods": list(state.get("opened_neighborhoods") or []),
+        "escalated": bool(state.get("escalated")),
+        "safety_reason": state.get("safety_reason"),
         "session_phase": state.get("session_phase") or "intake",
-        "triage_profile_id": state.get("triage_profile_id") or "low_back",
+        "triage_profile_id": state.get("triage_profile_id") or DEFAULT_DOMAIN_ID,
+        "ablation_toggles": dict(
+            state.get("ablation_toggles") or bind_ablation_toggles(state)
+        ),
         "generator_backend": settings.generator_backend,
         "generator_model": settings.generator_model,
     }
+    if isinstance(state.get("kg_board"), dict):
+        save_kwargs["kg_board"] = state["kg_board"]
+    if state.get("consultation_phase"):
+        save_kwargs["consultation_phase"] = str(state["consultation_phase"])
     if disposition is not None:
         save_kwargs["disposition"] = disposition
     if intake is not None:
@@ -248,7 +328,7 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         disposition_turn=is_disposition_turn(state),
         closing_prompt=bool(state.get("closing_prompt")),
         graph_traversal=graph_trace,
-        intake_traversal=intake_trace,
+        reasoning_steps=[] if hide_graphs else list(state.get("reasoning_steps") or []),
         matched_factors=[] if hide_graphs else list(state.get("matched_factors") or []),
         candidate_conditions=[] if hide_graphs else list(state.get("candidate_conditions") or []),
         traversed_chunk_ids=[] if hide_graphs else list(state.get("traversed_chunk_ids") or []),
@@ -256,7 +336,13 @@ def chat(req: ChatRequest, request: Request) -> ChatResponse:
         clinical_checklist=list(state.get("clinical_checklist") or []),
         extraction_history=extraction_history,
         turn_extraction=turn_extraction,
-        **chat_outcome_fields(state, usage),
+        **chat_outcome_fields(
+            state,
+            usage,
+            turn_extraction=turn_extraction,
+            turn_index=turn_index,
+            turn_interventions=orchestrator["turn_interventions"],
+        ),
     )
 
 

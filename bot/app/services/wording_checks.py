@@ -5,22 +5,31 @@ Single phrase-validation gate for all patient-visible surfaces in TRI-BACK:
   :mod:`app.services.utterance_spans`.
 - Sentence-local negation-aware phrase checks (:func:`phrase_is_affirmative`),
   ensuring e.g. ``"don't rely on self-care"`` satisfies no-self-care rules.
-- Whole-token clinical abbreviation and jargon bans (``AAA``, ``CES``, ``DVT``,
-  ``knowledge graph``, ``ontology``; ``ER``/``ED`` bounded so ordinary words like
-  ``process`` never false-match) and probability/percent bans.
+- Whole-token clinical abbreviation and jargon bans driven by the active
+  :class:`~app.domains.base.DomainPack` (``knowledge graph``, ``ontology``;
+  ``ER``/``ED`` bounded so ordinary words like ``process`` never false-match)
+  and probability/percent bans.
 - Triage-acuity level obligations (:func:`advice_failures`) for ``routine_care``,
-  ``urgent_care`` (same-day / today), and ``emergency_care`` (now / immediately),
-  isolating main recommendations from conditional safety-net clauses
+  ``urgent_care`` (same-day / today), and ``emergency_care`` (now / immediately /
+  right away), isolating main recommendations from conditional safety-net clauses
   (:func:`_main_recommendation`).
 - Ontology provenance grounding (:func:`intake_provenance_failures`,
   :func:`_ungrounded_labels`) enforcing ``observed`` vs. ``denied`` vs. ``explored``
-  factor semantics.
+  factor semantics, keyed per domain pack / ontology.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
+from typing import TYPE_CHECKING
+
+from app.schemas import ALLOWED_DISPOSITION_ACTIONS
+
+if TYPE_CHECKING:
+    from app.domains.base import DomainPack
+    from app.services.graphrag.ontology import RedFlagOntology
 
 _SENTINEL_DOT = "\x00"
 _ABBREV_MULTI_DOT_RE = re.compile(r"\b(?:e\.g|i\.e|a\.m|p\.m)\.", re.I)
@@ -44,9 +53,6 @@ _CLAUSE_BOUNDARY_RE = re.compile(
 )
 
 _ABBREV_RE: dict[str, re.Pattern[str]] = {
-    "AAA": re.compile(r"\bAAA\b", re.I),
-    "CES": re.compile(r"\bCES\b", re.I),
-    "DVT": re.compile(r"\bDVT\b", re.I),
     "ER": re.compile(r"\bER\b", re.I),
     "ED": re.compile(r"\bED\b", re.I),
 }
@@ -56,24 +62,52 @@ _HARD_RISK_EMERGENCY = (
     "emergency room",
     "emergency services",
 )
-_TIME_NOW = ("now", "immediately")
+_TIME_NOW = ("now", "immediately", "immediate", "right away", "without delay")
 _SELF_CARE = ("self-care", "manage at home")
-_IN_PERSON = ("in-person assessment", "in-person care")
-_DORMANT_SYMPTOMS = ("symptoms have changed", "symptoms changed")
+
+
+def _default_pack() -> DomainPack:
+    from app.domains import get_domain_pack
+
+    return get_domain_pack()
+
+
+def _resolve_banned_abbreviations(
+    banned_abbreviations: Iterable[str] | Mapping[str, str] | None = None,
+    pack: DomainPack | None = None,
+) -> tuple[str, ...]:
+    if banned_abbreviations is not None:
+        raw = (
+            banned_abbreviations.keys()
+            if isinstance(banned_abbreviations, Mapping)
+            else banned_abbreviations
+        )
+        return tuple(str(tok).strip() for tok in raw if str(tok).strip())
+    active = pack if pack is not None else _default_pack()
+    return tuple(str(tok).strip() for tok in active.banned_abbreviations if str(tok).strip())
+
+
+@lru_cache(maxsize=64)
+def _compiled_token_re(token: str) -> re.Pattern[str]:
+    return re.compile(rf"\b{re.escape(token)}\b", re.I)
 
 
 def contains_whole_token(text: str, token: str) -> bool:
     """True when ``token`` is a whole word. ``CES`` does not match inside ``process``."""
-    pattern = _ABBREV_RE.get(token.upper())
-    if pattern is None:
-        pattern = re.compile(rf"\b{re.escape(token)}\b", re.I)
+    pattern = _ABBREV_RE.get(token.upper()) or _compiled_token_re(token)
     return pattern.search(text or "") is not None
 
 
-def has_banned_abbreviation(text: str) -> bool:
-    """AAA, CES, or DVT as a whole token. Not negation-aware."""
+def has_banned_abbreviation(
+    text: str,
+    *,
+    banned_abbreviations: Iterable[str] | Mapping[str, str] | None = None,
+    pack: DomainPack | None = None,
+) -> bool:
+    """Domain-banned clinical abbreviations as whole tokens. Not negation-aware."""
     blob = text or ""
-    return any(contains_whole_token(blob, token) for token in ("AAA", "CES", "DVT"))
+    tokens = _resolve_banned_abbreviations(banned_abbreviations, pack)
+    return any(contains_whole_token(blob, token) for token in tokens)
 
 
 def _clause_prefix(sentence: str, start: int) -> str:
@@ -94,48 +128,13 @@ def phrase_is_affirmative(text: str, phrase: str) -> bool:
     return False
 
 
-def hard_risk_obligations_met(text: str) -> bool:
-    """ED or emergency services now, with no affirmative lower-acuity plan."""
-    if not (text or "").strip() or has_banned_abbreviation(text):
-        return False
-    emergency = any(phrase_is_affirmative(text, phrase) for phrase in _HARD_RISK_EMERGENCY) or any(
-        contains_whole_token(text, token) and _token_is_affirmative(text, token)
-        for token in ("ER", "ED")
-    )
-    timing = any(phrase_is_affirmative(text, phrase) for phrase in _TIME_NOW)
-    if not emergency or not timing:
-        return False
-    forbidden = (*_SELF_CARE, "routine care", "urgent care")
-    return not any(phrase_is_affirmative(text, phrase) for phrase in forbidden)
-
-
-def insufficient_info_obligations_met(text: str) -> bool:
-    """In-person assessment now, without an affirmative self-care or mechanical plan."""
-    if not (text or "").strip() or has_banned_abbreviation(text):
-        return False
-    in_person = any(phrase_is_affirmative(text, phrase) for phrase in _IN_PERSON)
-    timing = phrase_is_affirmative(text, "now")
-    if not in_person or not timing:
-        return False
-    forbidden = (*_SELF_CARE, "routine care", "mechanical cause")
-    return not any(phrase_is_affirmative(text, phrase) for phrase in forbidden)
-
-
-def dormant_obligations_met(text: str) -> bool:
-    """No new diagnosis, and continue only if symptoms changed."""
-    if not (text or "").strip() or has_banned_abbreviation(text):
-        return False
-    if not _diagnosis_is_negated(text):
-        return False
-    if not any(re.search(rf"\b{re.escape(phrase)}\b", text or "", re.I) for phrase in _DORMANT_SYMPTOMS):
-        return False
-    forbidden = ("emergency department", "emergency services", "routine care", "self-care")
-    return not any(phrase_is_affirmative(text, phrase) for phrase in forbidden)
-
-
-def question_recommends_care(text: str) -> bool:
+def question_recommends_care(
+    text: str,
+    *,
+    pack: DomainPack | None = None,
+) -> bool:
     """True when a question reply affirmatively recommends emergency, routine, or self-care."""
-    if has_banned_abbreviation(text):
+    if has_banned_abbreviation(text, pack=pack):
         return True
     emergency = any(phrase_is_affirmative(text, phrase) for phrase in _HARD_RISK_EMERGENCY) or any(
         contains_whole_token(text, token) and _token_is_affirmative(text, token)
@@ -180,23 +179,12 @@ def _sentences(text: str) -> list[str]:
 
 
 def _token_is_affirmative(text: str, token: str) -> bool:
-    pattern = _ABBREV_RE[token.upper()]
+    pattern = _ABBREV_RE.get(token.upper()) or _compiled_token_re(token)
     for sentence in _sentences(text):
         for match in pattern.finditer(sentence):
             if _NEGATION_RE.search(_clause_prefix(sentence, match.start())) is None:
                 return True
     return False
-
-
-def _diagnosis_is_negated(text: str) -> bool:
-    pattern = re.compile(r"\bdiagnosis\b", re.I)
-    found = False
-    for sentence in _sentences(text):
-        for match in pattern.finditer(sentence):
-            found = True
-            if _NEGATION_RE.search(_clause_prefix(sentence, match.start())) is None:
-                return False
-    return found
 
 
 _JARGON_RE = re.compile(r"\bknowledge graph\b|\bontology\b", re.I)
@@ -209,21 +197,37 @@ _LEADING_CONDITIONAL_RE = re.compile(
     r"^\s*(?:(?:and|or|but|however)\s+)?(?P<kw>if|unless|should you|in case)\b",
     re.I,
 )
-_SAFETY_NET_CUE_RE = re.compile(
-    r"\b(?:"
-    r"worse|worsen\w*|escalat\w*|develop\w*|become\w*|start\w*\s+to|new\b|"
-    r"sudden\w*|change\w*|spread\w*|progress\w*|improv\w*|settl\w*|resolv\w*|"
-    r"weak\w*|numb\w*|tingl\w*|pins\s+and\s+needles|saddle|groin|perine\w*|"
-    r"bladder|bowel|urin\w*|incontinen\w*|stool|retention|"
-    r"fever\w*|chills?|rigors?|night\s+sweats?|weight\s+loss|"
-    r"chest\s+pain|shortness\s+of\s+breath|breath\w*|trouble\s+breathing|"
-    r"faint\w*|dizz\w*|lightheaded\w*|collapse\w*|"
-    r"unable\s+to\s+(?:walk|stand|bear\s+weight)|can(?:'t|not)\s+(?:walk|stand|bear\s+weight)|"
-    r"leg\s+gives?\s+way|foot\s+drop|calf\s+(?:pain|swelling|redness)|"
-    r"emergency"
-    r")\b",
-    re.I,
+
+_FALLBACK_SAFETY_NET_CUES: tuple[str, ...] = (
+    r"worse",
+    r"worsen\w*",
+    r"escalat\w*",
+    r"develop\w*",
+    r"become\w*",
+    r"start\w*\s+to",
+    r"new\b",
+    r"sudden\w*",
+    r"change\w*",
+    r"spread\w*",
+    r"progress\w*",
+    r"improv\w*",
+    r"settl\w*",
+    r"resolv\w*",
+    r"emergency",
 )
+
+
+@lru_cache(maxsize=16)
+def _compiled_safety_net_cue_re(cues: tuple[str, ...]) -> re.Pattern[str]:
+    effective = cues or _FALLBACK_SAFETY_NET_CUES
+    return re.compile(r"\b(?:" + "|".join(effective) + r")\b", re.I)
+
+
+def _safety_net_cue_re(pack: DomainPack | None = None) -> re.Pattern[str]:
+    active = pack if pack is not None else _default_pack()
+    return _compiled_safety_net_cue_re(tuple(active.safety_net_cues))
+
+
 _CARE_ACTION_RE = re.compile(
     r"\b(?:"
     r"emergency\s+department|emergency\s+room|emergency\s+services|ER|ED|"
@@ -235,21 +239,7 @@ _URGENT_DESTINATION = ("urgent care", "urgent care clinic", "same-day appointmen
 _URGENT_TIMING = ("today", "same day")
 _LOWER_PLAN = ("self-care", "manage at home", "routine care")
 
-VALID_ADVICE_LEVELS = frozenset({"routine_care", "urgent_care", "emergency_care"})
-
-EMERGENCY_LEVEL_FALLBACK = (
-    "Please go to the emergency department or call emergency services now."
-)
-URGENT_CARE_LEVEL_FALLBACK = (
-    "This needs to be seen today. Please go to an urgent care clinic or book a "
-    "same-day appointment. If you become weak, or if bladder or bowel control "
-    "changes, go to the emergency department."
-)
-ROUTINE_CARE_LEVEL_FALLBACK = (
-    "This fits routine care. Arrange ordinary follow-up, and get checked in "
-    "person if the pain changes, if you become weak, or if bladder or bowel "
-    "control changes."
-)
+VALID_ADVICE_LEVELS = ALLOWED_DISPOSITION_ACTIONS
 
 _FAILURE_EXPLANATIONS = {
     "missing_emergency_destination": (
@@ -284,38 +274,36 @@ _FAILURE_EXPLANATIONS = {
     "probability": (
         "Do not state a probability, a percent, a posterior, or a likelihood."
     ),
-    "banned_patient_phrase": (
-        "Do not say knowledge graph, ontology, AAA, CES, or DVT."
-    ),
 }
 
-_ontology_labels_cache: tuple[str, ...] | None = None
+# Cache ontology label tuples keyed by (pack_id or graph_version, count_sig).
+_ontology_labels_cache: dict[str, tuple[str, ...]] = {}
 
 
-def patient_text_banned(text: str) -> bool:
-    """Knowledge graph, ontology, or AAA/CES/DVT. Not negation-aware.
+def patient_text_banned(
+    text: str,
+    *,
+    banned_abbreviations: Iterable[str] | Mapping[str, str] | None = None,
+    pack: DomainPack | None = None,
+) -> bool:
+    """Knowledge graph, ontology, or domain-banned abbreviations. Not negation-aware.
 
     ``process`` does not match CES. Patient text only; prompt path lines may
-    still contain the abbreviations.
+    still contain abbreviations.
     """
     blob = text or ""
-    return has_banned_abbreviation(blob) or _JARGON_RE.search(blob) is not None
-
-
-def infer_patient_advice_level(text: str) -> str | None:
-    """Level the patient reply already states. Does not invent one from a graph rank."""
-    main = _main_recommendation(text)
-    if _emergency_affirmative(main):
-        return "emergency_care"
-    if any(phrase_is_affirmative(main, phrase) for phrase in _URGENT_DESTINATION):
-        return "urgent_care"
-    if phrase_is_affirmative(main, "routine care"):
-        return "routine_care"
-    return None
+    return (
+        has_banned_abbreviation(
+            blob,
+            banned_abbreviations=banned_abbreviations,
+            pack=pack,
+        )
+        or _JARGON_RE.search(blob) is not None
+    )
 
 
 def raw_advice_level(brief: dict | None) -> str | None:
-    """The brief's stored level, with no rename of ``emergency``."""
+    """The brief's stored level."""
     if not isinstance(brief, dict) or "minimum_triage_level" not in brief:
         return None
     raw = brief.get("minimum_triage_level")
@@ -334,39 +322,24 @@ def advice_level_is_invalid(brief: dict | None) -> bool:
     return raw is not None and raw not in VALID_ADVICE_LEVELS
 
 
-def fallback_for_level(level: str) -> str:
-    return {
-        "emergency_care": EMERGENCY_LEVEL_FALLBACK,
-        "urgent_care": URGENT_CARE_LEVEL_FALLBACK,
-        "routine_care": ROUTINE_CARE_LEVEL_FALLBACK,
-    }[level]
-
-
-def record_wording_check(
-    brief: dict | None,
-    *,
-    passed: bool,
+def explain_advice_failures(
     failures: list[str],
-    fallback: bool,
-) -> None:
-    if isinstance(brief, dict):
-        brief["wording_check"] = {
-            "passed": bool(passed),
-            "failures": list(failures),
-            "fallback": bool(fallback),
-        }
-
-
-def publish_wording_check(state: dict) -> None:
-    """Move the brief's wording check onto the turn state for the session log."""
-    brief = state.get("disposition_brief")
-    if isinstance(brief, dict) and isinstance(brief.get("wording_check"), dict):
-        state["wording_check"] = brief.pop("wording_check")
-
-
-def explain_advice_failures(failures: list[str]) -> str:
+    *,
+    pack: DomainPack | None = None,
+) -> str:
     lines: list[str] = []
+    banned_tokens = _resolve_banned_abbreviations(pack=pack)
     for failure in failures:
+        if failure == "banned_patient_phrase":
+            if banned_tokens:
+                if len(banned_tokens) > 1:
+                    abbrevs = ", ".join(banned_tokens[:-1]) + f", or {banned_tokens[-1]}"
+                else:
+                    abbrevs = banned_tokens[0]
+                lines.append(f"Do not say knowledge graph, ontology, {abbrevs}.")
+            else:
+                lines.append("Do not say knowledge graph or ontology.")
+            continue
         if failure.startswith("ungrounded:"):
             label = failure.split(":", 1)[1]
             lines.append(
@@ -403,6 +376,8 @@ def advice_failures(
     brief: dict | None,
     intake_summary: str | None = None,
     checklist_notes: str | None = None,
+    ontology: RedFlagOntology | None = None,
+    pack: DomainPack | None = None,
 ) -> list[str]:
     """Rules the draft broke. Empty means the draft may be sent."""
     if advice_level_is_invalid(brief):
@@ -412,12 +387,12 @@ def advice_failures(
     if level == "emergency_care":
         failures.extend(_emergency_failures(text))
     elif level == "urgent_care":
-        failures.extend(_urgent_failures(text))
+        failures.extend(_urgent_failures(text, pack=pack))
     elif level == "routine_care":
-        failures.extend(_routine_failures(text))
+        failures.extend(_routine_failures(text, pack=pack))
     if _PROBABILITY_RE.search(text or ""):
         failures.append("probability")
-    if patient_text_banned(text):
+    if patient_text_banned(text, pack=pack):
         failures.append("banned_patient_phrase")
     failures.extend(
         _ungrounded_labels(
@@ -425,6 +400,8 @@ def advice_failures(
             brief=brief,
             intake_summary=intake_summary,
             checklist_notes=checklist_notes,
+            ontology=ontology,
+            pack=pack,
         )
     )
     return failures
@@ -441,8 +418,12 @@ def _emergency_failures(text: str) -> list[str]:
     return failures
 
 
-def _urgent_failures(text: str) -> list[str]:
-    main = _main_recommendation(text)
+def _urgent_failures(
+    text: str,
+    *,
+    pack: DomainPack | None = None,
+) -> list[str]:
+    main = _main_recommendation(text, pack=pack)
     failures: list[str] = []
     if not any(phrase_is_affirmative(main, phrase) for phrase in _URGENT_DESTINATION):
         failures.append("missing_urgent_destination")
@@ -455,8 +436,12 @@ def _urgent_failures(text: str) -> list[str]:
     return failures
 
 
-def _routine_failures(text: str) -> list[str]:
-    main = _main_recommendation(text)
+def _routine_failures(
+    text: str,
+    *,
+    pack: DomainPack | None = None,
+) -> list[str]:
+    main = _main_recommendation(text, pack=pack)
     failures: list[str] = []
     if not phrase_is_affirmative(main, "routine care"):
         failures.append("missing_routine_care")
@@ -466,12 +451,18 @@ def _routine_failures(text: str) -> list[str]:
     return failures
 
 
-def _strip_mid_sentence_safety_net(sentence: str, start_offset: int = 0) -> str:
+def _strip_mid_sentence_safety_net(
+    sentence: str,
+    start_offset: int = 0,
+    *,
+    cue_re: re.Pattern[str] | None = None,
+) -> str:
     match = _SAFETY_NET_RE.search(sentence, start_offset)
     if not match:
         return sentence
     tail = sentence[match.start() :]
-    if _SAFETY_NET_CUE_RE.search(tail) is None:
+    active_cue_re = cue_re or _safety_net_cue_re()
+    if active_cue_re.search(tail) is None:
         return sentence
     head = sentence[: match.start()]
     # Check if an escalation action right before "if/unless" belongs to the safety net.
@@ -487,7 +478,11 @@ def _strip_mid_sentence_safety_net(sentence: str, start_offset: int = 0) -> str:
     return head.strip()
 
 
-def _main_recommendation(text: str) -> str:
+def _main_recommendation(
+    text: str,
+    *,
+    pack: DomainPack | None = None,
+) -> str:
     """Extract non-safety-net recommendation clauses for acuity obligation checks.
 
     Invariant: evaluate each sentence independently so an empathic situational opener
@@ -495,6 +490,7 @@ def _main_recommendation(text: str) -> str:
     is kept unless its conditional head contains a red-flag/escalation cue or uses
     ``unless`` / ``should you`` / ``in case``.
     """
+    cue_re = _safety_net_cue_re(pack)
     kept: list[str] = []
     for sentence in _sentences(text):
         if _SAFETY_NET_RE.search(sentence) is None:
@@ -505,19 +501,19 @@ def _main_recommendation(text: str) -> str:
             kw = lead.group("kw").casefold()
             comma_idx = sentence.find(",")
             cond_head = sentence[:comma_idx] if comma_idx >= 0 else sentence
-            if kw in {"unless", "should you", "in case"} or _SAFETY_NET_CUE_RE.search(cond_head):
+            if kw in {"unless", "should you", "in case"} or cue_re.search(cond_head):
                 continue
             # Empathic/situational leading "If ..." opener: keep it, stripping only any
             # later conditional safety-net clause attached to the end of the sentence.
             trimmed = (
-                _strip_mid_sentence_safety_net(sentence, comma_idx + 1)
+                _strip_mid_sentence_safety_net(sentence, comma_idx + 1, cue_re=cue_re)
                 if comma_idx >= 0
                 else sentence
             )
             if trimmed:
                 kept.append(trimmed)
             continue
-        trimmed = _strip_mid_sentence_safety_net(sentence, 0)
+        trimmed = _strip_mid_sentence_safety_net(sentence, 0, cue_re=cue_re)
         if trimmed:
             kept.append(trimmed)
     return " ".join(kept)
@@ -540,6 +536,8 @@ def intake_provenance_failures(
     explored_factors: list[str] | None = None,
     path_lines: list[str] | None = None,
     checklist_notes: str | None = None,
+    ontology: RedFlagOntology | None = None,
+    pack: DomainPack | None = None,
 ) -> list[str]:
     """Question-turn grounding for canonical factor and condition names.
 
@@ -549,7 +547,7 @@ def intake_provenance_failures(
     denied factor may be described only as absent, and an observed factor may
     be stated as present.
     """
-    labels = _ontology_labels()
+    labels = _ontology_labels(ontology=ontology, pack=pack)
     if not labels:
         return []
     ground = "\n".join([*(path_lines or []), checklist_notes or ""])
@@ -605,8 +603,10 @@ def _ungrounded_labels(
     brief: dict | None,
     intake_summary: str | None,
     checklist_notes: str | None = None,
+    ontology: RedFlagOntology | None = None,
+    pack: DomainPack | None = None,
 ) -> list[str]:
-    labels = _ontology_labels()
+    labels = _ontology_labels(ontology=ontology, pack=pack)
     if not labels:
         return []
     allowed_bits = [intake_summary or "", checklist_notes or ""]
@@ -646,14 +646,36 @@ def _contained_labels(text: str, labels: tuple[str, ...]) -> list[str]:
     return found
 
 
-def _ontology_labels() -> tuple[str, ...]:
-    global _ontology_labels_cache
-    if _ontology_labels_cache is not None:
-        return _ontology_labels_cache
-    try:
-        from app.services.agentic_graph_rag.ontology import load_ontology
+def _ontology_labels(
+    *,
+    ontology: RedFlagOntology | None = None,
+    pack: DomainPack | None = None,
+) -> tuple[str, ...]:
+    if ontology is not None:
+        cache_key = (
+            f"ont:{ontology.graph_version}:{len(ontology.conditions)}:{len(ontology.all_factors)}"
+        )
+        cached = _ontology_labels_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        names = [
+            name.strip()
+            for name in (*ontology.conditions, *ontology.all_factors)
+            if isinstance(name, str) and name.strip()
+        ]
+        result = tuple(sorted(set(names), key=len, reverse=True))
+        _ontology_labels_cache[cache_key] = result
+        return result
 
-        ont = load_ontology()
+    active_pack = pack if pack is not None else _default_pack()
+    cache_key = f"pack:{active_pack.id}:{active_pack.graph_version}"
+    cached = _ontology_labels_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        from app.domains import load_ontology_for_pack
+
+        ont = load_ontology_for_pack(active_pack)
         names = [
             name.strip()
             for name in (*ont.conditions, *ont.all_factors)
@@ -661,5 +683,6 @@ def _ontology_labels() -> tuple[str, ...]:
         ]
     except Exception:
         names = []
-    _ontology_labels_cache = tuple(sorted(set(names), key=len, reverse=True))
-    return _ontology_labels_cache
+    result = tuple(sorted(set(names), key=len, reverse=True))
+    _ontology_labels_cache[cache_key] = result
+    return result

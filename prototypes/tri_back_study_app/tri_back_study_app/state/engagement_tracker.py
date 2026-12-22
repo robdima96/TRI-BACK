@@ -44,16 +44,30 @@ def feedback_tallies(messages: list[dict[str, Any]]) -> tuple[int, int]:
 
 
 class EngagementTracker:
-    def __init__(self, idle_timeout_sec: float = 60.0) -> None:
+    def __init__(
+        self,
+        idle_timeout_sec: float = 60.0,
+        *,
+        last_active: float | None = None,
+        active_accum: float = 0.0,
+    ) -> None:
         self.idle_timeout_sec = idle_timeout_sec
-        self._last_active = time.monotonic()
-        self._active_accum = 0.0
+        self._last_active = time.monotonic() if last_active is None else float(last_active)
+        self._active_accum = max(0.0, float(active_accum))
         self._composer_started: float | None = None
         self._idle_before_turn = 0.0
 
+    @property
+    def last_active(self) -> float:
+        return self._last_active
+
+    @property
+    def active_accum(self) -> float:
+        return self._active_accum
+
     def mark_active(self) -> None:
         now = time.monotonic()
-        gap = now - self._last_active
+        gap = max(0.0, now - self._last_active)
         if gap <= self.idle_timeout_sec:
             self._active_accum += gap
         self._last_active = now
@@ -67,7 +81,7 @@ class EngagementTracker:
         return (time.perf_counter() - self._composer_started) * 1000.0
 
     def note_idle_before_turn(self) -> None:
-        gap = time.monotonic() - self._last_active
+        gap = max(0.0, time.monotonic() - self._last_active)
         self._idle_before_turn = gap if gap > self.idle_timeout_sec else 0.0
 
     def time_on_task_sec(self) -> float:

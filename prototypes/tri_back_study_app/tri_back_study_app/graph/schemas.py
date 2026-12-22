@@ -6,8 +6,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+ChecklistItemDump = dict[str, Any]
+
 GraphNodeLabel = Literal["Factor", "Condition", "Chunk"]
-TraversalMode = Literal["traversal", "intake_gap"]
 TraversalAction = Literal[
     "checklist_item",
     "match_factor",
@@ -17,8 +18,6 @@ TraversalAction = Literal[
     "traverse_mediated",
     "evidence_link",
     "aggregate_conditions",
-    "graph_gap",
-    "ask_factor",
     "deny_factor",
 ]
 
@@ -67,7 +66,7 @@ class TraversalStep(BaseModel):
     step: int
     action: TraversalAction
     # Dumped checklist rows include bool flags (e.g. confirmed).
-    checklist_item: dict[str, str | bool | int | None] | None = None
+    checklist_item: ChecklistItemDump | None = None
     factor: str | None = None
     condition: str | None = None
     mediator: str | None = None
@@ -79,6 +78,24 @@ class TraversalStep(BaseModel):
     node_refs: list[NodeRef] = Field(default_factory=list)
     edge_refs: list[EdgeRef] = Field(default_factory=list)
     note: str | None = None
+
+
+class FactorMention(BaseModel):
+    """One factor mention inside a checklist item (span-scoped polarity)."""
+
+    factor_name: str
+    polarity: Literal["affirmed", "denied"]
+    match_method: str = "regex"
+    match_score: float = 0.0
+
+
+class FactorMatch(BaseModel):
+    checklist_item: ChecklistItemDump
+    factor_name: str | None = None
+    match_method: str = "none"
+    match_score: float = 0.0
+    polarity: Literal["affirmed", "denied"] | None = None
+    mentions: list[FactorMention] = Field(default_factory=list)
 
 
 class ConditionRisk(BaseModel):
@@ -95,6 +112,8 @@ class ConditionTraversal(BaseModel):
     rank: int = Field(ge=1, default=1)
     path_count: int = Field(ge=0, default=0)
     supporting_factors: list[str] = Field(default_factory=list)
+    scoring_factors: list[str] = Field(default_factory=list)
+    specific_factors: list[str] = Field(default_factory=list)
     steps: list[TraversalStep] = Field(default_factory=list)
     highlight: GraphHighlight = Field(default_factory=GraphHighlight)
     nodes: list[GraphNode] = Field(default_factory=list)
@@ -103,12 +122,14 @@ class ConditionTraversal(BaseModel):
 
 class GraphTraversalTrace(BaseModel):
     trace_id: str
-    mode: TraversalMode = "traversal"
+    mode: str = "traversal"
     title: str = ""
     # ``agentic`` means visit order, not a heuristic rank. Empty on older traces.
     inference: str = ""
-    graph_version: str = "red_flags/v1"
+    graph_version: str = ""
+    checklist_items: list[ChecklistItemDump] = Field(default_factory=list)
     matched_factors: list[str] = Field(default_factory=list)
+    unmatched_items: list[ChecklistItemDump] = Field(default_factory=list)
     candidate_conditions: list[str] = Field(default_factory=list)
     # Disposition agent's conclusion. Empty on older traces and on walks
     # that did not record one. Arm 2 names this, not every opened condition.
@@ -120,25 +141,3 @@ class GraphTraversalTrace(BaseModel):
     highlight: GraphHighlight = Field(default_factory=GraphHighlight)
     nodes: list[GraphNode] = Field(default_factory=list)
     edges: list[GraphEdge] = Field(default_factory=list)
-
-    def to_visualization_payload(self) -> dict[str, Any]:
-        return {
-            "traceId": self.trace_id,
-            "mode": self.mode,
-            "title": self.title,
-            "graphVersion": self.graph_version,
-            "matchedFactors": self.matched_factors,
-            "candidateConditions": self.candidate_conditions,
-            "conditionRisks": [risk.model_dump() for risk in self.condition_risks],
-            "conditionTraversals": [
-                traversal.model_dump() for traversal in self.condition_traversals
-            ],
-            "sharedSteps": [step.model_dump() for step in self.shared_steps],
-            "steps": [step.model_dump() for step in self.steps],
-            "highlight": {
-                "nodeIds": self.highlight.node_ids,
-                "edgeIds": self.highlight.edge_ids,
-            },
-            "nodes": [node.model_dump() for node in self.nodes],
-            "edges": [edge.model_dump() for edge in self.edges],
-        }

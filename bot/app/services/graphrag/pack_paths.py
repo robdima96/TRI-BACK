@@ -1,0 +1,47 @@
+"""Default filesystem paths for the local clinical knowledge-graph pack."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_BOT_ENV = _REPO_ROOT / "bot" / ".env"
+
+_KB_MANUAL = (
+    _REPO_ROOT / "bot" / "Knowledge Base" / "Red Flags" / "chunks" / "manual"
+)
+_DEFAULT_CSV = _KB_MANUAL / "red_flags_edges_v6_2026.12.20.csv"
+_DEFAULT_INVENTORY = _KB_MANUAL / "red_flags_inventory_v6_2026.12.20.json"
+_DEFAULT_FACTORS = _KB_MANUAL / "red_flags_factors_v6_2026.12.20.csv"
+
+
+def resolve_env_path(var_name: str, fallback: Path) -> Path:
+    """Resolve ``TRI_BACK_GRAPH_*`` from environment or ``bot/.env``."""
+    # bot/.env is authoritative for TRI-BACK graph pointers; do not override
+    # already-exported process env (tests / CLI overrides).
+    if _BOT_ENV.is_file():
+        load_dotenv(_BOT_ENV, override=False)
+    raw = (os.environ.get(var_name) or "").strip()
+    if not raw:
+        return fallback
+    path = Path(raw)
+    if not path.is_absolute():
+        path = (_REPO_ROOT / path).resolve()
+    else:
+        path = path.resolve()
+    return path
+
+
+DEFAULT_INVENTORY_PATH = resolve_env_path("TRI_BACK_GRAPH_INVENTORY", _DEFAULT_INVENTORY)
+DEFAULT_CSV_PATH = resolve_env_path("TRI_BACK_GRAPH_CSV", _DEFAULT_CSV)
+DEFAULT_FACTORS_PATH = resolve_env_path("TRI_BACK_GRAPH_FACTORS", _DEFAULT_FACTORS)
+
+__all__ = [
+    "DEFAULT_CSV_PATH",
+    "DEFAULT_FACTORS_PATH",
+    "DEFAULT_INVENTORY_PATH",
+    "resolve_env_path",
+]

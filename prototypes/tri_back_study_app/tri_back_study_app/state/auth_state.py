@@ -131,7 +131,7 @@ class AuthState(rx.State):
 
     @rx.event(background=True)
     async def ping_bot_warmup(self):
-        """Fire-and-forget wake of the bot service (GliNER / Vertex lifespan)."""
+        """Fire-and-forget wake of the bot service (graph / Vertex lifespan)."""
         await ping_bot_ready()
 
     @rx.event
@@ -207,13 +207,6 @@ class AuthState(rx.State):
         self.login_error = ""
         self.logout_confirming = False
         self._logout_arm_id = 0
-
-    @rx.event
-    def set_admin_arm(self, arm: str):
-        try:
-            self.admin_selected_arm = int(arm)
-        except ValueError:
-            pass
 
     def _end_session(self) -> None:
         """Revoke the cookie token and stamp the session file."""

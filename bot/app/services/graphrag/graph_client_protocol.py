@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from app.services.graphrag.schemas import GraphEdge, GraphNode
@@ -29,16 +29,25 @@ class PathSegment:
     describes_element_id: str | None = None
     applies_element_id: str | None = None
     is_specific: bool = False
+    evidence: str = ""
+    evidence_level: str = ""
+    citation: dict[str, str] = field(default_factory=dict)
 
 
-def format_path_segment(segment: PathSegment) -> str:
+def format_path_segment(
+    segment: PathSegment, *, include_specific: bool = False
+) -> str:
     """Same path line the agent tools put in observations."""
     if segment.via_mediation and segment.mediator:
-        return (
+        base = (
             f"{segment.factor} -[{segment.relationship}]-> "
             f"{segment.mediator} -> {segment.condition}"
         )
-    return f"{segment.factor} -[{segment.relationship}]-> {segment.condition}"
+    else:
+        base = f"{segment.factor} -[{segment.relationship}]-> {segment.condition}"
+    if include_specific and segment.is_specific:
+        return f"{base} [specific]"
+    return base
 
 
 class GraphTraversalClient(Protocol):

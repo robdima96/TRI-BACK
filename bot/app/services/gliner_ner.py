@@ -59,13 +59,12 @@ def gliner_configured() -> bool:
 
 def _get_gliner_model() -> Any:
     global _gliner_model
+    if not settings.local_encoders_load:
+        return None
     if _gliner_model is False:
         return None
     if _gliner_model is not None:
         return _gliner_model
-    if not settings.ner_load or not settings.gliner_load:
-        _gliner_model = False
-        return None
     if not gliner_configured():
         d = gliner_model_dir()
         cfg = d / "gliner_config.json"
