@@ -36,7 +36,7 @@ def public_reflex_settings(*, public: bool) -> dict:
     """Local ports, or same-origin API URL for the Cloud Run / Caddy export.
 
     Public mode must not bake a hostname into ``api_url``. The browser already
-    opened the study host; Caddy proxies ``/_event`` on that same origin.
+    opened the study host; Caddy proxies ``/_event`` and ``/_reflex`` on that same origin.
     """
     if not public:
         return {
@@ -47,7 +47,8 @@ def public_reflex_settings(*, public: bool) -> dict:
         }
     # Do not set api_url/deploy_url. An empty string makes `reflex export`
     # fail (Invalid URL: "/_event"). Omitting them keeps the hostname out of
-    # the image; the browser uses this page origin and Caddy proxies /_event.
+    # the image; the browser uses this page origin and Caddy proxies /_event
+    # and /_reflex/session.
     return {
         "backend_port": 8000,
         "cors_allowed_origins": ["*"],

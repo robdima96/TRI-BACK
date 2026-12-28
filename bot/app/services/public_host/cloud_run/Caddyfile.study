@@ -5,7 +5,8 @@
 
 encode gzip
 
-@backend_routes path /_event /_event/* /ping /_upload /_upload/* /_health /_health/*
+# Reflex 0.12 issues the browser session at POST /_reflex/session before /_event.
+@backend_routes path /_event /_event/* /_reflex /_reflex/* /ping /_upload /_upload/* /_health /_health/*
 handle @backend_routes {
 	reverse_proxy 127.0.0.1:8000 {
 		transport http {
