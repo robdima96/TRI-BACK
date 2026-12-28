@@ -54,6 +54,12 @@ from eval_runner import (
     run_in_background,
     run_is_busy,
 )
+from gold_labels import (
+    StaleGoldError,
+    any_validated_cards,
+    assert_validated_gold_current,
+    live_csv_sha256,
+)
 from session_index import (
     build_chat_turns,
     compact_turn_for_popup,
@@ -248,6 +254,61 @@ def _card_list(run_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
     listed = _read_json(run_dir / "card_paths.json", [])
     paths = [Path(item) for item in listed]
     return load_card_paths(paths)
+
+
+def _validated_csv_path() -> Path:
+    return HERE / "osce_cards_validated_cases.csv"
+
+
+def _validated_cards_dir() -> Path:
+    return HERE / "cards"
+
+
+def _require_fresh_validated_gold(loaded: list[tuple[Path, dict[str, Any]]]) -> str | None:
+    """Fail closed when a run would score validated cards that lag the CSV."""
+    cards = [card for _path, card in loaded]
+    if not any_validated_cards(cards):
+        return None
+    try:
+        return assert_validated_gold_current(
+            csv_path=_validated_csv_path(),
+            cards_dir=_validated_cards_dir(),
+            loaded_cards=cards,
+        )
+    except StaleGoldError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _snapshot_run_cards(
+    run_dir: Path, loaded: list[tuple[Path, dict[str, Any]]]
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Copy the cards this run will score into ``run_dir/cards``."""
+    dest_dir = run_dir / "cards"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    used: set[str] = set()
+    snapped: list[tuple[Path, dict[str, Any]]] = []
+    for src, card in loaded:
+        name = Path(src.name).name
+        if not name.lower().endswith(".json"):
+            name = f"{card.get('case_id') or src.stem}.json"
+        if name in used:
+            name = f"{card.get('case_id') or src.stem}.json"
+        used.add(name)
+        dest = dest_dir / name
+        if src.resolve() != dest.resolve():
+            shutil.copy2(src, dest)
+        snapped.append((dest, card))
+    return snapped
+
+
+def _record_gold_provenance(
+    run_dir: Path, *, csv_sha256: str | None, card_count: int
+) -> None:
+    manifest = _load_run_manifest(run_dir)
+    manifest["gold_csv_sha256"] = csv_sha256 or ""
+    manifest["gold_card_count"] = card_count
+    manifest["gold_snapshot_at"] = datetime.now(timezone.utc).isoformat()
+    _write_json(run_dir / "run_manifest.json", manifest)
 
 
 def _start(run_dir: Path, cfg: DialogueConfig, prompt: str) -> None:
@@ -726,12 +787,15 @@ async def runs_create(request: Request) -> RedirectResponse:
         preflight([card for _path, card in loaded], cfg)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    gold_sha = _require_fresh_validated_gold(loaded)
     run_id = uuid.uuid4().hex[:12]
     run_dir = RUNS / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    loaded = _snapshot_run_cards(run_dir, loaded)
     _write_json(run_dir / "card_paths.json", [str(path) for path, _card in loaded])
     prompt = str(form.get("prompt") or "") or _default_prompt()
     _save_inputs(run_dir, cfg, prompt)
+    _record_gold_provenance(run_dir, csv_sha256=gold_sha, card_count=len(loaded))
     _write_json(OUTPUTS / "last_config.json", cfg.to_dict())
     _write_json(
         run_dir / "status.json",
@@ -792,6 +856,7 @@ def start_validated_suite() -> RedirectResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _write_json(run_dir / "card_paths.json", [str(path) for path, _card in built])
     _save_inputs(run_dir, cfg, prompt)
+    _record_gold_provenance(run_dir, csv_sha256=digest, card_count=len(built))
     _write_json(OUTPUTS / "last_config.json", cfg.to_dict())
     _write_json(
         run_dir / "status.json",
@@ -819,6 +884,8 @@ def metrics_page(request: Request, run_id: str) -> HTMLResponse:
     per_case, suite = _collect_run_cases(run_dir, cfg)
     manifest = _load_run_manifest(run_dir)
     when, _sort_ts = _run_when(run_dir, status)
+    run_gold_sha = str(manifest.get("gold_csv_sha256") or "")
+    current_gold_sha = live_csv_sha256(_validated_csv_path()) or ""
     return templates.TemplateResponse(
         request,
         "metrics.html",
@@ -834,6 +901,11 @@ def metrics_page(request: Request, run_id: str) -> HTMLResponse:
             "card_files": [path.name for path, _card in _card_list(run_dir)],
             "busy": run_is_busy(),
             "patient_ready": patient_agent_available(),
+            "gold_csv_sha256": run_gold_sha,
+            "live_csv_sha256": current_gold_sha,
+            "gold_csv_stale": bool(
+                run_gold_sha and current_gold_sha and run_gold_sha != current_gold_sha
+            ),
         },
     )
 
@@ -1023,7 +1095,9 @@ async def upload_cards(run_id: str, request: Request) -> RedirectResponse:
         preflight([card for _path, card in loaded], DialogueConfig())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    gold_sha = _require_fresh_validated_gold(loaded)
     _write_json(run_dir / "card_paths.json", [str(path) for path, _card in loaded])
+    _record_gold_provenance(run_dir, csv_sha256=gold_sha, card_count=len(loaded))
     return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics", status_code=303)
 
 

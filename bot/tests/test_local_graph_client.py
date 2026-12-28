@@ -49,9 +49,9 @@ def test_get_graph_client_is_process_wide_singleton():
     assert c is not a
 
 
-def test_parse_evidence_citation_covers_all_91_v6_rows():
+def test_parse_evidence_citation_covers_all_97_v6_rows():
     rows = load_chunks(DEFAULT_CSV_PATH)
-    assert len(rows) == 91
+    assert len(rows) == 97
     by_id = {row.chunk_id: row for row in rows}
 
     # Check every single v6 row parses cleanly with no raw "tbd" leaking through

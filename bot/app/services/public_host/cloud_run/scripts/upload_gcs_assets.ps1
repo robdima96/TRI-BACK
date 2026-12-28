@@ -26,9 +26,9 @@ if (-not $RepoRoot) {
   $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..\..\..\..")).Path
 }
 
-$GraphCsv = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_edges_v6_2026.12.20.csv"
-$GraphFactors = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_factors_v6_2026.12.20.csv"
-$GraphInv = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_inventory_v6_2026.12.20.json"
+$GraphCsv = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_edges_v6_2026.12.25.csv"
+$GraphFactors = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_factors_v6_2026.12.25.csv"
+$GraphInv = Join-Path $RepoRoot "bot\Knowledge Base\Red Flags\chunks\manual\red_flags_inventory_v6_2026.12.25.json"
 
 if (-not (Test-Path $GraphCsv)) { throw "Missing graph CSV: $GraphCsv" }
 if (-not (Test-Path $GraphFactors)) { throw "Missing factors CSV: $GraphFactors" }
@@ -75,9 +75,9 @@ if (-not $exists) {
 }
 
 Write-Host "Uploading knowledge graph v6 ..."
-gcloud storage cp "$GraphCsv" "$bucketUri/graph/v6/red_flags_edges_v6_2026.12.20.csv"
-gcloud storage cp "$GraphFactors" "$bucketUri/graph/v6/red_flags_factors_v6_2026.12.20.csv"
-gcloud storage cp "$GraphInv" "$bucketUri/graph/v6/red_flags_inventory_v6_2026.12.20.json"
+gcloud storage cp "$GraphCsv" "$bucketUri/graph/v6/red_flags_edges_v6_2026.12.25.csv"
+gcloud storage cp "$GraphFactors" "$bucketUri/graph/v6/red_flags_factors_v6_2026.12.25.csv"
+gcloud storage cp "$GraphInv" "$bucketUri/graph/v6/red_flags_inventory_v6_2026.12.25.json"
 
 if ($IncludeLocalEncoders) {
   if ($GliNERDir) {
@@ -102,9 +102,9 @@ Remove-Item $tmp.FullName -Force
 
 Write-Host ""
 Write-Host "Done. Mount gs://$Bucket at /mnt/tri-back on tri-back."
-Write-Host "  TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v6/red_flags_edges_v6_2026.12.20.csv"
-Write-Host "  TRI_BACK_GRAPH_FACTORS=/mnt/tri-back/graph/v6/red_flags_factors_v6_2026.12.20.csv"
-Write-Host "  TRI_BACK_GRAPH_INVENTORY=/mnt/tri-back/graph/v6/red_flags_inventory_v6_2026.12.20.json"
+Write-Host "  TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v6/red_flags_edges_v6_2026.12.25.csv"
+Write-Host "  TRI_BACK_GRAPH_FACTORS=/mnt/tri-back/graph/v6/red_flags_factors_v6_2026.12.25.csv"
+Write-Host "  TRI_BACK_GRAPH_INVENTORY=/mnt/tri-back/graph/v6/red_flags_inventory_v6_2026.12.25.json"
 Write-Host "  TRI_BACK_SESSION_STORE_DIR=/mnt/tri-back/sessions"
 if ($IncludeLocalEncoders) {
   Write-Host "  TRI_BACK_LOCAL_ENCODERS=1"

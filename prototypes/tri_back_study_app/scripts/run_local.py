@@ -209,6 +209,21 @@ def _ensure_venv(root: Path) -> Path:
     return python
 
 
+def pin_sqlite_hot_reload_exclude(root: Path) -> str:
+    """Keep SQLite under data/ out of Reflex watch (login writes otherwise recompile)."""
+    data_dir = (root / "data").resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    existing = [
+        p for p in (os.environ.get("REFLEX_HOT_RELOAD_EXCLUDE_PATHS") or "").split(os.pathsep) if p
+    ]
+    data_s = str(data_dir)
+    if data_s not in existing:
+        existing.append(data_s)
+    joined = os.pathsep.join(existing)
+    os.environ["REFLEX_HOT_RELOAD_EXCLUDE_PATHS"] = joined
+    return joined
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Launch the local TRI-BACK study UI")
     parser.add_argument(
@@ -238,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
+    pin_sqlite_hot_reload_exclude(ROOT)
     reflex_cmd = [str(python), "-m", "reflex", "run", *reflex_run_args(extra)]
     print(f"Starting study UI at http://localhost:{FRONTEND_PORT}", flush=True)
     print(f"Reflex WebSocket backend: http://127.0.0.1:{BACKEND_PORT}", flush=True)

@@ -4,11 +4,14 @@ from unittest.mock import patch
 
 from langchain_core.messages import AIMessage, HumanMessage
 
+from app.domains import get_domain_pack, load_ontology_for_pack
 from app.orchestrator.dormant import (
     DORMANT_PHASE,
     DORMANT_REPLY,
     INTAKE_PHASE,
+    detect_grounded_change,
     detect_symptom_change,
+    red_flag_scoring_factors,
 )
 from app.orchestrator.graph import build_chat_graph
 from app.orchestrator.messages import transcript_from_messages, user_message_count
@@ -46,6 +49,88 @@ def test_detect_change_yes_and_new_symptom_row():
         message="Pain is now going down my leg",
         prior_checklist=prior,
         merged_checklist=merged,
+    )
+
+
+def _low_back_red_flag_factors() -> frozenset[str]:
+    pack = get_domain_pack()
+    ontology = load_ontology_for_pack(pack)
+    return red_flag_scoring_factors(ontology, default_condition=pack.default_condition)
+
+
+def test_grounded_change_counts_new_other_chart_row():
+    prior = [{"text": "low back pain", "kind": "symptom", "source": "profile", "label": "symptom"}]
+    merged = prior + [
+        {
+            "text": "noticed a decrease in height",
+            "kind": "other",
+            "source": "llm",
+            "label": "other",
+            "confirmed": True,
+            "verbatim": "i noticed a decrease in height",
+        }
+    ]
+    assert detect_grounded_change(
+        prior_checklist=prior,
+        merged_checklist=merged,
+        prior_factor_states={},
+        merged_factor_states={},
+        red_flag_factors=_low_back_red_flag_factors(),
+    )
+
+
+def test_grounded_change_counts_newly_affirmed_previous_fracture():
+    red_flags = _low_back_red_flag_factors()
+    assert "Previous fracture" in red_flags
+    assert detect_grounded_change(
+        prior_checklist=[],
+        merged_checklist=[],
+        prior_factor_states={"Age over 50": "affirmed"},
+        merged_factor_states={
+            "Age over 50": "affirmed",
+            "Previous fracture": "affirmed",
+        },
+        red_flag_factors=red_flags,
+    )
+
+
+def test_grounded_change_ignores_denied_factor_and_negated_chart_row():
+    red_flags = _low_back_red_flag_factors()
+    prior = [{"text": "low back pain", "kind": "symptom", "source": "profile", "label": "symptom"}]
+    merged = prior + [
+        {
+            "text": "no fever",
+            "kind": "other",
+            "source": "llm",
+            "label": "other",
+            "confirmed": True,
+            "verbatim": "i haven't had any fever",
+        }
+    ]
+    assert (
+        detect_grounded_change(
+            prior_checklist=prior,
+            merged_checklist=merged,
+            prior_factor_states={},
+            merged_factor_states={"Fever": "denied"},
+            red_flag_factors=red_flags,
+        )
+        is False
+    )
+
+
+def test_grounded_change_ignores_mechanical_only_factor():
+    red_flags = _low_back_red_flag_factors()
+    assert "Fluctuating pain" not in red_flags
+    assert (
+        detect_grounded_change(
+            prior_checklist=[],
+            merged_checklist=[],
+            prior_factor_states={},
+            merged_factor_states={"Fluctuating pain": "affirmed"},
+            red_flag_factors=red_flags,
+        )
+        is False
     )
 
 

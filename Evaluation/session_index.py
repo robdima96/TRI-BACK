@@ -501,6 +501,119 @@ def _extract_decide_thought(
     return ""
 
 
+_RAW_ORCH_KEYS = (
+    "consultation_phase",
+    "disposition_mode",
+    "question_mode",
+    "question_reason",
+    "asked_factors",
+    "asked_bundle_condition",
+    "slots_being_asked",
+    "questions_asked",
+    "escalated",
+    "safety_reason",
+)
+
+
+def _extraction_from_raw_turn(
+    raw_payload: dict[str, Any] | None,
+    turn_index: Any,
+) -> dict[str, Any] | None:
+    if not isinstance(raw_payload, dict):
+        return None
+    direct = raw_payload.get("turn_extraction")
+    if isinstance(direct, dict) and direct:
+        return direct
+    history = raw_payload.get("extraction_history")
+    if isinstance(history, list) and history:
+        if isinstance(turn_index, int):
+            for entry in history:
+                if isinstance(entry, dict) and entry.get("turn_index") == turn_index:
+                    return entry
+            if 1 <= turn_index <= len(history) and isinstance(history[turn_index - 1], dict):
+                return history[turn_index - 1]
+        last = history[-1]
+        if isinstance(last, dict):
+            return last
+    return None
+
+
+def _orchestrator_from_raw_turn(raw_payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw_payload, dict):
+        return None
+    if not any(key in raw_payload for key in _RAW_ORCH_KEYS):
+        return None
+    return {
+        "consultation_phase": raw_payload.get("consultation_phase"),
+        "disposition_mode": raw_payload.get("disposition_mode"),
+        "question_mode": raw_payload.get("question_mode"),
+        "question_reason": raw_payload.get("question_reason"),
+        "asked_factors": raw_payload.get("asked_factors") or [],
+        "asked_bundle_condition": raw_payload.get("asked_bundle_condition"),
+        "slots_being_asked": raw_payload.get("slots_being_asked") or [],
+        "questions_asked": raw_payload.get("questions_asked"),
+        "escalated": raw_payload.get("escalated"),
+        "safety_reason": raw_payload.get("safety_reason"),
+    }
+
+
+def _disposition_from_raw_turn(
+    raw_turn: dict[str, Any] | None,
+    raw_payload: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(raw_payload, dict):
+        return None
+    nested_brief = (
+        raw_payload.get("disposition_brief")
+        if isinstance(raw_payload.get("disposition_brief"), dict)
+        else {}
+    )
+    has_disp_signal = bool(
+        raw_payload.get("disposition_turn")
+        or (isinstance(raw_turn, dict) and raw_turn.get("kind") == "disposition")
+        or nested_brief
+        or any(
+            raw_payload.get(k)
+            for k in (
+                "primary_condition",
+                "triage_level",
+                "graph_minimum_triage_level",
+                "agent_triage_level",
+                "agent_triage_reason",
+            )
+        )
+    )
+    if not has_disp_signal:
+        return None
+
+    brief: dict[str, Any] = dict(nested_brief)
+    field_map = (
+        ("primary_condition", "primary_condition"),
+        ("graph_minimum_triage_level", "graph_minimum_triage_level"),
+        ("agent_triage_level", "agent_triage_level"),
+        ("triage_level", "minimum_triage_level"),
+        ("triage_escalated_by_agent", "triage_escalated_by_agent"),
+        ("agent_below_floor_clamped", "agent_below_floor_clamped"),
+        ("agent_triage_reason", "agent_triage_reason"),
+    )
+    for src_key, dst_key in field_map:
+        if dst_key in brief and brief[dst_key] not in (None, ""):
+            continue
+        if src_key in raw_payload and raw_payload[src_key] not in (None, ""):
+            brief[dst_key] = raw_payload[src_key]
+    if (
+        "agent_below_floor_clamped" not in brief
+        and isinstance(raw_turn, dict)
+        and "agent_below_floor_clamped" in raw_turn
+    ):
+        brief["agent_below_floor_clamped"] = bool(raw_turn["agent_below_floor_clamped"])
+
+    return {
+        "question_reason": raw_payload.get("question_reason"),
+        "disposition_brief": brief,
+    }
+
+
 def compact_turn_for_popup(
     turn: dict[str, Any],
     *,
@@ -510,8 +623,19 @@ def compact_turn_for_popup(
 
     Omits bulky nested fields (``graph_traversal``, ``agent_trace``, full
     ``evidence_factors``, ``factor_states`` maps) so HTML responses stay small.
+    When no local ``bot_session.json`` is available (for example remote Cloud
+    Run evaluation runs), falls back to the ``ChatResponse`` payload stored on
+    ``raw_turn["raw"]`` so Turn audit still populates.
     """
+    raw_payload = (
+        raw_turn.get("raw")
+        if isinstance(raw_turn, dict) and isinstance(raw_turn.get("raw"), dict)
+        else None
+    )
+
     ext = turn.get("extraction")
+    if not isinstance(ext, dict):
+        ext = _extraction_from_raw_turn(raw_payload, turn.get("turn_index"))
     slim_ext: dict[str, Any] | None = None
     if isinstance(ext, dict):
         slim_ext = {
@@ -529,6 +653,8 @@ def compact_turn_for_popup(
         }
 
     orch = turn.get("orchestrator")
+    if not isinstance(orch, dict):
+        orch = _orchestrator_from_raw_turn(raw_payload)
     slim_orch: dict[str, Any] | None = None
     if isinstance(orch, dict):
         slim_orch = {
@@ -545,6 +671,8 @@ def compact_turn_for_popup(
         }
 
     disp = turn.get("disposition")
+    if not isinstance(disp, dict):
+        disp = _disposition_from_raw_turn(raw_turn, raw_payload)
     slim_disp: dict[str, Any] | None = None
     if isinstance(disp, dict):
         brief = disp.get("disposition_brief")
@@ -578,10 +706,14 @@ def compact_turn_for_popup(
     has_rail_or_clamp = any(bool(ev.get("is_rail_or_clamp")) for ev in events)
     decide_thought = _extract_decide_thought(orch, disp, raw_turn)
 
+    assistant_ts = turn.get("assistant_timestamp")
+    if not assistant_ts and isinstance(ext, dict):
+        assistant_ts = ext.get("timestamp")
+
     result: dict[str, Any] = {
         "turn_index": turn.get("turn_index"),
         "user_timestamp": turn.get("user_timestamp"),
-        "assistant_timestamp": turn.get("assistant_timestamp"),
+        "assistant_timestamp": assistant_ts,
         "extraction": slim_ext,
         "orchestrator": slim_orch,
         "disposition": slim_disp,

@@ -46,8 +46,11 @@ from app.domains import (
 from app.orchestrator.closing_prompt import (
     CLOSING_SYMPTOM_PROMPT,
     apply_closing_prompt,
+    clear_pending_disposition,
     offer_closing_prompt,
+    pending_disposition_from_state,
     release_closing_wait,
+    snapshot_pending_disposition,
 )
 from app.orchestrator.dormant import DORMANT_PHASE, INTAKE_PHASE
 from app.schemas import ChunkMatch
@@ -658,7 +661,11 @@ def decide_next_action(
     ontology: RedFlagOntology,
     model: Any = None,
 ) -> DecideOutcome:
-    """Run pre-LLM budget checks, Step 2 LLM decide (1 retry), safety rails, and closing prompt."""
+    """Run pre-LLM budget checks, Step 2 LLM decide (1 retry), safety rails, and closing prompt.
+
+    When the patient confirms the closing prompt and a saved close is present,
+    skip Step 2 and return that locked advise so Step 3 can word it.
+    """
     active_pack = pack if pack is not None else pack_from_state(state)
     system_instruction = active_pack.load_system_instruction()
     mode = _normalize_disposition_mode(
@@ -670,6 +677,24 @@ def decide_next_action(
         bool(state.get("awaiting_closing_symptoms"))
         and not bool(state.get("symptoms_changed"))
     )
+    pending = pending_disposition_from_state(state) if closing_confirmed else None
+    if pending is not None:
+        return DecideOutcome(
+            decision="advise",
+            thought=pending["thought"],
+            concluded_condition=pending["concluded_condition"],
+            triage_level=pending["triage_level"],
+            graph_minimum_triage_level=pending["graph_minimum_triage_level"],
+            agent_triage_level=pending["agent_triage_level"],
+            cited_factors=list(pending["cited_factors"]),
+            rationale=pending["rationale"],
+            question_reason=(
+                "amie_kg:advise_bayesian" if mode == "bayesian" else "amie_kg:advise"
+            ),
+            notes=["closing_prompt:locked_pending"],
+            llm_calls=0,
+        )
+
     force_advise = (questions_remaining <= 0) or closing_confirmed
 
     messages = build_decide_messages(
@@ -791,7 +816,7 @@ def decide_next_action(
         outcome.notes.append(f"step2_retry:{reason}")
 
     if outcome.decision == "advise" and offer_closing_prompt(state):
-        apply_closing_prompt(state)
+        apply_closing_prompt(state, pending=snapshot_pending_disposition(outcome))
         return DecideOutcome(
             decision="closing_prompt",
             thought=outcome.thought,
@@ -1816,6 +1841,7 @@ def reason_and_reply(
         state["factor_matching_audit"] = None
     else:
         release_closing_wait(state)
+        clear_pending_disposition(state)
         state["question_mode"] = False
         state["question_reason"] = outcome.question_reason or "amie_kg:advise"
         state["session_phase"] = DORMANT_PHASE

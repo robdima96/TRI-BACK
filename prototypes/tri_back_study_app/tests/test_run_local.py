@@ -69,6 +69,15 @@ def test_reflex_run_args_keeps_explicit_ports():
     assert run_local.reflex_run_args(extra) == extra
 
 
+def test_pin_sqlite_hot_reload_exclude(tmp_path, monkeypatch):
+    monkeypatch.delenv("REFLEX_HOT_RELOAD_EXCLUDE_PATHS", raising=False)
+    joined = run_local.pin_sqlite_hot_reload_exclude(tmp_path)
+    data = str((tmp_path / "data").resolve())
+    assert (tmp_path / "data").is_dir()
+    assert data in joined.split(__import__("os").pathsep)
+    assert data in __import__("os").environ["REFLEX_HOT_RELOAD_EXCLUDE_PATHS"]
+
+
 def test_port_is_busy_detects_bound_socket():
     import socket
 

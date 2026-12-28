@@ -40,14 +40,17 @@ from app.domains import (
 )
 from app.orchestrator.closing_prompt import (
     CLOSING_PROMPT_TEXT,
+    clear_pending_disposition,
     release_closing_wait,
 )
 from app.orchestrator.dormant import (
     DORMANT_PHASE,
     DORMANT_REPLY,
     INTAKE_PHASE,
+    detect_grounded_change,
     detect_symptom_change,
     is_dormant_phase,
+    red_flag_scoring_factors,
 )
 from app.orchestrator.messages import user_message_count
 from app.orchestrator.state import ChatState
@@ -206,8 +209,20 @@ def analyze_and_ground_node(state: ChatState) -> ChatState:
     state["factor_states"] = result.factor_states
     state["matched_factors"] = result.matched_factors
 
-    combined_changed = bool(state.get("symptoms_changed")) or bool(
-        result.symptoms_changed
+    grounded_changed = detect_grounded_change(
+        prior_checklist=prior_checklist,
+        merged_checklist=result.clinical_checklist,
+        prior_factor_states=state.get("turn_start_factor_states") or {},
+        merged_factor_states=result.factor_states,
+        red_flag_factors=red_flag_scoring_factors(
+            ontology,
+            default_condition=pack.default_condition,
+        ),
+    )
+    combined_changed = (
+        bool(state.get("symptoms_changed"))
+        or bool(result.symptoms_changed)
+        or grounded_changed
     )
     state["symptoms_changed"] = combined_changed
     if combined_changed:
@@ -231,6 +246,7 @@ def analyze_and_ground_node(state: ChatState) -> ChatState:
         "new_items",
         new_items_added(prior_checklist, result.clinical_checklist),
     )
+    entry["symptoms_changed"] = combined_changed
     state["turn_extraction"] = entry
     state["extraction_history"] = append_turn_extraction(extraction_history, entry)
     return state
@@ -317,6 +333,7 @@ def policy_gate_node(state: ChatState) -> ChatState:
         state["closing_prompt"] = False
         state["session_phase"] = DORMANT_PHASE
         release_closing_wait(state)
+        clear_pending_disposition(state)
         _clear_ask_targets(state)
     elif not state.get("question_mode") and not state.get("generator_failed"):
         state["question_mode"] = False

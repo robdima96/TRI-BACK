@@ -17,7 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-_V6_CSV_FILENAME = "red_flags_edges_v6_2026.12.20.csv"
+_V6_CSV_FILENAME = "red_flags_edges_v6_2026.12.25.csv"
 _PLACEHOLDER_VALUES = frozenset({"", "-", "tbd", "n/a", "na", "none", "null"})
 _URL_RE = re.compile(r"^https?://\S+$", re.I)
 _BARE_DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$", re.I)
@@ -160,7 +160,7 @@ def merge_citations(existing: Any, incoming: Any) -> list[dict[str, str]]:
 
 
 def resolve_v6_csv_path() -> Path | None:
-    """Locate ``red_flags_edges_v6_2026.12.20.csv`` if present on disk."""
+    """Locate ``red_flags_edges_v6_2026.12.25.csv`` if present on disk."""
     env_path = (os.environ.get("TRI_BACK_GRAPH_CSV") or "").strip()
     if env_path:
         candidate = Path(env_path)

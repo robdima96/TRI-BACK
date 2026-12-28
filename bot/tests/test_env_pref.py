@@ -30,7 +30,7 @@ def test_settings_defaults_local_encoders_off_and_rag_top_k_10():
     s = Settings()
     assert s.local_encoders_load is False
     assert s.rag_top_k == 10
-    assert s.app_version == "0.1.5"
+    assert s.app_version == "0.1.6"
     assert not hasattr(s, "ner_load")
     assert not hasattr(s, "gliner_load")
     assert not hasattr(s, "sat_splitter_load")

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -139,7 +141,7 @@ def test_loop_continues_through_closing_prompt_and_stops_on_disposition():
     client = SequenceClient(payloads)
     result = run_attempt(_card(), _cfg(), client=client, prompt_text="Answer briefly.", attempt=1)
     kinds = [m.get("kind") for m in result["messages"] if m["role"] == "chatbot"]
-    assert kinds == ["question", "closing_prompt", "disposition"]
+    assert kinds == ["intro", "question", "closing_prompt", "disposition"]
     assert result["reached_disposition"] is True
     assert len(client.calls) == 3
 
@@ -948,7 +950,7 @@ def test_fetch_provenance_meta_fallback_and_errors(monkeypatch):
     from lib import tri_back
 
     sample_prov = {
-        "app_version": "0.1.5",
+        "app_version": "0.1.6",
         "domain_pack_id": "low_back",
         "config_toggles": {"triage_floor_clamp": False},
     }
@@ -1002,9 +1004,9 @@ def test_execute_run_snapshots_provenance_and_metrics_renders_it(tmp_path: Path,
     )
 
     sample_prov = {
-        "app_version": "0.1.5",
+        "app_version": "0.1.6",
         "domain_pack_id": "low_back",
-        "graph_version": "red_flags_edges_v6_2026.12.20",
+        "graph_version": "red_flags_edges_v6_2026.12.25",
         "generator_backend": "vertex",
         "generator_model": "gemini-3.5-flash-lite",
         "prompts": {
@@ -1031,17 +1033,17 @@ def test_execute_run_snapshots_provenance_and_metrics_renders_it(tmp_path: Path,
         },
         "knowledge_graph": {
             "graph_csv": {
-                "file": "red_flags_edges_v6_2026.12.20.csv",
+                "file": "red_flags_edges_v6_2026.12.25.csv",
                 "sha256": "e" * 64,
                 "exists": True,
             },
             "graph_factors": {
-                "file": "red_flags_factors_v6_2026.12.20.csv",
+                "file": "red_flags_factors_v6_2026.12.25.csv",
                 "sha256": "f" * 64,
                 "exists": True,
             },
             "graph_inventory": {
-                "file": "red_flags_inventory_v6_2026.12.20.json",
+                "file": "red_flags_inventory_v6_2026.12.25.json",
                 "sha256": None,
                 "exists": False,
             },
@@ -1110,7 +1112,7 @@ def test_execute_run_snapshots_provenance_and_metrics_renders_it(tmp_path: Path,
     assert 'id="bot-provenance"' in html
     assert "system_instruction.md" in html
     assert ("a" * 64) in html
-    assert "red_flags_edges_v6_2026.12.20.csv" in html
+    assert "red_flags_edges_v6_2026.12.25.csv" in html
     assert "missing" in html
 
     export_resp = client.get("/runs/prov1/export.json")
@@ -1145,8 +1147,8 @@ def test_save_prompt_preserves_bot_provenance_and_ablation_toggles(tmp_path: Pat
     (run_dir / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
     (run_dir / "prompt.txt").write_text("Original prompt.", encoding="utf-8")
     original_prov = {
-        "app_version": "0.1.5",
-        "graph_version": "red_flags_edges_v6_2026.12.20",
+        "app_version": "0.1.6",
+        "graph_version": "red_flags_edges_v6_2026.12.25",
         "config_toggles": {"triage_floor_clamp": False, "closing_prompt": True},
     }
     captured_at = "2026-12-21T01:02:03+00:00"
@@ -1216,6 +1218,7 @@ def test_canned_intro_matches_study_app_and_runs_before_first_patient_turn():
     from tri_back_study_app.config import INTRO_MESSAGE as STUDY_INTRO_MESSAGE
 
     assert TRI_BACK_INTRO_MESSAGE == STUDY_INTRO_MESSAGE
+    assert DialogueConfig().intro_message == STUDY_INTRO_MESSAGE
 
     card = _card("c_intro")
     card["Patient_Actor"]["age"] = 75
@@ -1236,7 +1239,7 @@ def test_canned_intro_matches_study_app_and_runs_before_first_patient_turn():
     client = SequenceClient(payloads)
     result = run_attempt(
         card,
-        _cfg(intro_message=TRI_BACK_INTRO_MESSAGE),
+        _cfg(),
         client=client,
         prompt_text=(HERE / "patient_agent" / "references" / "patient_prompt_draft.txt").read_text(
             encoding="utf-8"
@@ -1249,7 +1252,7 @@ def test_canned_intro_matches_study_app_and_runs_before_first_patient_turn():
     assert msgs[0]["kind"] == "intro"
     assert msgs[0]["text"] == TRI_BACK_INTRO_MESSAGE
 
-    # Patient responds to the intro with age + sex + opening complaint; intro itself is never posted to bot.
+    # Patient responds to the intro with age, sex, and opening complaint; intro itself is never posted to bot.
     assert msgs[1]["role"] == "patient"
     assert "75" in msgs[1]["text"]
     assert "male" in msgs[1]["text"].lower()
@@ -1286,6 +1289,7 @@ def test_runs_new_persists_intro_message_and_default_prompt_allows_age_sex(
     prompt_text = prompt_path.read_text(encoding="utf-8")
     assert "Do not add extra history until asked." not in prompt_text
     assert "age and sex" in prompt_text.lower()
+    assert "age in years" in prompt_text.lower()
 
     card_path = tmp_path / "c_intro.json"
     card_path.write_text(json.dumps(_card("c_intro")), encoding="utf-8")
@@ -1295,14 +1299,20 @@ def test_runs_new_persists_intro_message_and_default_prompt_allows_age_sex(
     monkeypatch.setattr("app.run_in_background", lambda *args, **kwargs: True)
     from app import app
 
+    import html
+
     client = TestClient(app, follow_redirects=False)
+    new_html = client.get("/runs/new").text
+    assert TRI_BACK_INTRO_MESSAGE in html.unescape(new_html)
+    assert 'name="intro_message"' not in new_html
+
+    # Omitting intro_message still persists the default study prototype opening message.
     resp = client.post(
         "/runs/new",
         data={
             "cards": str(card_path),
             "backend": "echo",
             "disposition_mode": "llm",
-            "intro_message": TRI_BACK_INTRO_MESSAGE,
             "prompt": prompt_text,
         },
     )
@@ -1314,6 +1324,385 @@ def test_runs_new_persists_intro_message_and_default_prompt_allows_age_sex(
     # Explicit blank intro_message clears a saved intro_message.
     cleared = config_from_mapping({"intro_message": ""}, base=_cfg(intro_message=TRI_BACK_INTRO_MESSAGE))
     assert cleared.intro_message == ""
+
+
+def test_run_patient_cli_uses_study_intro_by_default_and_supports_no_intro(tmp_path: Path):
+    import sys
+
+    from eval_config import TRI_BACK_INTRO_MESSAGE
+
+    patient_dir = HERE / "patient_agent"
+    if str(patient_dir) not in sys.path:
+        sys.path.insert(0, str(patient_dir))
+    import run_patient
+
+    card = _card("c_cli_intro")
+    card["Patient_Actor"]["age"] = 62
+    card["Patient_Actor"]["sex"] = "female"
+    card_path = tmp_path / "c_cli_intro.json"
+    card_path.write_text(json.dumps(card), encoding="utf-8")
+
+    out_default = tmp_path / "default.json"
+    rc = run_patient.main(
+        ["--card", str(card_path), "--backend", "echo", "--out", str(out_default)]
+    )
+    assert rc == 0
+    default_payload = json.loads(out_default.read_text(encoding="utf-8"))
+    assert default_payload["intro_message"] == TRI_BACK_INTRO_MESSAGE
+    assert default_payload["messages"][0]["role"] == "chatbot"
+    assert default_payload["messages"][0]["kind"] == "intro"
+    assert default_payload["messages"][0]["text"] == TRI_BACK_INTRO_MESSAGE
+    assert default_payload["messages"][1]["role"] == "patient"
+    assert "62" in default_payload["messages"][1]["text"]
+    assert "My lower back hurts." in default_payload["messages"][1]["text"]
+
+    out_no_intro = tmp_path / "no_intro.json"
+    rc_no = run_patient.main(
+        [
+            "--card",
+            str(card_path),
+            "--backend",
+            "echo",
+            "--no-intro",
+            "--out",
+            str(out_no_intro),
+        ]
+    )
+    assert rc_no == 0
+    no_intro_payload = json.loads(out_no_intro.read_text(encoding="utf-8"))
+    assert no_intro_payload["intro_message"] == ""
+    assert no_intro_payload["messages"][0]["role"] == "patient"
+    assert no_intro_payload["messages"][0]["text"] == "My lower back hurts."
+
+
+def test_compact_turn_popup_falls_back_to_remote_raw_turn_when_session_absent():
+    from session_index import compact_turn_for_popup
+
+    q_popup = compact_turn_for_popup(
+        {"turn_index": 1},
+        raw_turn={
+            "role": "chatbot",
+            "kind": "question",
+            "raw": {
+                "question_mode": True,
+                "questions_asked": 1,
+                "question_reason": "amie_kg:ask_bundle",
+                "disposition_mode": "llm",
+                "escalated": False,
+                "safety_reason": None,
+                "turn_extraction": {
+                    "source": "amie_kg_analyzer",
+                    "thought": "Patient is 69M with sudden low back pain.",
+                    "chart_updates": [{"slot": "age", "text": "69 years old", "verbatim": "69"}],
+                    "accepted_factors": [{"factor": "Age over 50", "state": "affirmed", "source": "llm"}],
+                    "new_items": [{"text": "69 years old", "kind": "age", "source": "llm", "label": "age"}],
+                    "usage": {"prompt_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                    "timestamp": "2026-12-22T20:00:00Z",
+                },
+            },
+        },
+    )
+    assert q_popup["extraction"]["thought"] == "Patient is 69M with sudden low back pain."
+    assert len(q_popup["extraction"]["new_items"]) == 1
+    assert q_popup["extraction"]["accepted_factors"][0]["factor"] == "Age over 50"
+    assert q_popup["orchestrator"]["question_mode"] is True
+    assert q_popup["orchestrator"]["question_reason"] == "amie_kg:ask_bundle"
+    assert q_popup["orchestrator"]["questions_asked"] == 1
+    assert q_popup["orchestrator"]["disposition_mode"] == "llm"
+    assert q_popup["disposition"] is None
+    assert q_popup["assistant_timestamp"] == "2026-12-22T20:00:00Z"
+
+    d_popup = compact_turn_for_popup(
+        {"turn_index": 2},
+        raw_turn={
+            "role": "chatbot",
+            "kind": "disposition",
+            "agent_below_floor_clamped": True,
+            "turn_interventions": ["triage_floor_clamped"],
+            "raw": {
+                "disposition_turn": True,
+                "question_mode": False,
+                "questions_asked": 2,
+                "question_reason": "amie_kg:advise",
+                "disposition_mode": "llm",
+                "escalated": False,
+                "primary_condition": "CES",
+                "triage_level": "emergency_care",
+                "graph_minimum_triage_level": "emergency_care",
+                "agent_triage_level": "urgent_care",
+                "triage_escalated_by_agent": False,
+                "agent_below_floor_clamped": True,
+                "agent_triage_reason": "Bowel/bladder red flags need emergency assessment.",
+                "turn_interventions": ["triage_floor_clamped"],
+                "extraction_history": [
+                    {"turn_index": 1, "source": "amie_kg_analyzer", "thought": "Turn 1"},
+                    {"turn_index": 2, "source": "amie_kg_analyzer", "thought": "Turn 2 saddle numbness."},
+                ],
+            },
+        },
+    )
+    assert d_popup["extraction"]["thought"] == "Turn 2 saddle numbness."
+    assert d_popup["orchestrator"]["question_mode"] is False
+    assert d_popup["disposition"]["question_reason"] == "amie_kg:advise"
+    brief = d_popup["disposition"]["disposition_brief"]
+    assert brief["primary_condition"] == "CES"
+    assert brief["graph_minimum_triage_level"] == "emergency_care"
+    assert brief["agent_triage_level"] == "urgent_care"
+    assert brief["minimum_triage_level"] == "emergency_care"
+    assert brief["agent_below_floor_clamped"] is True
+    assert "emergency assessment" in brief["agent_triage_reason"]
+    assert d_popup["has_rail_or_clamp"] is True
+
+    # Local session data still takes precedence over raw_turn fallback when present.
+    local_wins = compact_turn_for_popup(
+        {
+            "turn_index": 1,
+            "extraction": {"source": "amie_kg_analyzer", "thought": "From local bot_session.json"},
+            "orchestrator": {"question_mode": True, "question_reason": "local_reason", "questions_asked": 1},
+        },
+        raw_turn={
+            "role": "chatbot",
+            "raw": {
+                "question_mode": False,
+                "question_reason": "remote_reason",
+                "turn_extraction": {"source": "amie_kg_analyzer", "thought": "From remote raw"},
+            },
+        },
+    )
+    assert local_wins["extraction"]["thought"] == "From local bot_session.json"
+    assert local_wins["orchestrator"]["question_reason"] == "local_reason"
+
+
+_VALIDATED_HEADER = [
+    "source_id",
+    "question",
+    "age",
+    "sex",
+    "primary_symptom",
+    "secondary_symptoms",
+    "denials",
+    "injury_mechanism",
+    "past_medical_history",
+    "social_history",
+    "correct_disposition",
+    "red_flag_condition",
+    "temp_val",
+]
+
+
+def _ensure_patient_agent() -> None:
+    patient = HERE / "patient_agent"
+    if str(patient) not in sys.path:
+        sys.path.insert(0, str(patient))
+
+
+def _validated_row(*, disposition: str = "urgent care") -> dict[str, str]:
+    return {
+        "source_id": "awinml/medqa:train:1877",
+        "question": "A vignette with fever.",
+        "age": "54",
+        "sex": "female",
+        "primary_symptom": "low back pain",
+        "secondary_symptoms": "[]",
+        "denials": "",
+        "injury_mechanism": "",
+        "past_medical_history": "",
+        "social_history": "",
+        "correct_disposition": disposition,
+        "red_flag_condition": "Infection",
+        "temp_val": "1",
+    }
+
+
+def _write_validated_tree(
+    root: Path, *, disposition: str = "urgent care"
+) -> tuple[Path, Path, dict, str]:
+    _ensure_patient_agent()
+    from lib.cards import card_from_validated_row, file_sha256, write_card
+
+    csv_path = root / "osce_cards_validated_cases.csv"
+    row = _validated_row(disposition=disposition)
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=_VALIDATED_HEADER)
+        writer.writeheader()
+        writer.writerow(row)
+    digest = file_sha256(csv_path)
+    card, _warnings = card_from_validated_row(
+        row, workbook_name=csv_path.name, workbook_sha256=digest
+    )
+    cards_dir = root / "cards"
+    cards_dir.mkdir(exist_ok=True)
+    write_card(card, cards_dir / f"{card['case_id']}.json")
+    return csv_path, cards_dir, card, digest
+
+
+def _lab_client(tmp_path: Path, monkeypatch, root: Path) -> TestClient:
+    monkeypatch.setattr("app.HERE", root)
+    monkeypatch.setattr("app.RUNS", tmp_path / "runs")
+    monkeypatch.setattr("app.OUTPUTS", tmp_path / "outputs")
+    monkeypatch.setattr("app.run_in_background", lambda *args, **kwargs: True)
+    from app import app
+
+    return TestClient(app, follow_redirects=False)
+
+
+def test_live_validated_cards_match_current_csv():
+    from gold_labels import assert_validated_gold_current
+
+    digest = assert_validated_gold_current()
+    assert digest
+    assert len(digest) == 64
+
+
+def test_freshness_check_accepts_matching_cards(tmp_path: Path):
+    from gold_labels import assert_validated_gold_current
+
+    csv_path, cards_dir, _card_obj, digest = _write_validated_tree(tmp_path)
+    assert (
+        assert_validated_gold_current(csv_path=csv_path, cards_dir=cards_dir) == digest
+    )
+
+
+def test_freshness_check_rejects_stale_sha_gold_missing_and_extra(tmp_path: Path):
+    from gold_labels import StaleGoldError, assert_validated_gold_current
+    from lib.cards import write_card
+
+    csv_path, cards_dir, card, _digest = _write_validated_tree(tmp_path)
+    card_path = cards_dir / f"{card['case_id']}.json"
+
+    csv_path.write_text(
+        csv_path.read_text(encoding="utf-8").replace("A vignette with fever.", "A later vignette."),
+        encoding="utf-8",
+    )
+    with pytest.raises(StaleGoldError, match="source_workbook_sha256"):
+        assert_validated_gold_current(csv_path=csv_path, cards_dir=cards_dir)
+
+    csv_path, cards_dir, card, digest = _write_validated_tree(tmp_path)
+    card_path = cards_dir / f"{card['case_id']}.json"
+    stale_gold = json.loads(card_path.read_text(encoding="utf-8"))
+    stale_gold["Hidden"]["reference_disposition"] = "emergency care"
+    stale_gold["source_workbook_sha256"] = digest
+    write_card(stale_gold, card_path)
+    with pytest.raises(StaleGoldError, match="gold disposition"):
+        assert_validated_gold_current(csv_path=csv_path, cards_dir=cards_dir)
+
+    csv_path, cards_dir, card, _digest = _write_validated_tree(tmp_path)
+    (cards_dir / f"{card['case_id']}.json").unlink()
+    with pytest.raises(StaleGoldError, match="missing cards"):
+        assert_validated_gold_current(csv_path=csv_path, cards_dir=cards_dir)
+
+    csv_path, cards_dir, card, _digest = _write_validated_tree(tmp_path)
+    write_card(card, cards_dir / "extra_case.json")
+    with pytest.raises(StaleGoldError, match="extra cards"):
+        assert_validated_gold_current(csv_path=csv_path, cards_dir=cards_dir)
+
+
+def test_runs_new_snapshots_fresh_validated_cards_and_shows_sha(
+    tmp_path: Path, monkeypatch
+):
+    root = tmp_path / "eval"
+    root.mkdir()
+    _csv_path, cards_dir, card, digest = _write_validated_tree(root)
+    client = _lab_client(tmp_path, monkeypatch, root)
+    created = client.post(
+        "/runs/new",
+        data={"cards": str(cards_dir / f"{card['case_id']}.json"), "backend": "echo"},
+    )
+    assert created.status_code == 303, created.text
+    run_id = created.headers["location"].rstrip("/").split("/")[-2]
+    run_dir = tmp_path / "runs" / run_id
+    snapshot = run_dir / "cards" / f"{card['case_id']}.json"
+    assert snapshot.is_file()
+    listed = json.loads((run_dir / "card_paths.json").read_text(encoding="utf-8"))
+    assert listed == [str(snapshot)]
+    manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["gold_csv_sha256"] == digest
+    assert manifest["gold_card_count"] == 1
+    page = client.get(f"/runs/{run_id}/metrics")
+    assert page.status_code == 200
+    assert digest in page.text
+    assert "Gold CSV SHA-256" in page.text
+
+
+def test_runs_new_rejects_stale_validated_cards(tmp_path: Path, monkeypatch):
+    root = tmp_path / "eval"
+    root.mkdir()
+    csv_path, cards_dir, card, _digest = _write_validated_tree(root)
+    csv_path.write_text(
+        csv_path.read_text(encoding="utf-8").replace("urgent care", "emergency care"),
+        encoding="utf-8",
+    )
+    client = _lab_client(tmp_path, monkeypatch, root)
+    created = client.post(
+        "/runs/new",
+        data={"cards": str(cards_dir / f"{card['case_id']}.json"), "backend": "echo"},
+    )
+    assert created.status_code == 400
+    assert "gen_osce_json" in created.text
+    assert not (tmp_path / "runs").exists() or not any((tmp_path / "runs").iterdir())
+
+
+def test_custom_and_dummy_cards_skip_csv_gate(tmp_path: Path, monkeypatch):
+    custom = tmp_path / "custom.json"
+    custom.write_text(json.dumps(_card("custom")), encoding="utf-8")
+    dummy = tmp_path / "dummy_smoke.json"
+    dummy.write_text(json.dumps(_card("dummy_smoke", stub=True)), encoding="utf-8")
+    client = _lab_client(tmp_path, monkeypatch, tmp_path)
+    custom_run = client.post("/runs/new", data={"cards": str(custom), "backend": "echo"})
+    assert custom_run.status_code == 303, custom_run.text
+    dummy_run = client.post(
+        "/runs/new",
+        data={"cards": str(dummy), "backend": "echo", "allow_stub": "1"},
+    )
+    assert dummy_run.status_code == 303, dummy_run.text
+
+
+def test_snapshot_gold_survives_later_card_edit(tmp_path: Path, monkeypatch):
+    root = tmp_path / "eval"
+    root.mkdir()
+    _csv_path, cards_dir, card, _digest = _write_validated_tree(root)
+    source = cards_dir / f"{card['case_id']}.json"
+    client = _lab_client(tmp_path, monkeypatch, root)
+    created = client.post("/runs/new", data={"cards": str(source), "backend": "echo"})
+    assert created.status_code == 303, created.text
+    run_id = created.headers["location"].rstrip("/").split("/")[-2]
+    edited = json.loads(source.read_text(encoding="utf-8"))
+    edited["Hidden"]["reference_disposition"] = "emergency care"
+    source.write_text(json.dumps(edited), encoding="utf-8")
+    snapshot = json.loads(
+        (tmp_path / "runs" / run_id / "cards" / f"{card['case_id']}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert snapshot["Hidden"]["reference_disposition"] == "urgent care"
+
+
+def test_card_upload_rejects_stale_validated_gold(tmp_path: Path, monkeypatch):
+    root = tmp_path / "eval"
+    root.mkdir()
+    csv_path, cards_dir, card, digest = _write_validated_tree(root)
+    custom = tmp_path / "custom.json"
+    custom.write_text(json.dumps(_card("custom")), encoding="utf-8")
+    client = _lab_client(tmp_path, monkeypatch, root)
+    created = client.post("/runs/new", data={"cards": str(custom), "backend": "echo"})
+    assert created.status_code == 303, created.text
+    run_id = created.headers["location"].rstrip("/").split("/")[-2]
+    stale = json.loads((cards_dir / f"{card['case_id']}.json").read_text(encoding="utf-8"))
+    stale["Hidden"]["reference_disposition"] = "emergency care"
+    stale["source_workbook_sha256"] = digest
+    upload = client.post(
+        f"/runs/{run_id}/cards",
+        files={
+            "cards": (
+                f"{card['case_id']}.json",
+                json.dumps(stale).encode("utf-8"),
+                "application/json",
+            )
+        },
+    )
+    assert upload.status_code == 400
+    assert "gen_osce_json" in upload.text
+
 
 
 

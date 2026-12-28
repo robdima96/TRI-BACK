@@ -74,3 +74,4 @@ def test_login_handlers_start_intro():
 
     src = inspect.getsource(AuthState)
     assert src.count("ChatState.mount_chat") == 2
+    assert src.count("ChatState.mount_chat(False)") == 2

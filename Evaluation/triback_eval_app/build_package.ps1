@@ -26,7 +26,7 @@ $dest = Join-Path $staging "Evaluation"
 
 $appFiles = @(
     "app.py", "bot_auth.py", "eval_config.py", "eval_env.py", "eval_metrics.py",
-    "eval_render.py", "eval_runner.py", "session_index.py",
+    "eval_render.py", "eval_runner.py", "gold_labels.py", "session_index.py",
     "requirements.txt", "start.bat", "start.command", ".env.example", "readme.txt"
 )
 foreach ($name in $appFiles) { Copy-Into (Join-Path $eval $name) $dest }

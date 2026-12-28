@@ -8,6 +8,20 @@ from tri_back_study_app.db.auth_tokens import get_valid_token
 from tri_back_study_app.session_store import load_session
 
 
+def memory_identity_pending_cookie(
+    *,
+    is_authenticated: bool,
+    session_file_id: str,
+) -> bool:
+    """True when this socket already logged in but the Cookie has not round-tripped.
+
+    Reflex Cookie vars are client-owned. ``_apply_login`` sets in-memory identity
+    and queues the cookie; the next event (``mount_chat``) often still sees an
+    empty cookie. Treating that as logout wipes the login and bounces to ``/``.
+    """
+    return bool(is_authenticated) and bool((session_file_id or "").strip())
+
+
 def auth_fields_from_token(token: str) -> dict[str, Any] | None:
     """Resolve a cookie token to study fields. Never treats the token as a file id."""
     row = get_valid_token(token)

@@ -498,6 +498,11 @@ def build_orchestrator_snapshot(
         "closing_prompt": bool(state.get("closing_prompt")),
         "closing_prompt_offered": bool(state.get("closing_prompt_offered")),
         "awaiting_closing_symptoms": bool(state.get("awaiting_closing_symptoms")),
+        "pending_disposition": (
+            dict(state["pending_disposition"])
+            if isinstance(state.get("pending_disposition"), dict)
+            else None
+        ),
         "patient_question": str(state.get("patient_question") or ""),
         "triage_profile_id": state.get("triage_profile_id") or DEFAULT_DOMAIN_ID,
         "disposition_mode": state.get("disposition_mode") or settings.disposition_mode,

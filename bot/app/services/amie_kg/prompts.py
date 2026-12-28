@@ -51,10 +51,11 @@ _WORD_RE = re.compile(r"[a-z0-9]+")
 
 _DEFAULT_STEP2_MODE_GUIDANCE = (
     'DECISION MODE: Clarify the symptom pattern and screen core red-flag domains, '
-    'narrow decisively toward any leading condition, and choose decision="advise" '
-    "once a safe triage recommendation is grounded (typically 3-5 focused turns). "
-    "Do NOT keep asking just to spend remaining question budget or fill every HPI "
-    "slot once the clinical pattern is clear, and avoid re-asking HPI slots the "
+    "then dig the most likely serious family or families with remaining question "
+    'budget before extra mechanical confirmation. Choose decision="advise" once a '
+    "safe triage recommendation is grounded after that digging, or when the "
+    "question budget is exhausted. Do NOT keep asking just to fill every HPI slot "
+    "once the clinical pattern is clear, and avoid re-asking HPI slots the "
     "patient already could not answer."
 )
 
@@ -131,9 +132,10 @@ def render_question_budget_banner(kg_board: Mapping[str, Any]) -> str:
         f"QUESTION BUDGET: {questions_asked} asked of {max_questions} max "
         f"({questions_remaining} remaining).\n"
         f"Consult phase: {consultation_phase}.\n"
-        "Pace your interview: clarify symptom pattern and screen core red flags, narrow "
-        "decisively to any leading condition, and advise once a safe disposition is "
-        "grounded—do not treat this as an exhaustive checklist."
+        "Pace your interview: clarify symptom pattern and screen core red flags, then "
+        "dig the most likely serious family or families with remaining budget before "
+        "extra mechanical confirmation. Advise once a safe disposition is grounded "
+        "after that digging—do not treat this as an exhaustive checklist."
     )
 
 
@@ -456,7 +458,13 @@ def build_decide_messages(
             'decision="advise". Do NOT choose "ask". Select the single most clinically '
             "appropriate concluded_condition from the valid ontology conditions and choose "
             "triage_level (routine_care, urgent_care, or emergency_care) grounded strictly "
-            "in confirmed and denied KG factors."
+            "in the KG STATE BOARD, RECORDED HPI CHECKLIST, and RECENT CONVERSATION. Do not default to "
+            "Non-specific Mechanical Cause solely because specific_factors is empty or "
+            "those specific factors were denied. If several findings, including weak or "
+            "background factors, point to the same serious condition, conclude that "
+            "condition rather than Non-specific Mechanical Cause. Later denied or unknown "
+            "discriminators do not cancel a serious cluster whose original affirmed "
+            "converging factors are still present."
         )
     elif force_advise:
         mode_guidance = (
@@ -465,7 +473,12 @@ def build_decide_messages(
             'decision="advise". Do NOT choose "ask". Select the single most clinically '
             "appropriate concluded_condition from the valid ontology conditions and choose "
             "triage_level (routine_care, urgent_care, or emergency_care) grounded strictly "
-            "in confirmed and denied KG factors."
+            "in the KG STATE BOARD, RECORDED HPI CHECKLIST, and RECENT CONVERSATION. "
+            "If several findings, including weak or background factors, point to the "
+            "same serious condition, conclude that condition rather than "
+            "Non-specific Mechanical Cause. Later denied or unknown discriminators do "
+            "not cancel a serious cluster whose original affirmed converging factors "
+            "are still present."
         )
     else:
         mode_guidance = active_pack.load_step2_guidance() or _DEFAULT_STEP2_MODE_GUIDANCE

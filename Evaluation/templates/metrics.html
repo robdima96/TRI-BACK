@@ -28,6 +28,21 @@
   {% set manifest_obj = manifest if manifest is defined and manifest is mapping else {} %}
   {% set prov = manifest_obj.bot_provenance if manifest_obj.bot_provenance is mapping else {} %}
   {% set toggles = manifest_obj.ablation_toggles if manifest_obj.ablation_toggles is mapping and manifest_obj.ablation_toggles else (prov.config_toggles if prov.config_toggles is mapping else {}) %}
+  {% set run_gold_sha = gold_csv_sha256 if gold_csv_sha256 is defined else (manifest_obj.gold_csv_sha256 or "") %}
+
+  {% if run_gold_sha %}
+    <div class="meta-strip" style="margin-bottom:14px">
+      <span>Gold CSV SHA-256: <strong>{{ run_gold_sha }}</strong></span>
+      {% if manifest_obj.gold_snapshot_at %}
+        <span>Gold snapshot: <strong>{{ manifest_obj.gold_snapshot_at | timestamp }}</strong></span>
+      {% endif %}
+    </div>
+  {% endif %}
+  {% if gold_csv_stale %}
+    <div class="card empty-state" style="margin-bottom:14px">
+      This run scored a frozen card snapshot from start time. The live validated CSV SHA-256 is now {{ live_csv_sha256 }}.
+    </div>
+  {% endif %}
 
   {% if suite or toggles or prov %}
     {% set meta = (suite.run_metadata if suite and suite.run_metadata else {}) %}

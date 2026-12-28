@@ -792,20 +792,26 @@ def test_reasoner_enforces_max_questions_cap_time_critical_vs_forced_advise():
     first = decide_next_action(tc_state, kg_board=tc_board, pack=profile, ontology=ontology, model=_tc_advise_model)
     assert calls["n"] == 1
     assert "FORCE ADVISE MODE (QUESTION BUDGET EXHAUSTED)" in seen_user_prompts[0]
+    assert "If several findings, including weak or background factors, point to the same serious condition" in seen_user_prompts[0]
+    assert "KG STATE BOARD, RECORDED HPI CHECKLIST, and RECENT CONVERSATION" in seen_user_prompts[0]
+    assert "confirmed and denied KG factors" not in seen_user_prompts[0]
     assert first.decision == "closing_prompt"
     assert first.question_reason == CLOSING_SYMPTOM_PROMPT
     assert first.concluded_condition == "CES"
     assert first.triage_level == "emergency_care"
     assert tc_state["final_response"] == CLOSING_PROMPT_TEXT
+    assert tc_state["pending_disposition"]["concluded_condition"] == "CES"
+    assert tc_state["pending_disposition"]["triage_level"] == "emergency_care"
 
     tc_state["awaiting_closing_symptoms"] = True
     tc_state["symptoms_changed"] = False
     second = decide_next_action(tc_state, kg_board=tc_board, pack=profile, ontology=ontology, model=_tc_advise_model)
-    assert calls["n"] == 2
+    assert calls["n"] == 1
     assert second.decision == "advise"
     assert second.concluded_condition == "CES"
     assert second.triage_level == "emergency_care"
     assert second.question_reason == "amie_kg:advise"
+    assert "closing_prompt:locked_pending" in second.notes
 
     # End-to-end through reason_and_reply delivers grounded emergency advice and enters dormant
     advise_replies = [
@@ -901,6 +907,9 @@ def test_reasoner_forces_advise_after_confirmed_closing_prompt_with_remaining_bu
     assert len(captured) == 1
     assert captured[0][1]["role"] == "user"
     assert "FORCE ADVISE MODE (CLOSING PROMPT CONFIRMED)" in captured[0][1]["content"]
+    assert "If several findings, including weak or background factors, point to the" in captured[0][1]["content"]
+    assert "KG STATE BOARD, RECORDED HPI CHECKLIST, and RECENT CONVERSATION" in captured[0][1]["content"]
+    assert "confirmed and denied KG factors" not in captured[0][1]["content"]
     assert outcome.decision == "advise"
     assert "rail_override:force_advise" in outcome.notes
     assert outcome.concluded_condition == "CES"
@@ -997,12 +1006,13 @@ def test_reasoner_fires_closing_prompt_once_then_advises(monkeypatch: pytest.Mon
     assert first["awaiting_closing_symptoms"] is True
     assert first["final_response"] == CLOSING_PROMPT_TEXT
     assert first["question_reason"] == CLOSING_SYMPTOM_PROMPT
+    assert first["pending_disposition"]["concluded_condition"] == "Fracture"
+    assert first["pending_disposition"]["triage_level"] == "urgent_care"
 
-    # Second turn: patient says nothing else -> proceeds to advise (closing prompt NOT repeated)
+    # Second turn: patient says nothing else -> locked pending close, Step 2 is skipped
     first["closing_prompt"] = False
     first["symptoms_changed"] = False
     replies = [
-        decide_json,
         _draft_advise_payload(
             "Because of your recent fall, please visit an urgent care clinic today. "
             "If you develop leg weakness or numbness, go to the emergency department."
@@ -1015,6 +1025,9 @@ def test_reasoner_fires_closing_prompt_once_then_advises(monkeypatch: pytest.Mon
     assert second["disposition_brief"]["primary_condition"] == "Fracture"
     assert second["disposition_brief"]["minimum_triage_level"] == "urgent_care"
     assert second["graph_traversal"]["concluded_condition"] == "Fracture"
+    assert "closing_prompt:locked_pending" in (
+        (second.get("agent_trace") or {}).get("notes") or []
+    )
 
 
 def test_reasoner_honours_bayesian_route(monkeypatch: pytest.MonkeyPatch):
@@ -1358,15 +1371,7 @@ def test_e2e_ask_rephrase_closing_advise_dormant_reopen_and_fail_closed(
             cited_factors=["Recent trauma", "Corticosteroids"],
             rationale="Recent fall merits urgent in-person imaging/evaluation.",
         ),
-        # Turn 3: advise -> drafted & verified
-        _decide_payload(
-            decision="advise",
-            thought="Proceed to urgent care disposition.",
-            concluded_condition="Fracture",
-            triage_level="urgent_care",
-            cited_factors=["Recent trauma", "Corticosteroids"],
-            rationale="Recent fall merits urgent evaluation.",
-        ),
+        # Turn 3: locked pending close -> drafted & verified (Step 2 skipped)
         _draft_advise_payload(
             "Because your back pain started after a recent fall, please visit an urgent care clinic "
             "today for an in-person assessment. If you develop numbness or leg weakness, go to the "
@@ -2153,6 +2158,30 @@ def test_step1_analyzer_prompt_includes_mechanical_cue_grounding_nudge():
     assert "Activity-related onset" in prompt_text
     assert "Fluctuating pain" in prompt_text
     assert "Do NOT infer these from silence or from negated statements alone" in prompt_text
+    assert "trigger" in prompt_text
+    assert "Use trigger for the event that started the pain" in prompt_text
+    assert "provocative only for what currently makes it worse" in prompt_text
+
+
+def test_step1_analyzer_prompt_includes_all_factor_synonyms():
+    from app.services.amie_kg.analyzer import build_analyze_messages
+
+    _, ontology = _profile_and_ontology()
+    spec = ontology.get_factor_question_spec("Previous fracture")
+    assert spec is not None
+    assert len(spec.synonyms) > 3
+
+    msgs = build_analyze_messages(
+        {"clinical_checklist": [], "factor_states": {}, "messages": []},
+        ontology=ontology,
+        message_normalized="i noticed a decrease in height.",
+    )
+    prompt_text = msgs[0]["content"]
+    for syn in spec.synonyms[:3]:
+        assert syn in prompt_text
+    for syn in spec.synonyms[3:]:
+        assert syn in prompt_text
+    assert "getting shorter" in prompt_text
 
 
 def test_step1_emits_canonical_hpi_slots_and_schema_enum_from_pack():
@@ -2162,7 +2191,8 @@ def test_step1_emits_canonical_hpi_slots_and_schema_enum_from_pack():
     pack, ontology = _profile_and_ontology()
     schema = build_analyze_schema(pack)
     slot_enum = schema["properties"]["chart_updates"]["items"]["properties"]["slot"]["enum"]
-    assert slot_enum == [*pack.hpi_slot_names, "symptom", "other"]
+    assert slot_enum == [*pack.hpi_slot_names, "symptom", "trigger", "other"]
+    assert "trigger" not in pack.hpi_slot_names
 
     res = analyze_and_ground_turn(
         {
@@ -2210,6 +2240,40 @@ def test_step1_emits_canonical_hpi_slots_and_schema_enum_from_pack():
         {"text": "bending", "kind": "ner_entity", "source": "gliner", "label": "symptom provocative factor"},
     ]
     assert compute_open_hpi_slots(with_gliner, pack=pack) == ["palliative"]
+    trigger_res = analyze_and_ground_turn(
+        {
+            "message": "I have low back pain since a motor vehicle accident.",
+            "message_normalized": "i have low back pain since a motor vehicle accident.",
+            "clinical_checklist": [],
+            "factor_states": {},
+        },
+        ontology=ontology,
+        pack=pack,
+        model=lambda _m: _analyze_payload(
+            chart_updates=[
+                {
+                    "slot": "trigger",
+                    "text": "motor vehicle accident",
+                    "verbatim": "motor vehicle accident",
+                }
+            ],
+            factor_updates=[
+                {
+                    "factor": "Recent trauma",
+                    "state": "affirmed",
+                    "evidence_span": "motor vehicle accident",
+                }
+            ],
+        ),
+    )
+    assert any(
+        row.get("kind") == "trigger" and row.get("text") == "motor vehicle accident"
+        for row in trigger_res.clinical_checklist
+    )
+    assert "trigger" not in compute_open_hpi_slots(trigger_res.clinical_checklist, pack=pack)
+    assert compute_open_hpi_slots(trigger_res.clinical_checklist, pack=pack) == list(
+        pack.hpi_slot_names
+    )
 
 
 # ===========================================================================
@@ -2308,7 +2372,7 @@ def test_e2e_reasoning_steps_exposed_on_chat_response_and_persisted_on_dispositi
 
     expected_steps = [
         {"title": "Checking Fever", "summary": "Screen infection fever."},
-        {"title": "Final assessment", "summary": "Conclude fracture."},
+        {"title": "Final assessment", "summary": "Trauma without fever."},
     ]
 
     analyze_queue = [
@@ -2336,14 +2400,6 @@ def test_e2e_reasoning_steps_exposed_on_chat_response_and_persisted_on_dispositi
         _decide_payload(
             decision="advise",
             thought="Trauma without fever.",
-            concluded_condition="Fracture",
-            triage_level="urgent_care",
-            cited_factors=["Recent trauma", "Fever"],
-            rationale="Recent fall needs urgent assessment.",
-        ),
-        _decide_payload(
-            decision="advise",
-            thought="Conclude fracture.",
             concluded_condition="Fracture",
             triage_level="urgent_care",
             cited_factors=["Recent trauma", "Fever"],
@@ -2770,6 +2826,59 @@ def test_ablation_closing_prompt_disabled_skips_closing_prompt(
         ),
     )
     assert outcome_off.decision == "advise"
+
+
+def test_ask_after_new_symptoms_keeps_pending_disposition(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "rag_load", False)
+    monkeypatch.setattr(settings, "graphrag_load", False)
+    profile, ontology = _profile_and_ontology()
+    pending = {
+        "concluded_condition": "Infection",
+        "triage_level": "urgent_care",
+        "graph_minimum_triage_level": "urgent_care",
+        "agent_triage_level": "urgent_care",
+        "cited_factors": ["Fever"],
+        "rationale": "Fever warrants urgent evaluation.",
+        "thought": "Infection pattern.",
+    }
+    state: dict[str, Any] = {
+        "session_id": "keep-pending",
+        "questions_asked": 4,
+        "factor_states": {"Fever": "affirmed"},
+        "clinical_checklist": [
+            {"text": "fever", "kind": "symptom", "source": "llm", "label": "symptom"}
+        ],
+        "messages": [{"role": "user", "content": "My legs feel weak now."}],
+        "message": "My legs feel weak now.",
+        "message_normalized": "My legs feel weak now.",
+        "disposition_mode": "llm",
+        "risk_hits": [],
+        "awaiting_closing_symptoms": False,
+        "symptoms_changed": True,
+        "closing_prompt_offered": True,
+        "pending_disposition": dict(pending),
+    }
+    replies = [
+        _decide_payload(
+            decision="ask",
+            target_factors=["Neuro motor deficit"],
+            rationale="New weakness needs a motor check.",
+        ),
+        json.dumps(
+            {
+                "patient_response": "Have you noticed any weakness in your legs?",
+                "named_factors": ["Neuro motor deficit"],
+                "named_conditions": [],
+                "cited_chunk_ids": [],
+            }
+        ),
+    ]
+    out = reason_and_reply(
+        state, pack=profile, ontology=ontology, model=lambda _m: replies.pop(0)
+    )
+    assert out["question_mode"] is True
+    assert out["pending_disposition"]["concluded_condition"] == "Infection"
+    assert out["pending_disposition"]["triage_level"] == "urgent_care"
 
 
 def test_ablation_kg_board_sort_alphabetical_orders_board_and_ontology_card(

@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 import reflex as rx
+from reflex_base.constants.state import StateManagerMode
 from reflex_base.plugins.sitemap import SitemapPlugin
 from reflex_components_radix.plugin import RadixThemesPlugin
 
@@ -11,6 +12,24 @@ try:
     load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 except ImportError:
     pass
+
+
+def exclude_sqlite_from_hot_reload(root: Path | None = None) -> str:
+    """SQLite lives under data/; watching it recompiles mid-login and drops the WS."""
+    data_dir = (root or Path(__file__).resolve().parent) / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    existing = [
+        p for p in (os.environ.get("REFLEX_HOT_RELOAD_EXCLUDE_PATHS") or "").split(os.pathsep) if p
+    ]
+    data_s = str(data_dir.resolve())
+    if data_s not in existing:
+        existing.append(data_s)
+    joined = os.pathsep.join(existing)
+    os.environ["REFLEX_HOT_RELOAD_EXCLUDE_PATHS"] = joined
+    return joined
+
+
+exclude_sqlite_from_hot_reload()
 
 
 def public_reflex_settings(*, public: bool) -> dict:
@@ -23,6 +42,8 @@ def public_reflex_settings(*, public: bool) -> dict:
         return {
             "frontend_port": 3000,
             "backend_port": 8000,
+            # OneDrive + disk state manager races (stale login_error, lost redirects).
+            "state_manager_mode": StateManagerMode.MEMORY,
         }
     # Do not set api_url/deploy_url. An empty string makes `reflex export`
     # fail (Invalid URL: "/_event"). Omitting them keeps the hostname out of

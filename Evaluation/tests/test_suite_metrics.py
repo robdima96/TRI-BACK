@@ -434,14 +434,26 @@ def test_validated_suite_builds_one_card_per_csv_row(tmp_path: Path, monkeypatch
     monkeypatch.setattr("app.OUTPUTS", tmp_path / "outputs")
     monkeypatch.setattr("app.run_in_background", lambda *args, **kwargs: True)
     from app import app
+    from gold_labels import live_csv_sha256
+    import sys
 
+    eval_root = Path(__file__).resolve().parents[1]
+    patient = eval_root / "patient_agent"
+    if str(patient) not in sys.path:
+        sys.path.insert(0, str(patient))
+    from lib.cards import read_validated_csv
+
+    csv_path = eval_root / "osce_cards_validated_cases.csv"
+    expected = len(read_validated_csv(csv_path))
     client = TestClient(app, follow_redirects=False)
     created = client.post("/runs/validated")
     assert created.status_code == 303, created.text
     run_id = created.headers["location"].rstrip("/").split("/")[-2]
     card_dir = tmp_path / "runs" / run_id / "cards"
     cards = list(card_dir.glob("*.json"))
-    assert len(cards) == 56
+    assert len(cards) == expected
+    manifest = json.loads((tmp_path / "runs" / run_id / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["gold_csv_sha256"] == live_csv_sha256(csv_path)
     sample = json.loads(cards[0].read_text(encoding="utf-8"))
     assert "red_flag_condition" not in sample["Patient_Actor"]
     assert "red_flag_condition" in sample["Hidden"]

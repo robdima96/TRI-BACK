@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from app.config import closing_prompt_enabled
@@ -18,22 +19,71 @@ CLOSING_PROMPT_TEXT = (
 def offer_closing_prompt(state: dict[str, Any]) -> bool:
     """True when a chosen close should be replaced by the canned prompt.
 
-    A hard-risk hit never waits. If the prompt is already waiting and this
-    message did not add a symptom, the close proceeds.
+    A hard-risk hit never waits. The prompt is offered at most once. If the
+    prompt is already waiting and this message did not add a symptom, the
+    close proceeds.
     """
     if not closing_prompt_enabled(state):
         return False
     if state.get("risk_hits"):
+        return False
+    if state.get("closing_prompt_offered"):
         return False
     if state.get("awaiting_closing_symptoms") and not state.get("symptoms_changed"):
         return False
     return True
 
 
-def apply_closing_prompt(state: dict[str, Any]) -> None:
+def snapshot_pending_disposition(outcome: Any) -> dict[str, Any]:
+    """Copy the already-railed close so Step 3 can reuse it after the prompt."""
+    cited = getattr(outcome, "cited_factors", None) or []
+    if not isinstance(cited, list):
+        cited = []
+    return {
+        "concluded_condition": str(getattr(outcome, "concluded_condition", "") or ""),
+        "triage_level": str(getattr(outcome, "triage_level", "") or ""),
+        "graph_minimum_triage_level": str(
+            getattr(outcome, "graph_minimum_triage_level", "") or ""
+        ),
+        "agent_triage_level": str(getattr(outcome, "agent_triage_level", "") or ""),
+        "cited_factors": [str(item) for item in cited if str(item).strip()],
+        "rationale": str(getattr(outcome, "rationale", "") or ""),
+        "thought": str(getattr(outcome, "thought", "") or ""),
+    }
+
+
+def pending_disposition_from_state(state: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return a usable saved close, or None when an old session has none."""
+    raw = state.get("pending_disposition")
+    if not isinstance(raw, dict):
+        return None
+    condition = str(raw.get("concluded_condition") or "").strip()
+    level = str(raw.get("triage_level") or "").strip()
+    if not condition or not level:
+        return None
+    cited = raw.get("cited_factors") or []
+    if not isinstance(cited, list):
+        cited = []
+    return {
+        "concluded_condition": condition,
+        "triage_level": level,
+        "graph_minimum_triage_level": str(raw.get("graph_minimum_triage_level") or ""),
+        "agent_triage_level": str(raw.get("agent_triage_level") or ""),
+        "cited_factors": [str(item) for item in cited if str(item).strip()],
+        "rationale": str(raw.get("rationale") or ""),
+        "thought": str(raw.get("thought") or ""),
+    }
+
+
+def apply_closing_prompt(
+    state: dict[str, Any],
+    *,
+    pending: Mapping[str, Any] | None = None,
+) -> None:
     """Write the fixed prompt and drop question targets so \"no\" is not scored.
 
-    ``questions_asked`` is left unchanged.
+    ``questions_asked`` is left unchanged. When ``pending`` is supplied, it is
+    stored as ``pending_disposition`` for the later locked close.
     """
     state["closing_prompt"] = True
     state["awaiting_closing_symptoms"] = True
@@ -51,8 +101,29 @@ def apply_closing_prompt(state: dict[str, Any]) -> None:
     state["asked_bundle_condition"] = None
     state["slots_being_asked"] = []
     state["evidence"] = []
+    if pending is not None:
+        saved = pending_disposition_from_state({"pending_disposition": dict(pending)})
+        if saved is not None:
+            state["pending_disposition"] = saved
 
 
 def release_closing_wait(state: dict[str, Any]) -> None:
     """The recommendation is being issued; the prompt has been answered."""
     state["awaiting_closing_symptoms"] = False
+
+
+def clear_pending_disposition(state: dict[str, Any]) -> None:
+    """Drop the saved close after a real advise or a hard-risk escalation."""
+    state["pending_disposition"] = None
+
+
+__all__ = [
+    "CLOSING_PROMPT_TEXT",
+    "CLOSING_SYMPTOM_PROMPT",
+    "apply_closing_prompt",
+    "clear_pending_disposition",
+    "offer_closing_prompt",
+    "pending_disposition_from_state",
+    "release_closing_wait",
+    "snapshot_pending_disposition",
+]

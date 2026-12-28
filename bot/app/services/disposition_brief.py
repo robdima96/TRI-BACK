@@ -18,7 +18,7 @@ _TRIAGE_SEVERITY_ORDER: tuple[str, ...] = (
 )
 
 _CRITICAL_UNMATCHED_KINDS: frozenset[str] = frozenset(
-    {"provocative", "symptom_severity", "comorbidities", "ner_entity"}
+    {"provocative", "trigger", "symptom_severity", "comorbidities", "ner_entity"}
 )
 
 _TRAUMA_TEXT_HINTS: frozenset[str] = frozenset(

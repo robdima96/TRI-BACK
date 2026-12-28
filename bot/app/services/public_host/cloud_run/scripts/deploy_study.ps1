@@ -51,7 +51,7 @@ $envVars = @(
   "CHATBOT_BASE_URL=$ChatbotBaseUrl",
   "TRI_BACK_STUDY_DB=/mnt/tri-back/study/tri_back.db",
   "TRI_BACK_SESSIONS_DIR=/mnt/tri-back/sessions",
-  "TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v6/red_flags_edges_v6_2026.12.20.csv",
+  "TRI_BACK_GRAPH_CSV=/mnt/tri-back/graph/v6/red_flags_edges_v6_2026.12.25.csv",
   "REFLEX_REDIS_URL=redis://127.0.0.1:6379"
 ) -join ","
 

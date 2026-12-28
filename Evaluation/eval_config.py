@@ -4,19 +4,43 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 from eval_env import default_bot_url, env_bot_url
 
-# Must match prototypes/tri_back_study_app/tri_back_study_app/config.py INTRO_MESSAGE
+_REPO = Path(__file__).resolve().parents[1]
+_STUDY = _REPO / "prototypes" / "tri_back_study_app"
+
+# Fallback copy — must match prototypes/tri_back_study_app/tri_back_study_app/config.py INTRO_MESSAGE
 # and bot/app/domains/low_back/pack.py LOW_BACK_INTRO_MESSAGE.
-TRI_BACK_INTRO_MESSAGE = (
-    "Hi, I'm TRI-BACK. I'm designed to help rule out any concerning patterns "
+_FALLBACK_INTRO_MESSAGE = (
+    "Hi, I'm TRI-BACK. I'm designed to help rule out concerning patterns "
     "with your low back pain. This is not a medical diagnosis. If you "
-    "think you have an emergency, seek urgent care right away. When you're ready, "
-    "let's start with your age and the sex you were assigned at birth."
+    "think you have an emergency, seek urgent care right away. Please provide "
+    "accurate and specific answers for best results. Let's start with your age "
+    "in years and your sex assigned at birth."
 )
+
+
+def default_intro_message() -> str:
+    """Current study prototype opening message (single source of truth, with fallback)."""
+    if str(_STUDY) not in sys.path:
+        sys.path.insert(0, str(_STUDY))
+    try:
+        from tri_back_study_app.config import INTRO_MESSAGE
+
+        text = str(INTRO_MESSAGE or "").strip()
+        if text:
+            return text
+    except Exception:  # noqa: BLE001 — fallback when study app tree is absent
+        pass
+    return _FALLBACK_INTRO_MESSAGE
+
+
+TRI_BACK_INTRO_MESSAGE = default_intro_message()
 
 
 def _normalize_eval_disposition_mode(raw: Any) -> str:
@@ -48,7 +72,7 @@ class DialogueConfig:
     allow_persona_override: bool = False
     allow_stub: bool = False
     judge: bool = True
-    intro_message: str = ""
+    intro_message: str = field(default_factory=default_intro_message)
 
     def __post_init__(self) -> None:
         self.disposition_mode = _normalize_eval_disposition_mode(self.disposition_mode)

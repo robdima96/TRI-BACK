@@ -79,6 +79,7 @@ prototypes/temp_prompt_kgt.txt
 # Hand-off package for a colleague: zip, staging copy, and operator notes stay local
 /Evaluation/triback_eval_app/*
 !/Evaluation/triback_eval_app/build_package.ps1
+/Evaluation/triback_eval_app.zip
 
 # Chat logs and local vector store (not for Git)
 data/sessions/

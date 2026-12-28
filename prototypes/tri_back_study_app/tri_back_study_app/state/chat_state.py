@@ -130,6 +130,7 @@ def should_play_intro(messages: list[ChatMessageItem] | list[dict]) -> bool:
 
 
 AUTH_HYDRATE_RETRY_SEC = 0.2
+AUTH_HYDRATE_TRIES = 8
 
 
 def intro_mount_action(
@@ -255,32 +256,63 @@ class ChatState(AuthState):
             engagement=engagement,
         )
 
-    @rx.event(background=True)
-    async def mount_chat(self):
-        async with self:
-            ready = self._ensure_authenticated()
-            if ready:
-                self._load_chat_from_session()
-            action = intro_mount_action(
-                authenticated=ready,
-                messages=self.messages if ready else [],
-            )
+    def _copy_identity_from(self, auth: AuthState) -> bool:
+        """Copy a just-finished AuthState login onto this ChatState instance."""
+        if auth is self or not auth.is_authenticated:
+            return False
+        file_id = (auth.session_id or "").strip()
+        if not file_id:
+            return False
+        self._apply_token_fields(
+            {
+                "study_id": auth.study_id,
+                "role": auth.role,
+                "group_id": auth.group_id,
+                "session_id": file_id,
+                "login_count": auth.login_count,
+                "login_at": auth.login_at,
+            }
+        )
+        token = (auth.auth_token or "").strip()
+        if token:
+            self.auth_token = token
+        return True
 
-        if action == "retry":
-            await asyncio.sleep(AUTH_HYDRATE_RETRY_SEC)
+    @rx.event(background=True)
+    async def mount_chat(self, bounce_if_unauthed: bool = True):
+        ready = False
+        tries = AUTH_HYDRATE_TRIES if bounce_if_unauthed else 1
+        for attempt in range(tries):
             async with self:
                 ready = self._ensure_authenticated()
                 if ready:
                     self._load_chat_from_session()
-                action = intro_mount_action(
-                    authenticated=ready,
-                    messages=self.messages if ready else [],
-                    after_retry=True,
-                )
-            if action == "redirect":
-                yield rx.redirect("/")
-                return
+                    break
+            if not ready:
+                try:
+                    auth = await self.get_state(AuthState)
+                except Exception:
+                    auth = None
+                if auth is not None:
+                    async with self:
+                        if self._copy_identity_from(auth):
+                            ready = True
+                            self._load_chat_from_session()
+                            break
+            if not ready and attempt + 1 < AUTH_HYDRATE_TRIES:
+                await asyncio.sleep(AUTH_HYDRATE_RETRY_SEC)
 
+        if not ready:
+            # Login chains this event before the cookie round-trip. Bouncing
+            # here cancels ``rx.redirect("/chat")`` and dumps the user on ``/``.
+            if bounce_if_unauthed:
+                yield rx.redirect("/")
+            return
+
+        action = intro_mount_action(
+            authenticated=True,
+            messages=self.messages,
+        )
         if action != "play":
             return
 

@@ -16,10 +16,11 @@ _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _BOT_ROOT = Path(__file__).resolve().parents[3]
 
 LOW_BACK_INTRO_MESSAGE = (
-    "Hi, I'm TRI-BACK. I'm designed to help rule out any concerning patterns "
+    "Hi, I'm TRI-BACK. I'm designed to help rule out concerning patterns "
     "with your low back pain. This is not a medical diagnosis. If you "
-    "think you have an emergency, seek urgent care right away. When you're ready, "
-    "let's start with your age and the sex you were assigned at birth."
+    "think you have an emergency, seek urgent care right away. Please provide "
+    "accurate and specific answers for best results. Let's start with your age "
+    "in years and your sex assigned at birth."
 )
 
 LOW_BACK_HPI_SLOTS: tuple[HpiSlotSpec, ...] = (

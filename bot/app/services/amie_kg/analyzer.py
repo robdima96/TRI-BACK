@@ -77,7 +77,7 @@ _SCHEMA_EXPECTED_KEYS: frozenset[str] = frozenset(
 
 def _valid_chart_slots_for_pack(pack: DomainPack) -> tuple[str, ...]:
     names = list(pack.hpi_slot_names)
-    for extra in ("symptom", "other"):
+    for extra in ("symptom", "trigger", "other"):
         if extra not in names:
             names.append(extra)
     return tuple(names)
@@ -531,7 +531,7 @@ def _format_kg_factor_vocabulary(ontology: RedFlagOntology) -> str:
     lines: list[str] = []
     for factor in ontology.all_factors:
         spec = ontology.get_factor_question_spec(factor)
-        syns = [s.strip() for s in (spec.synonyms[:3] if spec else ()) if s and s.strip()]
+        syns = [s.strip() for s in (spec.synonyms if spec else ()) if s and s.strip()]
         if syns:
             lines.append(f"- {factor} (e.g., {', '.join(syns)})")
         else:
@@ -651,7 +651,7 @@ def build_analyze_messages(
         '   - Uncertain replies ("not sure", "I don\'t know") MUST have state="unknown".\n'
         '3. Resolve bare replies ("yes", "no", "not sure") directly against Last asked KG factor(s) using evidence_span="bare_reply".\n'
         f"{domain_addendum_block}"
-        "- chart_updates: capture new HPI facts from THIS message only using one of the HPI slot names below. Include exact verbatim quote from the user message.\n"
+        "- chart_updates: capture new HPI facts from THIS message only using one of the HPI slot names below. Use trigger for the event that started the pain, and provocative only for what currently makes it worse. Include exact verbatim quote from the user message.\n"
         "- symptoms_changed: true ONLY if the patient reports a new or worsening symptom in this message; otherwise false.\n"
         '- patient_question: copy the patient\'s direct clarifying question verbatim if they asked one; otherwise "".\n\n'
         f"HPI SLOTS:\n  {hpi_slots_text}\n\n"

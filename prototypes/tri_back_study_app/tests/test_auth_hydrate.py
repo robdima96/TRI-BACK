@@ -6,7 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from tri_back_study_app.auth.hydrate import auth_fields_from_token
+from tri_back_study_app.auth.hydrate import (
+    auth_fields_from_token,
+    memory_identity_pending_cookie,
+)
 from tri_back_study_app.db.auth_tokens import create_token
 from tri_back_study_app.session_store import init_session
 
@@ -41,3 +44,18 @@ def test_auth_fields_from_token(isolated: Path):
 def test_auth_fields_missing_token(isolated: Path):
     assert auth_fields_from_token("") is None
     assert auth_fields_from_token("missing_1") is None
+
+
+def test_memory_identity_pending_cookie():
+    assert memory_identity_pending_cookie(
+        is_authenticated=True, session_file_id="admin_57"
+    )
+    assert not memory_identity_pending_cookie(
+        is_authenticated=True, session_file_id=""
+    )
+    assert not memory_identity_pending_cookie(
+        is_authenticated=False, session_file_id="admin_57"
+    )
+    assert not memory_identity_pending_cookie(
+        is_authenticated=False, session_file_id=""
+    )

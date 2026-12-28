@@ -56,6 +56,9 @@ class ChatState(TypedDict):
     closing_prompt_offered: NotRequired[bool]
     # Set by the closing prompt turn; cleared when symptoms change or advice is issued.
     awaiting_closing_symptoms: NotRequired[bool]
+    # Already-railed close saved when the canned prompt is offered. Cleared only
+    # when a real advise is issued or a hard-risk escalation closes the session.
+    pending_disposition: NotRequired[dict | None]
 
     # --- KG-native AMIE state board & reasoning outputs ---
     kg_board: NotRequired[dict]

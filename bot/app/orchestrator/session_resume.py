@@ -145,6 +145,9 @@ def resume_values_from_session(stored: dict[str, Any]) -> dict[str, Any]:
         "coverage": orch.get("coverage") if isinstance(orch.get("coverage"), dict) else {},
         "disposition_mode": _resume_disposition_mode(orch),
     }
+    pending = orch.get("pending_disposition")
+    if isinstance(pending, dict) and pending:
+        values["pending_disposition"] = dict(pending)
 
     stored_board = stored.get("kg_board")
     if isinstance(stored_board, dict) and stored_board:

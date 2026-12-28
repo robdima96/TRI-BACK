@@ -7,7 +7,10 @@ import asyncio
 import reflex as rx
 
 from tri_back_study_app.adapters.http_client import ping_bot_ready
-from tri_back_study_app.auth.hydrate import auth_fields_from_token
+from tri_back_study_app.auth.hydrate import (
+    auth_fields_from_token,
+    memory_identity_pending_cookie,
+)
 from tri_back_study_app.auth.logout import (
     LOGOUT_CONFIRM_TIMEOUT_SEC,
     should_complete_logout,
@@ -97,10 +100,15 @@ class AuthState(rx.State):
 
     def _ensure_authenticated(self) -> bool:
         row = get_valid_token(self.auth_token)
-        if not row:
-            self._clear_identity()
-            return False
-        return self._hydrate_from_token()
+        if row:
+            return self._hydrate_from_token()
+        if memory_identity_pending_cookie(
+            is_authenticated=self._is_authenticated,
+            session_file_id=self._session_file_id,
+        ):
+            return True
+        self._clear_identity()
+        return False
 
     def _clear_identity(self) -> None:
         self._is_authenticated = False
@@ -151,7 +159,11 @@ class AuthState(rx.State):
         self._apply_login(result)
         from tri_back_study_app.state.chat_state import ChatState
 
-        return [AuthState.ping_bot_warmup, ChatState.mount_chat, rx.redirect("/chat")]
+        return [
+            AuthState.ping_bot_warmup,
+            ChatState.mount_chat(False),
+            rx.redirect("/chat"),
+        ]
 
     @rx.event
     async def login_admin_submit(self, form_data: dict):
@@ -176,7 +188,11 @@ class AuthState(rx.State):
         self._apply_login(result)
         from tri_back_study_app.state.chat_state import ChatState
 
-        return [AuthState.ping_bot_warmup, ChatState.mount_chat, rx.redirect("/chat")]
+        return [
+            AuthState.ping_bot_warmup,
+            ChatState.mount_chat(False),
+            rx.redirect("/chat"),
+        ]
 
     def _apply_login(self, result) -> None:
         file_id = result.session_id or ""

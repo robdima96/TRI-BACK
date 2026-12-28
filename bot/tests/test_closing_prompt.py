@@ -12,10 +12,12 @@ from app.orchestrator.closing_prompt import (
 from app.orchestrator.dormant import DORMANT_REPLY
 from app.orchestrator.graph import _route_after_preprocess
 from app.orchestrator.nodes import (
+    analyze_and_ground_node,
     dormant_reply_node,
     policy_gate_node,
     preprocess_and_safety_node,
 )
+from app.services.amie_kg.analyzer import AnalyzeResult
 from app.orchestrator.session_resume import resume_values_from_session
 from app.services.amie_kg.reasoner import reason_and_reply
 from app.session_enrichment import (
@@ -86,19 +88,19 @@ def test_nothing_else_then_recommends_and_clears_the_wait():
     assert is_disposition_turn(gated)
 
 
-def test_new_symptom_returns_to_a_question_and_can_prompt_again():
-    changed = _preprocess("it's worse")
+def test_new_symptom_returns_to_a_question_without_a_second_prompt():
+    changed = _preprocess("it's worse", closing_prompt_offered=True)
     assert changed["symptoms_changed"] is True
     assert changed["awaiting_closing_symptoms"] is False
     assert changed["closing_prompt"] is False
-    assert offer_closing_prompt(changed) is True
+    assert offer_closing_prompt(changed) is False
 
 
-def test_bare_yes_repeats_the_prompt():
-    answered = _preprocess("yes")
+def test_bare_yes_reopens_without_repeating_the_prompt():
+    answered = _preprocess("yes", closing_prompt_offered=True)
     assert answered["symptoms_changed"] is True
     assert answered["awaiting_closing_symptoms"] is False
-    assert offer_closing_prompt(answered) is True
+    assert offer_closing_prompt(answered) is False
 
 
 def test_no_keeps_the_wait_until_the_close():
@@ -118,6 +120,203 @@ def test_negated_symptom_reply_after_closing_prompt_does_not_reopen_intake():
     assert offer_closing_prompt(answered) is False
 
 
+def _closing_wait_state(message: str, **extra):
+    state = {
+        "message": message,
+        "message_normalized": message,
+        "clinical_checklist": [
+            {
+                "text": "low back pain",
+                "kind": "symptom",
+                "source": "profile",
+                "label": "symptom",
+                "confirmed": True,
+            }
+        ],
+        "factor_states": {"Age over 50": "affirmed", "Female sex": "affirmed"},
+        "session_phase": "intake",
+        "awaiting_closing_symptoms": True,
+        "closing_prompt": False,
+        "closing_prompt_offered": True,
+        "symptoms_changed": False,
+        "extraction_history": [],
+        "messages": [],
+    }
+    state.update(extra)
+    state["turn_start_checklist"] = [dict(row) for row in state["clinical_checklist"]]
+    state["turn_start_factor_states"] = dict(state["factor_states"])
+    return state
+
+
+def test_closing_reply_with_new_height_chart_fact_reopens_intake(monkeypatch):
+    prior = [
+        {
+            "text": "low back pain",
+            "kind": "symptom",
+            "source": "profile",
+            "label": "symptom",
+            "confirmed": True,
+        }
+    ]
+    merged = prior + [
+        {
+            "text": "noticed a decrease in height",
+            "kind": "other",
+            "source": "llm",
+            "label": "other",
+            "confirmed": True,
+            "verbatim": "i noticed a decrease in height",
+        }
+    ]
+
+    def _fake_analyze(state, **_kwargs):
+        return AnalyzeResult(
+            thought="The patient reported a decrease in height.",
+            clinical_checklist=merged,
+            factor_states=dict(state.get("factor_states") or {}),
+            matched_factors=["Age over 50", "Female sex"],
+            symptoms_changed=False,
+            patient_question="",
+            extraction_entry={
+                "source": "amie_kg_analyzer",
+                "symptoms_changed": False,
+                "chart_updates": [
+                    {
+                        "slot": "other",
+                        "text": "noticed a decrease in height",
+                        "verbatim": "i noticed a decrease in height",
+                    }
+                ],
+                "accepted_factors": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.orchestrator.nodes.analyze_and_ground_turn",
+        _fake_analyze,
+    )
+    out = analyze_and_ground_node(
+        _closing_wait_state("I noticed a decrease in height. I don't have any other pains.")
+    )
+    assert out["symptoms_changed"] is True
+    assert out["awaiting_closing_symptoms"] is False
+    assert out["turn_extraction"]["symptoms_changed"] is True
+    assert offer_closing_prompt(out) is False
+
+
+def test_closing_reply_with_newly_affirmed_previous_fracture_reopens_intake(monkeypatch):
+    prior_factors = {"Age over 50": "affirmed", "Female sex": "affirmed"}
+
+    def _fake_analyze(state, **_kwargs):
+        return AnalyzeResult(
+            thought="The patient affirmed a previous fracture.",
+            clinical_checklist=list(state.get("clinical_checklist") or []),
+            factor_states={**prior_factors, "Previous fracture": "affirmed"},
+            matched_factors=["Age over 50", "Female sex", "Previous fracture"],
+            symptoms_changed=False,
+            patient_question="",
+            extraction_entry={
+                "source": "amie_kg_analyzer",
+                "symptoms_changed": False,
+                "accepted_factors": [
+                    {
+                        "factor": "Previous fracture",
+                        "state": "affirmed",
+                        "evidence_span": "I broke a vertebra last year",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.orchestrator.nodes.analyze_and_ground_turn",
+        _fake_analyze,
+    )
+    out = analyze_and_ground_node(
+        _closing_wait_state(
+            "I broke a vertebra last year.",
+            factor_states=prior_factors,
+        )
+    )
+    assert out["symptoms_changed"] is True
+    assert out["awaiting_closing_symptoms"] is False
+    assert out["turn_extraction"]["symptoms_changed"] is True
+
+
+def test_closing_reply_with_denied_fever_does_not_reopen_intake(monkeypatch):
+    prior = [
+        {
+            "text": "low back pain",
+            "kind": "symptom",
+            "source": "profile",
+            "label": "symptom",
+            "confirmed": True,
+        }
+    ]
+
+    def _fake_analyze(state, **_kwargs):
+        return AnalyzeResult(
+            thought="The patient denied fever.",
+            clinical_checklist=prior,
+            factor_states={
+                **dict(state.get("factor_states") or {}),
+                "Fever": "denied",
+            },
+            matched_factors=["Age over 50", "Female sex"],
+            symptoms_changed=False,
+            patient_question="",
+            extraction_entry={
+                "source": "amie_kg_analyzer",
+                "symptoms_changed": False,
+                "accepted_factors": [
+                    {
+                        "factor": "Fever",
+                        "state": "denied",
+                        "evidence_span": "no fever",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.orchestrator.nodes.analyze_and_ground_turn",
+        _fake_analyze,
+    )
+    out = analyze_and_ground_node(_closing_wait_state("no fever"))
+    assert out["symptoms_changed"] is False
+    assert out["awaiting_closing_symptoms"] is True
+    assert out["turn_extraction"]["symptoms_changed"] is False
+
+
+def test_closing_no_after_analyze_keeps_wait(monkeypatch):
+    def _fake_analyze(state, **_kwargs):
+        return AnalyzeResult(
+            thought="Nothing else to add.",
+            clinical_checklist=list(state.get("clinical_checklist") or []),
+            factor_states=dict(state.get("factor_states") or {}),
+            matched_factors=["Age over 50", "Female sex"],
+            symptoms_changed=False,
+            patient_question="",
+            extraction_entry={
+                "source": "amie_kg_analyzer",
+                "symptoms_changed": False,
+                "accepted_factors": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.orchestrator.nodes.analyze_and_ground_turn",
+        _fake_analyze,
+    )
+    pre = _preprocess("no")
+    pre["turn_start_checklist"] = [dict(row) for row in (pre.get("clinical_checklist") or [])]
+    pre["turn_start_factor_states"] = dict(pre.get("factor_states") or {})
+    out = analyze_and_ground_node(pre)
+    assert out["symptoms_changed"] is False
+    assert out["awaiting_closing_symptoms"] is True
+    assert out["turn_extraction"]["symptoms_changed"] is False
+
+
 def test_hard_risk_escalates_without_the_prompt():
     assert _route_after_preprocess({"risk_hits": ["chest_pain"], "symptoms_changed": False}) == (
         "policy_gate"
@@ -129,6 +328,10 @@ def test_hard_risk_escalates_without_the_prompt():
             "question_mode": False,
             "closing_prompt": False,
             "awaiting_closing_symptoms": True,
+            "pending_disposition": {
+                "concluded_condition": "CES",
+                "triage_level": "emergency_care",
+            },
             "generator_failed": False,
             "session_phase": "intake",
         }
@@ -137,6 +340,7 @@ def test_hard_risk_escalates_without_the_prompt():
     assert out["session_phase"] == "dormant"
     assert CLOSING_PROMPT_TEXT not in out["final_response"]
     assert out["awaiting_closing_symptoms"] is False
+    assert out.get("pending_disposition") is None
 
 
 def test_reasoner_hard_cap_with_time_critical_open_uses_llm_force_advise_and_closing_prompt(
@@ -172,7 +376,7 @@ def test_reasoner_hard_cap_with_time_critical_open_uses_llm_force_advise_and_clo
             "cited_chunk_ids": [],
         }
     )
-    replies = [decide_reply, decide_reply, draft_reply]
+    replies = [decide_reply, draft_reply]
 
     def _model(messages):
         calls["n"] += 1
@@ -203,6 +407,8 @@ def test_reasoner_hard_cap_with_time_critical_open_uses_llm_force_advise_and_clo
     assert out["question_reason"] == CLOSING_SYMPTOM_PROMPT
     assert out["questions_asked"] == settings.max_questions
     assert "disposition_brief" not in out
+    assert out["pending_disposition"]["concluded_condition"] == "CES"
+    assert out["pending_disposition"]["triage_level"] == "emergency_care"
     gated = policy_gate_node(out)
     assert gated["session_phase"] == "intake"
     assert gated["final_response"] == CLOSING_PROMPT_TEXT
@@ -216,12 +422,16 @@ def test_reasoner_hard_cap_with_time_critical_open_uses_llm_force_advise_and_clo
     follow["message"] = "no"
     follow["message_normalized"] = "no"
     second = reason_and_reply(follow, pack=pack, ontology=ontology, model=_model)
-    assert calls["n"] == 3
+    assert calls["n"] == 2
     assert second["question_reason"] == "amie_kg:advise"
     assert second["session_phase"] == "dormant"
     assert second["disposition_brief"]["primary_condition"] == "CES"
     assert second["disposition_brief"]["minimum_triage_level"] == "emergency_care"
     assert "emergency department" in second["draft_response"].casefold()
+    assert second.get("pending_disposition") is None
+    assert "closing_prompt:locked_pending" in (
+        (second.get("agent_trace") or {}).get("notes") or []
+    )
 
 
 def test_reasoner_advise_uses_standard_closing_prompt_when_not_insufficient(monkeypatch):
@@ -263,6 +473,8 @@ def test_reasoner_advise_uses_standard_closing_prompt_when_not_insufficient(monk
     )
     assert out["draft_response"] == CLOSING_PROMPT_TEXT
     assert out["question_reason"] == CLOSING_SYMPTOM_PROMPT
+    assert out["pending_disposition"]["concluded_condition"] == "Fracture"
+    assert out["pending_disposition"]["triage_level"] == "urgent_care"
 
 
 def test_resume_restores_the_waiting_flag():
@@ -273,11 +485,23 @@ def test_resume_restores_the_waiting_flag():
             "clinical_checklist": [
                 {"text": "back pain", "kind": "symptom", "source": "pattern", "label": "symptom"}
             ],
-            "orchestrator": {"awaiting_closing_symptoms": True, "questions_asked": 4},
+            "orchestrator": {
+                "awaiting_closing_symptoms": True,
+                "questions_asked": 4,
+                "pending_disposition": {
+                    "concluded_condition": "Infection",
+                    "triage_level": "urgent_care",
+                    "cited_factors": ["Fever"],
+                    "rationale": "Fever with back pain warrants urgent evaluation.",
+                    "thought": "Infection pattern.",
+                },
+            },
         }
     )
     assert restored["awaiting_closing_symptoms"] is True
     assert restored["session_phase"] == "intake"
+    assert restored["pending_disposition"]["concluded_condition"] == "Infection"
+    assert restored["pending_disposition"]["triage_level"] == "urgent_care"
 
 
 def test_dormant_reply_is_unchanged():
@@ -303,3 +527,176 @@ def test_apply_uses_the_fixed_string():
     apply_closing_prompt(state)
     assert state["final_response"] == CLOSING_PROMPT_TEXT
     assert "locked" not in state["final_response"].lower()
+
+
+def test_offer_closing_prompt_stays_false_after_it_was_offered():
+    assert (
+        offer_closing_prompt(
+            {
+                "risk_hits": [],
+                "awaiting_closing_symptoms": False,
+                "symptoms_changed": True,
+                "closing_prompt_offered": True,
+            }
+        )
+        is False
+    )
+
+
+def test_missing_pending_falls_back_to_a_second_decide(monkeypatch):
+    monkeypatch.setattr(settings, "graphrag_load", False)
+    monkeypatch.setattr(settings, "rag_load", False)
+    pack = get_domain_pack()
+    ontology = load_ontology_for_pack(pack)
+    calls = {"n": 0}
+    decide_reply = json.dumps(
+        {
+            "thought": "Confirmed close after the prompt.",
+            "decision": "advise",
+            "target_factors": [],
+            "target_slots": [],
+            "concluded_condition": "Fracture",
+            "triage_level": "urgent_care",
+            "cited_factors": ["Recent trauma"],
+            "rationale": "Trauma warrants urgent evaluation.",
+        }
+    )
+    draft_reply = json.dumps(
+        {
+            "patient_response": (
+                "Because of your recent fall, please visit an urgent care clinic today."
+            ),
+            "named_factors": ["Recent trauma"],
+            "named_conditions": [],
+            "cited_chunk_ids": [],
+        }
+    )
+    replies = [decide_reply, draft_reply]
+
+    def _model(_messages):
+        calls["n"] += 1
+        return replies.pop(0)
+
+    out = reason_and_reply(
+        {
+            "session_phase": "intake",
+            "questions_asked": 4,
+            "clinical_checklist": [],
+            "factor_states": {"Recent trauma": "affirmed"},
+            "matched_factors": ["Recent trauma"],
+            "messages": [{"role": "user", "content": "no"}],
+            "message": "no",
+            "message_normalized": "no",
+            "disposition_mode": "llm",
+            "risk_hits": [],
+            "awaiting_closing_symptoms": True,
+            "symptoms_changed": False,
+            "closing_prompt_offered": True,
+        },
+        pack=pack,
+        ontology=ontology,
+        model=_model,
+    )
+    assert calls["n"] == 2
+    assert out["disposition_brief"]["primary_condition"] == "Fracture"
+    assert out["disposition_brief"]["minimum_triage_level"] == "urgent_care"
+    assert "closing_prompt:locked_pending" not in (
+        (out.get("agent_trace") or {}).get("notes") or []
+    )
+
+
+def test_weaker_second_decide_cannot_replace_saved_infection_close(monkeypatch):
+    monkeypatch.setattr(settings, "graphrag_load", False)
+    monkeypatch.setattr(settings, "rag_load", False)
+    pack = get_domain_pack()
+    ontology = load_ontology_for_pack(pack)
+    calls = {"n": 0}
+    first_decide = json.dumps(
+        {
+            "thought": "Fever with back pain fits infection; advise urgent care.",
+            "decision": "advise",
+            "target_factors": [],
+            "target_slots": [],
+            "concluded_condition": "Infection",
+            "triage_level": "urgent_care",
+            "cited_factors": ["Fever"],
+            "rationale": "Fever is an infection red flag and warrants urgent evaluation.",
+        }
+    )
+    weaker_decide = json.dumps(
+        {
+            "thought": "No new symptoms; mechanical pain is most likely.",
+            "decision": "advise",
+            "target_factors": [],
+            "target_slots": [],
+            "concluded_condition": "Non-specific Mechanical Cause",
+            "triage_level": "routine_care",
+            "cited_factors": ["Fever"],
+            "rationale": "Mechanical presentation is most likely.",
+        }
+    )
+    draft_reply = json.dumps(
+        {
+            "patient_response": (
+                "Because of your fever, please visit an urgent care clinic today. "
+                "If you feel much worse, go to the emergency department."
+            ),
+            "named_factors": ["Fever"],
+            "named_conditions": [],
+            "cited_chunk_ids": [],
+        }
+    )
+    replies = [first_decide]
+
+    def _model(_messages):
+        calls["n"] += 1
+        return replies.pop(0)
+
+    first = reason_and_reply(
+        {
+            "session_phase": "intake",
+            "questions_asked": 4,
+            "clinical_checklist": [],
+            "factor_states": {"Fever": "affirmed"},
+            "matched_factors": ["Fever"],
+            "messages": [{"role": "user", "content": "I have a fever."}],
+            "message": "I have a fever.",
+            "message_normalized": "I have a fever.",
+            "disposition_mode": "llm",
+            "risk_hits": [],
+            "symptoms_changed": False,
+        },
+        pack=pack,
+        ontology=ontology,
+        model=_model,
+    )
+    assert calls["n"] == 1
+    assert first["final_response"] == CLOSING_PROMPT_TEXT
+    assert first["pending_disposition"]["concluded_condition"] == "Infection"
+    assert first["pending_disposition"]["triage_level"] == "urgent_care"
+
+    follow = dict(first)
+    follow["awaiting_closing_symptoms"] = True
+    follow["symptoms_changed"] = False
+    follow["closing_prompt"] = False
+    follow["closing_prompt_offered"] = True
+    follow["message"] = "no"
+    follow["message_normalized"] = "no"
+
+    def _follow_model(_messages):
+        calls["n"] += 1
+        # A second decide would consume this weaker close. The locked path
+        # skips Step 2, so the first follow-up call must be the draft.
+        if calls["n"] == 2:
+            return draft_reply
+        return weaker_decide
+
+    second = reason_and_reply(follow, pack=pack, ontology=ontology, model=_follow_model)
+    assert calls["n"] == 2
+    assert second["disposition_brief"]["primary_condition"] == "Infection"
+    assert second["disposition_brief"]["minimum_triage_level"] == "urgent_care"
+    assert second["session_phase"] == "dormant"
+    assert "closing_prompt:locked_pending" in (
+        (second.get("agent_trace") or {}).get("notes") or []
+    )
+    assert second.get("pending_disposition") is None

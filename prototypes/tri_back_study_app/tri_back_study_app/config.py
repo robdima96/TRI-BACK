@@ -78,10 +78,11 @@ INTRO_MESSAGE_ID = "msg_intro"
 INTRO_DELAY_SEC = _env_int("TRI_BACK_INTRO_DELAY_SEC", 5)
 INTRO_MESSAGE = _env_str(
     "TRI_BACK_INTRO_MESSAGE",
-    "Hi, I'm TRI-BACK. I'm designed to help rule out any concerning patterns "
+    "Hi, I'm TRI-BACK. I'm designed to help rule out concerning patterns "
     "with your low back pain. This is not a medical diagnosis. If you "
-    "think you have an emergency, seek urgent care right away. When you're ready, "
-    "let's start with your age and the sex you were assigned at birth.",
+    "think you have an emergency, seek urgent care right away. Please provide "
+    "accurate and specific answers for best results. Let's start with your age "
+    "in years and your sex assigned at birth.",
 )
 
 PUBLIC_ACCESS = _env_bool("TRI_BACK_PUBLIC_ACCESS", False)
