@@ -950,7 +950,7 @@ def test_fetch_provenance_meta_fallback_and_errors(monkeypatch):
     from lib import tri_back
 
     sample_prov = {
-        "app_version": "0.1.6",
+        "app_version": "0.1.5",
         "domain_pack_id": "low_back",
         "config_toggles": {"triage_floor_clamp": False},
     }
@@ -1004,7 +1004,7 @@ def test_execute_run_snapshots_provenance_and_metrics_renders_it(tmp_path: Path,
     )
 
     sample_prov = {
-        "app_version": "0.1.6",
+        "app_version": "0.1.5",
         "domain_pack_id": "low_back",
         "graph_version": "red_flags_edges_v6_2026.12.25",
         "generator_backend": "vertex",
@@ -1147,7 +1147,7 @@ def test_save_prompt_preserves_bot_provenance_and_ablation_toggles(tmp_path: Pat
     (run_dir / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
     (run_dir / "prompt.txt").write_text("Original prompt.", encoding="utf-8")
     original_prov = {
-        "app_version": "0.1.6",
+        "app_version": "0.1.5",
         "graph_version": "red_flags_edges_v6_2026.12.25",
         "config_toggles": {"triage_floor_clamp": False, "closing_prompt": True},
     }

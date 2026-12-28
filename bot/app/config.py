@@ -254,7 +254,7 @@ class Settings(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     app_name: str = "TRI-BACK"
-    app_version: str = "0.1.6"
+    app_version: str = "0.1.5"
     environment: str = "dev"
     encoder_max_length: int = 256
     # RAG ingest + query embeddings (Clinical_sBERT via sentence-transformers by default).
