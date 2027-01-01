@@ -1,6 +1,6 @@
-"""LangGraph node implementations for the 6-node KG-native AMIE pipeline.
+"""LangGraph node implementations for the 9-node TRI-BACK pipeline.
 
-Turn execution flows through these nodes:
+Turn execution flows through these registered nodes:
 1. ``preprocess_and_safety_node`` — normalizes user text, binds sticky session
    profile/mode/bundling/seed symptom, checks dormant reopen & pre-LLM
    ``RISK_CATALOG`` hard-risk hits, and clears per-turn transient flags while
@@ -12,10 +12,12 @@ Turn execution flows through these nodes:
 3. ``build_kg_board_node`` — builds the deterministic persistent ``kg_board``,
    ``consultation_phase``, and lightweight ``coverage`` view.
 4. ``reason_and_reply_node`` — AMIE Steps 2 & 3 (:func:`reason_and_reply`).
-5. ``policy_gate_node`` / ``dormant_reply_node`` — deterministic static canned
+5. ``amie_llm_reply_node`` / ``free_llm_reply_node`` — KG-free baseline
+   branches for ``amie_llm`` and ``free_llm`` disposition modes.
+6. ``policy_gate_node`` / ``dormant_reply_node`` — deterministic static canned
    copy for hard-risk escalation and post-disposition dormancy (0 LLM calls),
    plus phase transitions.
-6. ``finalize_response_node`` — appends assistant ``AIMessage`` to ``messages``
+7. ``finalize_response_node`` — appends assistant ``AIMessage`` to ``messages``
    and updates ``intake_history`` / ``disposition_history``.
 """
 
@@ -61,6 +63,7 @@ from app.services.amie_kg.analyzer import (
 )
 from app.services.amie_kg.kg_board import build_kg_board
 from app.services.amie_kg.reasoner import reason_and_reply
+from app.services.amie_llm import run_amie_llm_turn
 from app.services.free_llm import run_free_llm_turn
 from app.services.generator import (
     GENERATOR_SYSTEM_FAILURE_REASON,
@@ -111,11 +114,12 @@ def preprocess_and_safety_node(state: ChatState) -> ChatState:
 
     # Stamp sticky session settings on first turn; later turns preserve them.
     pack = bind_domain_pack(state)
-    bind_disposition_mode(state)
+    mode = bind_disposition_mode(state)
     bind_bundle_red_flag_neighbourhoods(state)
     ablation_toggles = bind_ablation_toggles(state)
     state["ablation_toggles"] = ablation_toggles
-    seed_profile_symptom(state)
+    if mode not in ("free_llm", "amie_llm"):
+        seed_profile_symptom(state)
 
     prior_checklist = [dict(x) for x in (state.get("clinical_checklist") or [])]
     state["clinical_checklist"] = prior_checklist
@@ -157,6 +161,7 @@ def preprocess_and_safety_node(state: ChatState) -> ChatState:
         state["session_phase"] = INTAKE_PHASE
     if changed:
         state["awaiting_closing_symptoms"] = False
+        clear_pending_disposition(state)
 
     return state
 
@@ -227,6 +232,7 @@ def analyze_and_ground_node(state: ChatState) -> ChatState:
     state["symptoms_changed"] = combined_changed
     if combined_changed:
         state["awaiting_closing_symptoms"] = False
+        clear_pending_disposition(state)
         if is_dormant_phase(state):
             state["session_phase"] = INTAKE_PHASE
 
@@ -285,23 +291,42 @@ def reason_and_reply_node(state: ChatState) -> ChatState:
     return out
 
 
-def _load_ontology_for_free_llm(pack: Any) -> Any:
-    """Best-effort condition-label loader for ``free_llm`` without touching RAG/GraphRAG runtime."""
+def _load_ontology_for_non_kg(pack: Any, *, mode_label: str = "non_kg") -> Any:
+    """Best-effort condition-label loader for KG-free modes without touching RAG/GraphRAG runtime."""
     try:
         return load_ontology_for_pack(pack)
-    except Exception as exc:  # noqa: BLE001 — KG-free baseline can run without graph files
+    except Exception as exc:  # noqa: BLE001 — KG-free modes can run without graph files
         _log.info(
-            "free_llm: ontology unavailable (%s); continuing without condition enum",
+            "%s: ontology unavailable (%s); continuing without condition enum",
+            mode_label,
             exc,
         )
         return None
 
 
+def _load_ontology_for_free_llm(pack: Any) -> Any:
+    """Best-effort condition-label loader for ``free_llm`` without touching RAG/GraphRAG runtime."""
+    return _load_ontology_for_non_kg(pack, mode_label="free_llm")
+
+
 def free_llm_reply_node(state: ChatState) -> ChatState:
-    """KG-free baseline turn: single structured LLM call with zero KG/RAG/encoders."""
+    """KG-free baseline turn: single structured LLM call with shared non-KG rails."""
     pack = pack_from_state(state)
     ontology = _load_ontology_for_free_llm(pack)
-    return run_free_llm_turn(state, pack=pack, ontology=ontology)
+    out = run_free_llm_turn(state, pack=pack, ontology=ontology)
+    if out.get("closing_prompt"):
+        out["closing_prompt_offered"] = True
+    return out
+
+
+def amie_llm_reply_node(state: ChatState) -> ChatState:
+    """Standalone Google-AMIE 3-step turn with zero KG/HPI/ontology factors."""
+    pack = pack_from_state(state)
+    ontology = _load_ontology_for_non_kg(pack, mode_label="amie_llm")
+    out = run_amie_llm_turn(state, pack=pack, ontology=ontology)
+    if out.get("closing_prompt"):
+        out["closing_prompt_offered"] = True
+    return out
 
 
 def policy_gate_node(state: ChatState) -> ChatState:

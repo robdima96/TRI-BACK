@@ -115,7 +115,6 @@ def _topic_for_row(
     if not isinstance(row, dict):
         return None
     active_pack = pack if pack is not None else get_domain_pack()
-    ont = ontology if ontology is not None else load_ontology_for_pack(active_pack)
 
     slots: list[str] = []
     for slot in row.get("slots_being_asked") or []:
@@ -134,15 +133,25 @@ def _topic_for_row(
     for item in row.get("asked_factors") or []:
         if isinstance(item, str) and item.strip() and item.strip() not in factor_names:
             factor_names.append(item.strip())
-    for fname in factor_names:
-        try:
-            spec = ont.get_factor_question_spec(fname)
-        except Exception:  # noqa: BLE001
+    if factor_names:
+        ont = ontology
+        if ont is None:
+            try:
+                ont = load_ontology_for_pack(active_pack)
+            except Exception as exc:  # noqa: BLE001
+                _log.info("rephrase ontology unavailable (%s); using raw factor names", exc)
+                ont = None
+        for fname in factor_names:
             spec = None
-        if spec is not None and spec.intent.strip():
-            parts.append(f"{fname} ({spec.intent.strip()})")
-        else:
-            parts.append(fname)
+            if ont is not None:
+                try:
+                    spec = ont.get_factor_question_spec(fname)
+                except Exception:  # noqa: BLE001
+                    spec = None
+            if spec is not None and spec.intent.strip():
+                parts.append(f"{fname} ({spec.intent.strip()})")
+            else:
+                parts.append(fname)
 
     if not parts:
         return None
@@ -222,9 +231,8 @@ def rephrase_session_message(
         return RephraseOutcome(status="not_found", questions_asked=questions_asked)
 
     pack = get_domain_pack(stored.get("triage_profile_id"))
-    ontology = load_ontology_for_pack(pack)
     target_row = _intake_row_for_message(stored, str(target.get("message_id") or mid))
-    topic = _topic_for_row(target_row, pack=pack, ontology=ontology)
+    topic = _topic_for_row(target_row, pack=pack)
     rewritten = rephrase_assistant_text(
         original,
         topic=topic,

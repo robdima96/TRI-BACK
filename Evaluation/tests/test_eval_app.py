@@ -10,6 +10,10 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+HERE = Path(__file__).resolve().parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
 from eval_config import config_from_mapping
 from eval_render import standalone_html, view_turns, write_arm_files
 from eval_runner import (
@@ -20,7 +24,17 @@ from eval_runner import (
 )
 from eval_metrics import score_dialogue
 
-HERE = Path(__file__).resolve().parents[1]
+_HAS_PATIENT_AGENT = (HERE / "patient_agent" / "lib" / "patient.py").is_file()
+_HAS_VALIDATED_CSV = (HERE / "osce_cards_validated_cases.csv").is_file()
+_HAS_CARDS_DIR = (HERE / "cards").is_dir() and any((HERE / "cards").glob("*.json"))
+_REQUIRES_PATIENT_AGENT = pytest.mark.skipif(
+    not _HAS_PATIENT_AGENT,
+    reason="requires local Evaluation/patient_agent tree",
+)
+_REQUIRES_VALIDATED_LIVE = pytest.mark.skipif(
+    not (_HAS_VALIDATED_CSV and _HAS_CARDS_DIR),
+    reason="requires local Evaluation/osce_cards_validated_cases.csv and Evaluation/cards/",
+)
 
 
 def _card(case_id: str = "c1", *, stub: bool = False) -> dict:
@@ -127,6 +141,7 @@ def test_preflight_rejects_empty_too_many_and_stub():
     preflight([_card()], cfg)
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_loop_continues_through_closing_prompt_and_stops_on_disposition():
     payloads = [
         {"response": "How long?", "question_mode": True},
@@ -146,6 +161,7 @@ def test_loop_continues_through_closing_prompt_and_stops_on_disposition():
     assert len(client.calls) == 3
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_loop_stops_on_escalation_and_fails_on_stall():
     escalated = SequenceClient(
         [
@@ -192,6 +208,7 @@ def test_loop_stops_on_escalation_and_fails_on_stall():
     assert failed["reached_disposition"] is False
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_bot_message_preserves_clamp_and_turn_interventions():
     interventions = [{"kind": "triage_floor_clamp", "from": "urgent_care", "to": "emergency_care"}]
     payload = {
@@ -455,14 +472,19 @@ def test_disposition_band_reads_the_main_recommendation(text, band):
 
 
 def test_disposition_mode_strict_and_triage_profile_threading():
-    assert config_from_mapping({"disposition_mode": "llm"}).disposition_mode == "llm"
+    assert DialogueConfig().disposition_mode == "amie_kg"
+    assert config_from_mapping({"disposition_mode": "amie_kg"}).disposition_mode == "amie_kg"
+    assert config_from_mapping({"disposition_mode": "llm"}).disposition_mode == "amie_kg"
+    assert config_from_mapping({"disposition_mode": "LLM"}).disposition_mode == "amie_kg"
     assert config_from_mapping({"disposition_mode": "bayesian"}).disposition_mode == "bayesian"
+    assert config_from_mapping({"disposition_mode": "amie_llm"}).disposition_mode == "amie_llm"
+    assert config_from_mapping({"disposition_mode": "AMIE_LLM"}).disposition_mode == "amie_llm"
     assert config_from_mapping({"disposition_mode": "free_llm"}).disposition_mode == "free_llm"
     assert config_from_mapping({"disposition_mode": "FREE_LLM"}).disposition_mode == "free_llm"
-    # Legacy aliases no longer map to bayesian; unknown values fall back to canonical 'llm'.
-    assert config_from_mapping({"disposition_mode": "bn"}).disposition_mode == "llm"
-    assert config_from_mapping({"disposition_mode": "probabilistic"}).disposition_mode == "llm"
-    assert config_from_mapping({"disposition_mode": "agentic"}).disposition_mode == "llm"
+    # Legacy aliases no longer map to bayesian; unknown values fall back to canonical 'amie_kg'.
+    assert config_from_mapping({"disposition_mode": "bn"}).disposition_mode == "amie_kg"
+    assert config_from_mapping({"disposition_mode": "probabilistic"}).disposition_mode == "amie_kg"
+    assert config_from_mapping({"disposition_mode": "agentic"}).disposition_mode == "amie_kg"
     cfg = config_from_mapping({"triage_profile_id": "knee"})
     assert cfg.triage_profile_id == "knee"
     assert DialogueConfig().triage_profile_id == "low_back"
@@ -627,14 +649,25 @@ def test_env_bot_url_wins_and_run_again_keeps_hidden_settings(tmp_path: Path, mo
     assert "Bot: https://bot.example.test" in new_page
     assert "Patient backend" in new_page
     assert "Bot disposition mode" in new_page
-    assert '<option value="llm"' in new_page
-    assert "LLM (AMIE-KG)" in new_page
-    assert '<option value="bayesian"' in new_page
+    assert "gemini-3.5-flash-lite" in new_page
+    assert '<option value="amie_kg"' in new_page
+    assert "AMIE-KG" in new_page
+    assert '<option value="amie_llm"' in new_page
+    assert "AMIE LLM (No KG)" in new_page
     assert '<option value="free_llm"' in new_page
-    assert "Free LLM (KG-free baseline)" in new_page
+    assert "Free LLM (Control)" in new_page
+    assert '<option value="bayesian"' in new_page
+    assert '<option value="llm"' not in new_page
     assert '<option value="agentic"' not in new_page
-    assert config_from_mapping({"disposition_mode": "agentic"}).disposition_mode == "llm"
-    assert config_from_mapping({"disposition_mode": "deterministic"}).disposition_mode == "llm"
+    chat_page = client.get("/chat").text
+    assert '<option value="amie_kg"' in chat_page
+    assert '<option value="amie_llm"' in chat_page
+    assert '<option value="free_llm"' in chat_page
+    assert '<option value="bayesian"' in chat_page
+    assert '<option value="llm"' not in chat_page
+    assert config_from_mapping({"disposition_mode": "llm"}).disposition_mode == "amie_kg"
+    assert config_from_mapping({"disposition_mode": "agentic"}).disposition_mode == "amie_kg"
+    assert config_from_mapping({"disposition_mode": "deterministic"}).disposition_mode == "amie_kg"
     created = client.post(
         "/runs/new",
         data={"cards": "cards", "backend": "echo", "seed": "7", "disposition_mode": "bayesian"},
@@ -703,6 +736,7 @@ def test_card_path_accepts_mac_and_windows_separators(tmp_path: Path, monkeypatc
     assert _resolve_card_path("cards\\card.json") == folder / "card.json"
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_bot_client_uses_httpx_and_treats_encoder_only_as_ready(monkeypatch):
     import sys
 
@@ -941,6 +975,7 @@ def test_arm2_cards_and_arm3_session_hydration(tmp_path: Path, monkeypatch):
     assert study_resp.headers.get("cache-control") == "no-cache"
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_fetch_provenance_meta_fallback_and_errors(monkeypatch):
     import sys
 
@@ -986,6 +1021,7 @@ def test_fetch_provenance_meta_fallback_and_errors(monkeypatch):
     assert client.fetch_provenance() is None
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_execute_run_snapshots_provenance_and_metrics_renders_it(tmp_path: Path, monkeypatch):
     from eval_runner import execute_run
 
@@ -1205,6 +1241,7 @@ def test_save_prompt_preserves_bot_provenance_and_ablation_toggles(tmp_path: Pat
     assert "ablation_toggles" not in cleared_manifest
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_canned_intro_matches_study_app_and_runs_before_first_patient_turn():
     import sys
 
@@ -1280,6 +1317,7 @@ def test_canned_intro_matches_study_app_and_runs_before_first_patient_turn():
     assert summary["total_bot_turns"] == 2
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_runs_new_persists_intro_message_and_default_prompt_allows_age_sex(
     tmp_path: Path, monkeypatch
 ):
@@ -1326,6 +1364,7 @@ def test_runs_new_persists_intro_message_and_default_prompt_allows_age_sex(
     assert cleared.intro_message == ""
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_run_patient_cli_uses_study_intro_by_default_and_supports_no_intro(tmp_path: Path):
     import sys
 
@@ -1546,6 +1585,7 @@ def _lab_client(tmp_path: Path, monkeypatch, root: Path) -> TestClient:
     return TestClient(app, follow_redirects=False)
 
 
+@_REQUIRES_VALIDATED_LIVE
 def test_live_validated_cards_match_current_csv():
     from gold_labels import assert_validated_gold_current
 
@@ -1554,6 +1594,7 @@ def test_live_validated_cards_match_current_csv():
     assert len(digest) == 64
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_freshness_check_accepts_matching_cards(tmp_path: Path):
     from gold_labels import assert_validated_gold_current
 
@@ -1563,6 +1604,7 @@ def test_freshness_check_accepts_matching_cards(tmp_path: Path):
     )
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_freshness_check_rejects_stale_sha_gold_missing_and_extra(tmp_path: Path):
     from gold_labels import StaleGoldError, assert_validated_gold_current
     from lib.cards import write_card
@@ -1597,6 +1639,7 @@ def test_freshness_check_rejects_stale_sha_gold_missing_and_extra(tmp_path: Path
         assert_validated_gold_current(csv_path=csv_path, cards_dir=cards_dir)
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_runs_new_snapshots_fresh_validated_cards_and_shows_sha(
     tmp_path: Path, monkeypatch
 ):
@@ -1624,6 +1667,7 @@ def test_runs_new_snapshots_fresh_validated_cards_and_shows_sha(
     assert "Gold CSV SHA-256" in page.text
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_runs_new_rejects_stale_validated_cards(tmp_path: Path, monkeypatch):
     root = tmp_path / "eval"
     root.mkdir()
@@ -1638,7 +1682,7 @@ def test_runs_new_rejects_stale_validated_cards(tmp_path: Path, monkeypatch):
         data={"cards": str(cards_dir / f"{card['case_id']}.json"), "backend": "echo"},
     )
     assert created.status_code == 400
-    assert "gen_osce_json" in created.text
+    assert "patient_agent/build_cards.py" in created.text
     assert not (tmp_path / "runs").exists() or not any((tmp_path / "runs").iterdir())
 
 
@@ -1657,6 +1701,7 @@ def test_custom_and_dummy_cards_skip_csv_gate(tmp_path: Path, monkeypatch):
     assert dummy_run.status_code == 303, dummy_run.text
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_snapshot_gold_survives_later_card_edit(tmp_path: Path, monkeypatch):
     root = tmp_path / "eval"
     root.mkdir()
@@ -1677,6 +1722,7 @@ def test_snapshot_gold_survives_later_card_edit(tmp_path: Path, monkeypatch):
     assert snapshot["Hidden"]["reference_disposition"] == "urgent care"
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_card_upload_rejects_stale_validated_gold(tmp_path: Path, monkeypatch):
     root = tmp_path / "eval"
     root.mkdir()
@@ -1701,7 +1747,1167 @@ def test_card_upload_rejects_stale_validated_gold(tmp_path: Path, monkeypatch):
         },
     )
     assert upload.status_code == 400
-    assert "gen_osce_json" in upload.text
+    assert "patient_agent/build_cards.py" in upload.text
+
+
+def test_metrics_page_and_exports_hydrate_bot_session_for_study_outcomes(
+    tmp_path: Path, monkeypatch
+):
+    import io
+
+    # 1. AMIE-KG run with 2 completed cases + bot_session.json on disk (tests hydration,
+    #    all 7 outcomes, decoding provenance, 95% CIs, reasoning tokens, and CSV/JSON exports).
+    run_kg = tmp_path / "runs" / "study_kg"
+    c1 = run_kg / "case_ces"
+    c2 = run_kg / "case_fx"
+    (c1 / "attempt_01").mkdir(parents=True)
+    (c2 / "attempt_01").mkdir(parents=True)
+    (run_kg / "card_paths.json").write_text("[]", encoding="utf-8")
+    (run_kg / "config.json").write_text(json.dumps(DialogueConfig().to_dict()), encoding="utf-8")
+    (run_kg / "prompt.txt").write_text("prompt", encoding="utf-8")
+    (run_kg / "status.json").write_text(
+        json.dumps({"state": "done", "done": 2, "total": 2, "message": ""}),
+        encoding="utf-8",
+    )
+    (run_kg / "cases.json").write_text(
+        json.dumps(
+            [
+                {"case_id": "case_ces", "pass": True, "attempt": 1, "session_id": "s_ces_disk"},
+                {"case_id": "case_fx", "pass": True, "attempt": 1, "session_id": "s_fx_disk"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Write bot_session.json under attempt_01 (not in global sessions dir) to prove disk hydration.
+    (c1 / "attempt_01" / "bot_session.json").write_text(
+        json.dumps(
+            {
+                "session_id": "s_ces_disk",
+                "factor_states": {"Saddle anaesthesia": "affirmed", "Bladder dysfunction": "denied"},
+                "extraction_history": [
+                    {
+                        "turn_index": 1,
+                        "rejected_factors": [
+                            {"factor": "Bogus red flag", "reason": "unknown_factor"}
+                        ],
+                    }
+                ],
+                "orchestrator_history": [
+                    {
+                        "turn_index": 1,
+                        "disposition_mode": "amie_kg",
+                        "agent_trace": {
+                            "mode": "amie_kg",
+                            "out_of_ontology_events": [
+                                {"stage": "step2_target_factor", "name": "Fake factor", "attempt": 1}
+                            ],
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (c1 / "raw_turns.json").write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "chatbot",
+                        "kind": "disposition",
+                        "text": "Please go to the emergency department right now.",
+                        "raw": {
+                            "primary_condition": "CES",
+                            "triage_level": "emergency_care",
+                            "generator_backend": "openai_compat",
+                            "generator_model": "medgemma-2",
+                            "disposition_mode": "amie_kg",
+                            "graph_version": "red_flags_edges_v6_2026.12.25",
+                            "effective_temperature": 0.1,
+                            "temperature_sent": True,
+                            "thinking_config": "disabled",
+                            "effective_schema_mode": "json_schema",
+                            "generator_seed": 7,
+                            "usage": {
+                                "prompt_tokens": 900,
+                                "output_tokens": 100,
+                                "total_tokens": 1000,
+                                "reasoning_tokens": 25,
+                                "calls": 3,
+                                "prompt_chars": 3600,
+                                "output_chars": 400,
+                            },
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (c1 / "metrics.json").write_text(
+        json.dumps(
+            {
+                "suite": {
+                    "case_id": "case_ces",
+                    "reached_disposition": True,
+                    "gold_condition": "CES",
+                    "predicted_condition": "CES",
+                    "gold_disposition": "emergency care",
+                    "predicted_disposition": "emergency_care",
+                    "questions_asked": 2,
+                    "duration_sec": 10.0,
+                    "tokens": {"bot": 1000, "patient": 100, "total": 1100},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (c2 / "attempt_01" / "bot_session.json").write_text(
+        json.dumps(
+            {
+                "session_id": "s_fx_disk",
+                "factor_states": {},
+                "extraction_history": [],
+                "orchestrator_history": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (c2 / "raw_turns.json").write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "chatbot",
+                        "kind": "disposition",
+                        "text": "Routine care is fine.",
+                        "raw": {
+                            "primary_condition": "None",
+                            "triage_level": "routine_care",
+                            "generator_backend": "openai_compat",
+                            "generator_model": "medgemma-2",
+                            "disposition_mode": "amie_kg",
+                            "graph_version": "red_flags_edges_v6_2026.12.25",
+                            "effective_temperature": 0.1,
+                            "temperature_sent": True,
+                            "thinking_config": "disabled",
+                            "effective_schema_mode": "json_schema",
+                            "generator_seed": 7,
+                            "usage": {
+                                "prompt_tokens": 1500,
+                                "output_tokens": 300,
+                                "total_tokens": 1800,
+                                "reasoning_tokens": 55,
+                                "calls": 5,
+                                "prompt_chars": 6000,
+                                "output_chars": 1200,
+                            },
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (c2 / "metrics.json").write_text(
+        json.dumps(
+            {
+                "suite": {
+                    "case_id": "case_fx",
+                    "reached_disposition": True,
+                    "gold_condition": "Fracture",
+                    "predicted_condition": "None",
+                    "gold_disposition": "urgent care",
+                    "predicted_disposition": "routine_care",
+                    "questions_asked": 4,
+                    "duration_sec": 20.0,
+                    "tokens": {"bot": 1800, "patient": 200, "total": 2000},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. amie_llm run: factor-level hallucination N/A and ignored evidence N/A.
+    run_amie = tmp_path / "runs" / "study_amie_llm"
+    ca = run_amie / "case_a"
+    ca.mkdir(parents=True)
+    (run_amie / "card_paths.json").write_text("[]", encoding="utf-8")
+    (run_amie / "config.json").write_text(
+        json.dumps(DialogueConfig(disposition_mode="amie_llm").to_dict()),
+        encoding="utf-8",
+    )
+    (run_amie / "prompt.txt").write_text("prompt", encoding="utf-8")
+    (run_amie / "status.json").write_text(
+        json.dumps({"state": "done", "done": 1, "total": 1, "message": ""}),
+        encoding="utf-8",
+    )
+    (run_amie / "cases.json").write_text(
+        json.dumps([{"case_id": "case_a", "pass": True, "attempt": 1, "session_id": "s_amie"}]),
+        encoding="utf-8",
+    )
+    (ca / "bot_session.json").write_text(
+        json.dumps(
+            {
+                "session_id": "s_amie",
+                "factor_states": {},
+                "orchestrator_history": [
+                    {
+                        "turn_index": 1,
+                        "disposition_mode": "amie_llm",
+                        "agent_trace": {"mode": "amie_llm", "out_of_ontology_events": []},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ca / "raw_turns.json").write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "chatbot",
+                        "kind": "disposition",
+                        "text": "Urgent care recommended.",
+                        "raw": {
+                            "primary_condition": "Fracture",
+                            "triage_level": "urgent_care",
+                            "disposition_mode": "amie_llm",
+                            "question_reason": "amie_llm:advise",
+                            "thinking_config": "disabled",
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ca / "metrics.json").write_text(
+        json.dumps(
+            {
+                "suite": {
+                    "case_id": "case_a",
+                    "reached_disposition": True,
+                    "gold_condition": "Fracture",
+                    "predicted_condition": "Fracture",
+                    "gold_disposition": "urgent care",
+                    "predicted_disposition": "urgent_care",
+                    "stop_reason": "amie_llm:advise",
+                    "questions_asked": 1,
+                    "duration_sec": 6.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("app.RUNS", tmp_path / "runs")
+    monkeypatch.setattr("app.OUTPUTS", tmp_path / "outputs")
+    from app import app
+
+    client = TestClient(app)
+
+    # Check HTML rendering for AMIE-KG run.
+    html_kg = client.get("/runs/study_kg/metrics").text
+    assert 'id="decoding-provenance"' in html_kg
+    assert "medgemma-2" in html_kg
+    assert "Temp:" in html_kg and "0.1" in html_kg
+    assert "disabled" in html_kg
+    assert "json_schema" in html_kg
+    assert "Seed:" in html_kg
+    assert "Completion rate" in html_kg
+    assert "Under-triage rate" in html_kg
+    assert "Hallucination rate" in html_kg
+    assert "Ignored evidence" in html_kg
+    assert "95% CI" in html_kg
+    assert "tokenizer-dependent" in html_kg
+    assert "Reasoning 40" in html_kg
+    assert 'id="suite-efficiency"' in html_kg
+    assert "Bot LLM calls (mean)" in html_kg
+    assert "Bot prompt chars (mean)" in html_kg
+    assert "Bot output chars (mean)" in html_kg
+
+    # Check export.json for AMIE-KG run.
+    exp_json = client.get("/runs/study_kg/export.json").json()
+    suite_kg = exp_json["suite"]
+    assert suite_kg["completion_rate"] == 1.0
+    assert suite_kg["disposition"]["under_triage"] == 1
+    assert suite_kg["disposition"]["under_triage_rate"] == 0.5
+    assert suite_kg["hallucination"]["n_evaluated"] == 2
+    assert suite_kg["hallucination"]["n_hallucinated"] == 1
+    assert suite_kg["hallucination"]["rate"] == 0.5
+    assert suite_kg["hallucination"]["total_events"] == 2
+    assert suite_kg["hallucination"]["factor_level_applicable"] is True
+    assert suite_kg["ignored_evidence"]["applicable"] is True
+    assert suite_kg["ignored_evidence"]["all_conditions"]["n"] == 2
+    assert suite_kg["ignored_evidence"]["all_conditions"]["closed_none_count"] == 1
+    assert suite_kg["ignored_evidence"]["time_critical"]["n"] == 1
+    assert suite_kg["run_metadata"]["effective_temperature"] == 0.1
+    assert suite_kg["run_metadata"]["thinking_config"] == "disabled"
+    assert suite_kg["run_metadata"]["effective_schema_mode"] == "json_schema"
+    assert suite_kg["run_metadata"]["generator_seed"] == 7
+    assert suite_kg["efficiency"]["bot_llm_calls"]["mean"] == 4.0
+    assert suite_kg["efficiency"]["bot_prompt_chars"]["mean"] == 4800.0
+    assert suite_kg["efficiency"]["bot_output_chars"]["mean"] == 800.0
+    assert suite_kg["tokens"]["bot_reasoning_dist"]["mean"] == 40.0
+
+    # Check export.csv columns for AMIE-KG run.
+    csv_resp = client.get("/runs/study_kg/export.csv")
+    assert csv_resp.status_code == 200
+    rows = {r["case_id"]: r for r in csv.DictReader(io.StringIO(csv_resp.text))}
+    assert rows["case_ces"]["hallucinated_any"] == "True"
+    assert rows["case_ces"]["hallucinated_count"] == "2"
+    assert rows["case_ces"]["ignored_evidence_closed_none"] == "False"
+    assert float(rows["case_ces"]["ignored_evidence_share"]) < 1.0
+    assert rows["case_ces"]["bot_llm_calls"] == "3"
+    assert rows["case_ces"]["bot_prompt_chars"] == "3600"
+    assert rows["case_ces"]["bot_output_chars"] == "400"
+    assert rows["case_ces"]["bot_reasoning_tokens"] == "25"
+    assert rows["case_ces"]["bot_visible_words"] == "8"
+    assert rows["case_ces"]["effective_temperature"] == "0.1"
+    assert rows["case_ces"]["thinking_config"] == "disabled"
+    assert rows["case_ces"]["effective_schema_mode"] == "json_schema"
+    assert rows["case_ces"]["generator_seed"] == "7"
+    assert rows["case_fx"]["hallucinated_any"] == "False"
+    assert rows["case_fx"]["ignored_evidence_share"] == "1.0"
+    assert rows["case_fx"]["ignored_evidence_closed_none"] == "True"
+
+    # Check HTML + CSV + JSON for amie_llm run (N/A handling + stop_reason badge).
+    html_amie = client.get("/runs/study_amie_llm/metrics").text
+    assert "factor-level N/A" in html_amie
+    assert "KG ontology factor grounding not applicable" in html_amie
+    assert "AMIE LLM advise" in html_amie
+    exp_amie = client.get("/runs/study_amie_llm/export.json").json()
+    assert exp_amie["suite"]["hallucination"]["factor_level_applicable"] is False
+    assert exp_amie["suite"]["ignored_evidence"]["applicable"] is False
+    rows_amie = list(csv.DictReader(io.StringIO(client.get("/runs/study_amie_llm/export.csv").text)))
+    assert rows_amie[0]["ignored_evidence_share"] == ""
+    assert rows_amie[0]["ignored_evidence_closed_none"] == ""
+
+
+def test_mode_badges_and_filters_across_all_session_lab_views(tmp_path: Path, monkeypatch):
+    import session_index
+
+    assert session_index.mode_key("llm") == "amie_kg"
+    assert session_index.mode_key("AMIE_KG") == "amie_kg"
+    assert session_index.mode_key("amie_llm") == "amie_llm"
+    assert session_index.mode_key("free_llm") == "free_llm"
+    assert session_index.mode_key("bayesian") == "bayesian"
+    assert session_index.mode_label("llm") == "AMIE-KG"
+    assert session_index.mode_label("amie_kg") == "AMIE-KG"
+    assert session_index.mode_label("amie_llm") == "AMIE LLM"
+    assert session_index.mode_label("free_llm") == "Free LLM"
+    assert session_index.mode_label("bayesian") == "Bayesian"
+
+    # Broadened fallback chain in extract_session_metadata.
+    assert session_index.extract_session_metadata(
+        {"agent_trace": {"mode": "amie_llm"}}
+    )["disposition_mode_key"] == "amie_llm"
+    assert session_index.extract_session_metadata(
+        {"orchestrator_history": [{"turn_index": 1, "disposition_mode": "free_llm"}]}
+    )["disposition_mode_key"] == "free_llm"
+    assert session_index.extract_session_metadata(
+        {"disposition_history": [{"turn_index": 1, "agent_trace": {"disposition_mode": "amie_llm"}}]}
+    )["disposition_mode_key"] == "amie_llm"
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "pa_s_kg.json").write_text(
+        json.dumps(
+            {
+                "session_id": "pa_s_kg",
+                "messages": [{"role": "user", "content": "Back pain."}],
+                "orchestrator": {"disposition_mode": "llm"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sessions / "pa_s_amie.json").write_text(
+        json.dumps(
+            {
+                "session_id": "pa_s_amie",
+                "messages": [{"role": "user", "content": "Back pain."}],
+                "agent_trace": {"mode": "amie_llm"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sessions / "lab_s_free.json").write_text(
+        json.dumps(
+            {
+                "session_id": "lab_s_free",
+                "messages": [{"role": "user", "content": "Back pain."}],
+                "orchestrator_history": [{"turn_index": 1, "disposition_mode": "free_llm"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(session_index, "DEFAULT_SESSIONS_DIR", sessions)
+
+    # Create two runs: amie_llm (with server default provenance = amie_kg) and free_llm.
+    runs_dir = tmp_path / "runs"
+    for run_id, mode, floor_diff in (
+        ("r_amie", "amie_llm", True),
+        ("r_free", "free_llm", False),
+    ):
+        rdir = runs_dir / run_id
+        cdir = rdir / "case_1"
+        cdir.mkdir(parents=True)
+        (rdir / "card_paths.json").write_text("[]", encoding="utf-8")
+        (rdir / "config.json").write_text(
+            json.dumps(DialogueConfig(disposition_mode=mode).to_dict()),
+            encoding="utf-8",
+        )
+        (rdir / "prompt.txt").write_text("prompt", encoding="utf-8")
+        (rdir / "status.json").write_text(
+            json.dumps({"state": "done", "done": 1, "total": 1, "message": ""}),
+            encoding="utf-8",
+        )
+        (rdir / "run_manifest.json").write_text(
+            json.dumps(
+                {
+                    "disposition_mode": mode,
+                    "bot_provenance": {
+                        "app_version": "0.1.5",
+                        "generator_backend": "vertex",
+                        "generator_model": "gemini-3.5-flash-lite",
+                        "config_toggles": {"disposition_mode": "amie_kg", "closing_prompt": True},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (rdir / "cases.json").write_text(
+            json.dumps([{"case_id": "case_1", "pass": True, "attempt": 1, "session_id": "pa_s_amie"}]),
+            encoding="utf-8",
+        )
+        (cdir / "selected.json").write_text(
+            json.dumps({"attempt": 1, "pass": True, "session_id": "pa_s_amie"}),
+            encoding="utf-8",
+        )
+        (cdir / "raw_turns.json").write_text(
+            json.dumps(
+                {
+                    "messages": [
+                        {"role": "patient", "text": "Back pain."},
+                        {
+                            "role": "chatbot",
+                            "kind": "disposition",
+                            "text": "Go to emergency care.",
+                            "raw": {
+                                "disposition_turn": True,
+                                "disposition_mode": mode,
+                                "primary_condition": "AAA",
+                                "triage_level": "emergency_care",
+                                "graph_minimum_triage_level": "emergency_care",
+                                "agent_triage_level": "urgent_care" if floor_diff else "emergency_care",
+                                "agent_below_floor_clamped": floor_diff,
+                            },
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (cdir / "metrics.json").write_text(
+            json.dumps(
+                {
+                    "suite": {
+                        "case_id": "case_1",
+                        "reached_disposition": True,
+                        "disposition_mode": mode,
+                        "gold_condition": "AAA",
+                        "predicted_condition": "AAA",
+                        "gold_disposition": "emergency care",
+                        "predicted_disposition": "emergency_care",
+                        "graph_disposition": "emergency_care",
+                        "agent_disposition": "urgent_care" if floor_diff else "emergency_care",
+                        "agent_below_floor_clamped": floor_diff,
+                        "questions_asked": 2,
+                        "duration_sec": 8.0,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr("app.RUNS", runs_dir)
+    monkeypatch.setattr("app.OUTPUTS", tmp_path / "outputs")
+    from app import app
+
+    client = TestClient(app)
+
+    # 1. Sessions tab (/): mode tags + composable mode filters
+    idx_html = client.get("/").text
+    assert 'data-mode-filter="amie_kg"' in idx_html
+    assert 'data-mode-filter="amie_llm"' in idx_html
+    assert 'data-mode-filter="free_llm"' in idx_html
+    assert 'data-mode="amie_kg"' in idx_html
+    assert 'data-mode="amie_llm"' in idx_html
+    assert 'data-mode="free_llm"' in idx_html
+    assert "mode-amie_kg" in idx_html and "AMIE-KG" in idx_html
+    assert "mode-amie_llm" in idx_html and "AMIE LLM" in idx_html
+    assert "mode-free_llm" in idx_html and "Free LLM" in idx_html
+
+    # 2. Runs tab (/runs): normalized mode badges + filter bar
+    runs_html = client.get("/runs").text
+    assert 'data-run-mode-filter="amie_llm"' in runs_html
+    assert 'data-run-mode-filter="free_llm"' in runs_html
+    assert 'id="runs-search"' in runs_html
+    assert 'data-mode="amie_llm"' in runs_html
+    assert 'data-mode="free_llm"' in runs_html
+    assert "AMIE LLM" in runs_html
+    assert "Free LLM" in runs_html
+
+    # 3. Metrics page (/runs/r_amie/metrics): topbar badge, run mode wins over server default, Condition floor
+    metrics_html = client.get("/runs/r_amie/metrics").text
+    assert "mode-badge mode-amie_llm" in metrics_html
+    assert "Disposition mode: <strong>AMIE LLM</strong>" in metrics_html
+    assert "run disposition_mode: AMIE LLM (server default: AMIE-KG)" in metrics_html
+    assert "Condition floor: Emergency care" in metrics_html
+    assert "KG floor: Emergency care" not in metrics_html
+
+    # 4. Arm page (/runs/r_amie/case_1/arm/1): topbar + sidebar badge + Condition floor
+    arm_html = client.get("/runs/r_amie/case_1/arm/1").text
+    assert "mode-badge mode-amie_llm" in arm_html
+    assert "mode-tag mode-amie_llm" in arm_html
+    assert "Condition floor:" in arm_html
+    assert "KG floor:" not in arm_html
+
+    # 5. Chat page (/chat?session_id=lab_s_free): active session mode badge
+    chat_html = client.get("/chat?session_id=lab_s_free").text
+    assert "mode-badge mode-free_llm" in chat_html
+    assert "Free LLM" in chat_html
+
+
+def test_compact_turn_for_popup_extracts_amie_llm_and_free_llm_reasoning():
+    from session_index import compact_turn_for_popup
+
+    # 1. AMIE LLM 3-step CoT turn (analyze + decide + critique + wording_check + pending_disposition)
+    amie_popup = compact_turn_for_popup(
+        {
+            "turn_index": 2,
+            "orchestrator": {
+                "disposition_mode": "amie_llm",
+                "consultation_phase": "intake",
+                "question_mode": False,
+                "question_reason": "closing_symptom_prompt",
+                "questions_asked": 2,
+                "closing_prompt": True,
+                "pending_disposition": {
+                    "concluded_condition": "AAA",
+                    "triage_level": "emergency_care",
+                    "graph_minimum_triage_level": "emergency_care",
+                    "agent_triage_level": "urgent_care",
+                    "agent_below_floor_clamped": True,
+                    "thought": "Provisional decision thought for AAA.",
+                },
+                "wording_check": {
+                    "status": "repaired",
+                    "passed": True,
+                    "repair_attempts": 1,
+                    "initial_failures": ["missing_right_away"],
+                    "final_failures": [],
+                },
+                "agent_trace": {
+                    "mode": "amie_llm",
+                    "status": "ok",
+                    "stop_reason": "closing_prompt",
+                    "steps_taken": 3,
+                    "notes": ["closing_prompt:offered"],
+                    "out_of_ontology_events": [
+                        {"stage": "amie_llm_concluded_condition", "name": "Lumbar sprain", "attempt": 1}
+                    ],
+                    "steps": [
+                        {
+                            "step": 1,
+                            "status": "analyze",
+                            "thought": "Fallback thought",
+                            "action": {
+                                "name": "analyze",
+                                "arguments": {
+                                    "differential_diagnosis": ["AAA", "Radiculopathy"],
+                                    "missing_information": ["Smoking history"],
+                                },
+                            },
+                            "raw": json.dumps(
+                                {
+                                    "clinical_summary": "69M with severe 8/10 flank-radiating back pain.",
+                                    "differential_diagnosis": ["AAA", "Radiculopathy"],
+                                    "missing_information": ["Smoking history"],
+                                }
+                            ),
+                        },
+                        {
+                            "step": 2,
+                            "status": "decide",
+                            "thought": "High concern for AAA given age and flank radiation.",
+                            "action": {
+                                "name": "advise",
+                                "arguments": {
+                                    "concluded_condition": "AAA",
+                                    "triage_level": "emergency_care",
+                                },
+                            },
+                            "raw": json.dumps(
+                                {
+                                    "thought": "High concern for AAA given age and flank radiation.",
+                                    "decision": "advise",
+                                    "concluded_condition": "AAA",
+                                    "triage_level": "urgent_care",
+                                }
+                            ),
+                        },
+                        {
+                            "step": 3,
+                            "status": "critique",
+                            "thought": "Draft is clear, empathetic, and includes urgent wording.",
+                            "action": {"name": "critique_and_refine", "arguments": {"decision": "advise"}},
+                            "raw": json.dumps({"critique": "Draft is clear, empathetic, and includes urgent wording."}),
+                        },
+                    ],
+                },
+            },
+        }
+    )
+    r = amie_popup["reasoning"]
+    assert r["mode"] == "amie_llm"
+    assert r["mode_label"] == "AMIE LLM"
+    assert r["clinical_summary"] == "69M with severe 8/10 flank-radiating back pain."
+    assert r["differential_diagnosis"] == ["AAA", "Radiculopathy"]
+    assert r["missing_information"] == ["Smoking history"]
+    assert r["decide_thought"] == "High concern for AAA given age and flank radiation."
+    assert r["critique_thought"] == "Draft is clear, empathetic, and includes urgent wording."
+    assert r["action"] == "advise"
+    assert r["concluded_condition"] == "AAA"
+    assert r["triage_level"] == "emergency_care"
+    assert r["agent_triage_level"] == "urgent_care"
+    assert r["steps_taken"] == 3
+    assert r["wording_check"]["repair_attempts"] == 1
+    assert r["wording_check"]["initial_failures"] == ["missing_right_away"]
+    assert r["pending_disposition"]["concluded_condition"] == "AAA"
+    assert r["notes"] == ["closing_prompt:offered"]
+    assert len(r["out_of_ontology_events"]) == 1
+
+    # 2. Remote fallback to raw_payload.reasoning_steps when bot_session is absent
+    remote_amie = compact_turn_for_popup(
+        {"turn_index": 3},
+        raw_turn={
+            "role": "chatbot",
+            "kind": "disposition",
+            "raw": {
+                "disposition_mode": "amie_llm",
+                "disposition_turn": True,
+                "primary_condition": "AAA",
+                "triage_level": "emergency_care",
+                "reasoning_steps": [
+                    {"title": "Decision", "summary": "Remote decision summary."},
+                    {"title": "Self-critique", "summary": "Remote critique summary."},
+                ],
+            },
+        },
+    )
+    assert remote_amie["reasoning"]["mode"] == "amie_llm"
+    assert remote_amie["reasoning"]["decide_thought"] == "Remote decision summary."
+    assert remote_amie["reasoning"]["critique_thought"] == "Remote critique summary."
+    assert remote_amie["decide_thought"] == "Remote decision summary."
+
+    # 3. Free LLM CoT turn trace (status="decide" + thought + wording + pending disposition)
+    free_cot_popup = compact_turn_for_popup(
+        {
+            "turn_index": 3,
+            "orchestrator": {
+                "disposition_mode": "free_llm",
+                "question_mode": False,
+                "question_reason": "closing_symptom_prompt",
+                "closing_prompt": True,
+                "decide_thought": "Age 69 with severe flank-radiating back pain raises concern for AAA.",
+                "pending_disposition": {
+                    "concluded_condition": "AAA",
+                    "triage_level": "emergency_care",
+                    "graph_minimum_triage_level": "emergency_care",
+                    "agent_triage_level": "emergency_care",
+                    "thought": "Age 69 with severe flank-radiating back pain raises concern for AAA.",
+                },
+                "wording_check": {"status": "ok", "passed": True, "repair_attempts": 0},
+                "agent_trace": {
+                    "mode": "free_llm",
+                    "status": "ok",
+                    "stop_reason": "closing_prompt",
+                    "steps_taken": 1,
+                    "notes": ["closing_prompt:offered"],
+                    "concluded_condition": "AAA",
+                    "graph_minimum_triage_level": "emergency_care",
+                    "agent_triage_level": "emergency_care",
+                    "final_triage_level": "emergency_care",
+                    "agent_triage_reason": "Age 69 with severe flank-radiating back pain raises concern for AAA.",
+                    "decide_thought": "Age 69 with severe flank-radiating back pain raises concern for AAA.",
+                    "steps": [
+                        {
+                            "step": 1,
+                            "status": "decide",
+                            "thought": "Age 69 with severe flank-radiating back pain raises concern for AAA.",
+                            "action": {
+                                "name": "advise",
+                                "arguments": {
+                                    "concluded_condition": "AAA",
+                                    "triage_level": "emergency_care",
+                                },
+                            },
+                            "raw": json.dumps(
+                                {
+                                    "thought": "Age 69 with severe flank-radiating back pain raises concern for AAA.",
+                                    "decision": "advise",
+                                    "patient_response": "Go to the ED.",
+                                    "concluded_condition": "AAA",
+                                    "triage_level": "emergency_care",
+                                }
+                            ),
+                        }
+                    ],
+                },
+            },
+        }
+    )
+    fr_cot = free_cot_popup["reasoning"]
+    assert fr_cot["mode"] == "free_llm"
+    assert fr_cot["action"] == "advise"
+    assert fr_cot["concluded_condition"] == "AAA"
+    assert fr_cot["triage_level"] == "emergency_care"
+    assert fr_cot["steps_taken"] == 1
+    assert fr_cot["wording_check"]["passed"] is True
+    assert fr_cot["pending_disposition"]["concluded_condition"] == "AAA"
+    assert fr_cot["notes"] == ["closing_prompt:offered"]
+    assert (
+        fr_cot["decide_thought"]
+        == "Age 69 with severe flank-radiating back pain raises concern for AAA."
+    )
+    assert (
+        free_cot_popup["decide_thought"]
+        == "Age 69 with severe flank-radiating back pain raises concern for AAA."
+    )
+    assert fr_cot["steps"] == [
+        {
+            "step": 1,
+            "status": "decide",
+            "action": "advise",
+            "concluded_condition": "AAA",
+            "triage_level": "emergency_care",
+            "thought": "Age 69 with severe flank-radiating back pain raises concern for AAA.",
+        }
+    ]
+
+    # 3b. Remote Free LLM fallback via raw_payload.reasoning_steps when bot_session is absent
+    remote_free = compact_turn_for_popup(
+        {"turn_index": 1},
+        raw_turn={
+            "role": "chatbot",
+            "kind": "question",
+            "raw": {
+                "disposition_mode": "free_llm",
+                "question_mode": True,
+                "question_reason": "free_llm:ask",
+                "reasoning_steps": [
+                    {
+                        "title": "Decision",
+                        "summary": "Need to screen for neurological red flags before advising.",
+                    }
+                ],
+            },
+        },
+    )
+    assert remote_free["reasoning"]["mode"] == "free_llm"
+    assert (
+        remote_free["reasoning"]["decide_thought"]
+        == "Need to screen for neurological red flags before advising."
+    )
+    assert (
+        remote_free["decide_thought"]
+        == "Need to screen for neurological red flags before advising."
+    )
+
+    # 3c. Legacy pre-CoT Free LLM turn trace (status="ok", thought=None) still works cleanly
+    free_legacy_popup = compact_turn_for_popup(
+        {
+            "turn_index": 3,
+            "orchestrator": {
+                "disposition_mode": "free_llm",
+                "question_mode": False,
+                "question_reason": "closing_symptom_prompt",
+                "closing_prompt": True,
+                "pending_disposition": {
+                    "concluded_condition": "AAA",
+                    "triage_level": "emergency_care",
+                    "graph_minimum_triage_level": "emergency_care",
+                    "agent_triage_level": "emergency_care",
+                },
+                "wording_check": {"status": "ok", "passed": True, "repair_attempts": 0},
+                "agent_trace": {
+                    "mode": "free_llm",
+                    "status": "ok",
+                    "stop_reason": "closing_prompt",
+                    "steps_taken": 1,
+                    "notes": ["closing_prompt:offered"],
+                    "concluded_condition": "AAA",
+                    "graph_minimum_triage_level": "emergency_care",
+                    "agent_triage_level": "emergency_care",
+                    "final_triage_level": "emergency_care",
+                    "steps": [
+                        {
+                            "step": 1,
+                            "status": "ok",
+                            "thought": None,
+                            "action": {
+                                "name": "advise",
+                                "arguments": {
+                                    "concluded_condition": "AAA",
+                                    "triage_level": "emergency_care",
+                                },
+                            },
+                            "raw": json.dumps(
+                                {
+                                    "decision": "advise",
+                                    "patient_response": "Go to the ED.",
+                                    "concluded_condition": "AAA",
+                                    "triage_level": "emergency_care",
+                                }
+                            ),
+                        }
+                    ],
+                },
+            },
+        }
+    )
+    fr_legacy = free_legacy_popup["reasoning"]
+    assert fr_legacy["mode"] == "free_llm"
+    assert fr_legacy["steps"] == [
+        {
+            "step": 1,
+            "status": "ok",
+            "action": "advise",
+            "concluded_condition": "AAA",
+            "triage_level": "emergency_care",
+        }
+    ]
+    assert "decide_thought" not in free_legacy_popup
+
+    # 4. session.js wires mode-aware rendering and per-turn LLM calls fallback
+    js = (HERE / "static" / "session.js").read_text(encoding="utf-8")
+    assert "amieLlmAnalysisHtml" in js
+    assert "freeLlmAnalysisHtml" in js
+    assert "Clinical reasoning (CoT)" in js
+    assert "No CoT thought logged for this turn" in js
+    assert "Condition floor" in js
+    assert "Per-turn LLM calls" in js
+
+
+def test_compact_turn_for_popup_extracts_amie_kg_step3_critique_and_session_js_renders():
+    from session_index import compact_turn_for_popup
+
+    # 1. Enriched trace critique_thought on amie_kg turn
+    enriched_popup = compact_turn_for_popup(
+        {
+            "turn_index": 2,
+            "extraction": {
+                "source": "amie_kg_analyzer",
+                "thought": "Patient reports worsening night pain.",
+                "accepted_factors": [{"factor": "Night pain", "state": "affirmed"}],
+            },
+            "orchestrator": {
+                "disposition_mode": "amie_kg",
+                "question_mode": True,
+                "decide_thought": "Screen malignancy red flags next.",
+                "critique_thought": "Direct orchestrator critique thought.",
+                "agent_trace": {
+                    "mode": "amie_kg",
+                    "critique_thought": "Trace critique fallback.",
+                    "steps": [],
+                },
+            },
+        }
+    )
+    assert enriched_popup["critique_thought"] == "Direct orchestrator critique thought."
+    assert enriched_popup["reasoning"]["mode"] == "amie_kg"
+    assert enriched_popup["reasoning"]["critique_thought"] == "Trace critique fallback."
+
+    # 2. Raw Step 3 status="critique" with thought field on amie_kg turn
+    from_step_thought = compact_turn_for_popup(
+        {
+            "turn_index": 3,
+            "orchestrator": {
+                "disposition_mode": "amie_kg",
+                "question_mode": False,
+                "agent_trace": {
+                    "mode": "amie_kg",
+                    "steps": [
+                        {"step": 1, "status": "analyze", "thought": "Step 1 grounding."},
+                        {"step": 2, "status": "decide", "thought": "Recommend emergency care for CES."},
+                        {
+                            "step": 3,
+                            "status": "critique",
+                            "thought": "Clear emergency department wording with red-flag explanation.",
+                            "action": {
+                                "name": "critique_and_refine",
+                                "arguments": {"decision": "advise"},
+                            },
+                            "raw": json.dumps(
+                                {
+                                    "critique": "Clear emergency department wording with red-flag explanation.",
+                                    "patient_response": "Please go to the emergency department right away.",
+                                }
+                            ),
+                        },
+                    ],
+                },
+            },
+        }
+    )
+    assert (
+        from_step_thought["critique_thought"]
+        == "Clear emergency department wording with red-flag explanation."
+    )
+    assert (
+        from_step_thought["reasoning"]["critique_thought"]
+        == "Clear emergency department wording with red-flag explanation."
+    )
+    assert from_step_thought["decide_thought"] == "Recommend emergency care for CES."
+
+    # 3. Raw Step 3 status="critique" fallback to JSON raw.critique when thought is empty
+    from_step_raw_json = compact_turn_for_popup(
+        {
+            "turn_index": 4,
+            "orchestrator": {
+                "disposition_mode": "amie_kg",
+                "question_mode": True,
+                "agent_trace": {
+                    "mode": "amie_kg",
+                    "steps": [
+                        {
+                            "step": 3,
+                            "status": "critique",
+                            "thought": None,
+                            "raw": json.dumps({"critique": "Trimmed repetitive lead-in phrase."}),
+                        }
+                    ],
+                },
+            },
+        }
+    )
+    assert from_step_raw_json["critique_thought"] == "Trimmed repetitive lead-in phrase."
+    assert (
+        from_step_raw_json["reasoning"]["critique_thought"]
+        == "Trimmed repetitive lead-in phrase."
+    )
+
+    # 4. Remote amie_kg turn fallback (raw_turn.raw without local bot_session.json)
+    remote_kg = compact_turn_for_popup(
+        {"turn_index": 5},
+        raw_turn={
+            "role": "chatbot",
+            "kind": "disposition",
+            "raw": {
+                "disposition_mode": "amie_kg",
+                "disposition_turn": True,
+                "agent_trace": {
+                    "mode": "amie_kg",
+                    "critique_thought": "Remote Cloud Run Step 3 self-critique.",
+                },
+            },
+        },
+    )
+    assert remote_kg["critique_thought"] == "Remote Cloud Run Step 3 self-critique."
+    assert remote_kg["reasoning"]["critique_thought"] == "Remote Cloud Run Step 3 self-critique."
+
+    # 5. session.js renders Step 3 — Self-critique for amie_kg right after decision thought and before tokens
+    js = (HERE / "static" / "session.js").read_text(encoding="utf-8")
+    assert "function critiqueThoughtHtml(turn)" in js
+    assert "Step 3 — Self-critique" in js
+    block = js.split("function analyzerHtml(extraction, turn)", 1)[1].split("function orchestratorHtml", 1)[0]
+    pos_reasoning = block.index("Analyzer reasoning:")
+    pos_decision = block.index("${decisionHtml}")
+    pos_critique = block.index("${critiqueHtml}")
+    pos_tokens = block.index("${usageHtml}")
+    assert pos_reasoning < pos_decision < pos_critique < pos_tokens
+
+
+def test_session_html_escapes_lt_in_chart_json(monkeypatch):
+    import app as app_mod
+
+    xss = "</script><script>alert(1)</script>"
+    session_data = {
+        "session_id": "s_xss_chart",
+        "_file_key": "sess_xss_chart",
+        "transcript": [],
+    }
+    monkeypatch.setattr(
+        app_mod,
+        "load_session_by_key",
+        lambda key: session_data if key == "sess_xss_chart" else None,
+    )
+    monkeypatch.setattr(
+        app_mod,
+        "session_telemetry_payload",
+        lambda _data: {
+            "labels": [xss],
+            "latency_sec": [0.1],
+            "latency_source": "turn_timestamps",
+            "analyzer_tokens": [10],
+            "has_turn_tokens": True,
+            "has_turn_calls": False,
+            "has_factor_series": False,
+            "summary": {"total_user_words": 3, "has_feedback": False},
+        },
+    )
+
+    resp = TestClient(app_mod.app).get("/session/sess_xss_chart")
+    assert resp.status_code == 200
+    script_chunk = resp.text.split('<script id="chart-data" type="application/json">', 1)[1].split(
+        "</script>", 1
+    )[0]
+    assert "<" not in script_chunk
+    assert "\\u003c/script>" in script_chunk
+    assert json.loads(script_chunk)["labels"] == [xss]
+
+
+def test_safe_child_dir_rejects_traversal_and_sanitizes_headers(tmp_path: Path, monkeypatch):
+    import app as app_mod
+
+    base = tmp_path / "runs"
+    valid = base / "run_ok"
+    valid.mkdir(parents=True)
+    assert app_mod._safe_child_dir(base, "run_ok") == valid.resolve()
+
+    for bad in ("", "   ", ".", "..", "../escape", "a/b", "a\\b", "bad\x00name"):
+        with pytest.raises(ValueError):
+            app_mod._safe_child_dir(base, bad)
+
+    # Route-level rejection and safe skipping of bad case_id entries in cases.json.
+    (valid / "card_paths.json").write_text("[]", encoding="utf-8")
+    (valid / "config.json").write_text(json.dumps(DialogueConfig().to_dict()), encoding="utf-8")
+    (valid / "prompt.txt").write_text("prompt", encoding="utf-8")
+    (valid / "status.json").write_text(json.dumps({"state": "done"}), encoding="utf-8")
+    (valid / "cases.json").write_text(
+        json.dumps([{"case_id": "../outside", "pass": False}, {"case_id": "", "pass": False}]),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(app_mod, "RUNS", base)
+    monkeypatch.setattr(app_mod, "OUTPUTS", tmp_path / "outputs")
+    client = TestClient(app_mod.app, follow_redirects=False)
+
+    assert client.get("/runs").status_code == 200
+    assert client.get("/runs/run_ok/metrics").status_code == 200
+    assert client.get("/runs/run_ok/..%5Coutside/arm/1").status_code == 400
+    assert client.get("/runs/run_ok/..%5Coutside/file/arm1_low.html").status_code == 400
+
+    # Header filename sanitization & /chat redirect URL-encoding.
+    assert app_mod._safe_filename_token('run"\r\nX-Test: 1') == "run_X-Test_1"
+    chat_resp = client.post("/chat", data={"message": "", "session_id": "a&b=1/2?x"})
+    assert chat_resp.status_code == 303
+    assert chat_resp.headers["location"] == "/chat?session_id=a%26b%3D1%2F2%3Fx"
+
+
+def test_runs_new_returns_400_on_malformed_card_json(tmp_path: Path, monkeypatch):
+    import app as app_mod
+
+    bad_json = tmp_path / "broken.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    bad_utf8 = tmp_path / "binary.json"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x01")
+
+    monkeypatch.setattr(app_mod, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(app_mod, "OUTPUTS", tmp_path / "outputs")
+    client = TestClient(app_mod.app, follow_redirects=False)
+
+    r1 = client.post("/runs/new", data={"cards": str(bad_json), "backend": "echo"})
+    assert r1.status_code == 400
+    assert "Could not read OSCE card JSON" in r1.text
+
+    r2 = client.post("/runs/new", data={"cards": str(bad_utf8), "backend": "echo"})
+    assert r2.status_code == 400
+    assert "Could not read OSCE card JSON" in r2.text
+
+
+def test_format_stop_reason_amie_kg_bayesian_label():
+    from eval_metrics import format_stop_reason
+
+    assert format_stop_reason("amie_kg:advise_bayesian") == "AMIE-KG (Bayesian) advise"
+    assert format_stop_reason("amie_kg:advise") == "AMIE-KG advise"
+
+
+def test_safe_case_id_lookup_finds_sanitized_dir_and_skips_traversal(tmp_path: Path, monkeypatch):
+    import app as app_mod
+    from eval_runner import _safe
+
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "run_custom_cid"
+    case_id = "Case 1 (custom)"
+    safe_dir = run_dir / _safe(case_id)
+    safe_dir.mkdir(parents=True)
+
+    (run_dir / "card_paths.json").write_text("[]", encoding="utf-8")
+    (run_dir / "config.json").write_text(json.dumps(DialogueConfig().to_dict()), encoding="utf-8")
+    (run_dir / "prompt.txt").write_text("prompt", encoding="utf-8")
+    (run_dir / "status.json").write_text(json.dumps({"state": "done"}), encoding="utf-8")
+    (run_dir / "cases.json").write_text(
+        json.dumps(
+            [
+                {"case_id": case_id, "pass": True, "session_id": ""},
+                {"case_id": "../outside", "pass": False},
+                {"case_id": "", "pass": False},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (safe_dir / "raw_turns.json").write_text(
+        json.dumps({"messages": [{"role": "chatbot", "text": "Hello"}]}),
+        encoding="utf-8",
+    )
+    (safe_dir / "selected.json").write_text(json.dumps({"attempt": 1, "pass": True}), encoding="utf-8")
+    (safe_dir / "metrics.json").write_text(
+        json.dumps(
+            {
+                "suite": {
+                    "case_id": case_id,
+                    "reached_disposition": True,
+                    "gold_condition": "Lumbar_Radiculopathy",
+                    "predicted_condition": "Lumbar_Radiculopathy",
+                    "gold_disposition": "self_care",
+                    "predicted_disposition": "self_care",
+                    "questions_asked": 2,
+                    "duration_sec": 1.2,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    per_case, suite = app_mod._collect_run_cases(run_dir, DialogueConfig())
+    assert [c["case_id"] for c in per_case] == [case_id]
+    assert suite is not None
+    assert suite["n_scored"] == 1
+
+    monkeypatch.setattr(app_mod, "RUNS", runs_dir)
+    monkeypatch.setattr(app_mod, "OUTPUTS", tmp_path / "outputs")
+    client = TestClient(app_mod.app, follow_redirects=False)
+
+    runs_resp = client.get("/runs")
+    assert runs_resp.status_code == 200
+    assert "run_custom_cid" in runs_resp.text
+    assert "100%" in runs_resp.text
+
+    # Both raw case_id (as linked from metrics.html) and sanitized folder name resolve cleanly.
+    assert client.get(f"/runs/run_custom_cid/{case_id}/arm/1").status_code == 200
+    assert client.get(f"/runs/run_custom_cid/{_safe(case_id)}/arm/1").status_code == 200
+    assert client.get("/runs/run_custom_cid/..%5Coutside/arm/1").status_code == 400
+
+
+
+
+
 
 
 

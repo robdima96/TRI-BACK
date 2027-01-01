@@ -1,6 +1,6 @@
-"""Protocol and typed seam for advisory Bayesian inference (Dec 17 design).
+"""Protocol and typed seam for advisory Bayesian inference.
 
-Under the Dec 17 architecture:
+Under the advisory Bayesian architecture:
 - The Bayesian network hands AMIE Step 2 each condition's probability
   (``posteriors``), the observed answers that moved it (``drivers``), and an
   optional information-gain factor hint (``suggested_factors``).
@@ -14,7 +14,7 @@ Under the Dec 17 architecture:
 
 Fail-closed default: ``get_bayesian_route()`` returns
 :class:`UnconfiguredBayesianRoute` (raising :class:`BayesianNotConfiguredError`)
-until a reviewed model loader (e.g. ``bayesian-skeleton``) is integrated. Tests
+until a reviewed model loader is integrated. Tests
 inject a fake via ``get_bayesian_route``.
 """
 
@@ -85,7 +85,7 @@ class DispositionRecommendation:
     """Optional recommendation payload (miss-cost threshold overrides are parked).
 
     Kept for backward compatibility with future decision-theoretic extensions;
-    the active Dec 17 seam passes :class:`BayesianContext` to Step 2 instead of
+    the active advisory seam passes :class:`BayesianContext` to Step 2 instead of
     overriding disposition thresholds.
     """
 

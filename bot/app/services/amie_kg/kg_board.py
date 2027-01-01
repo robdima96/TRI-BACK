@@ -14,7 +14,7 @@ grounded clinical facts against the local domain knowledge graph:
   top-level red-flag screening fallbacks when no red-flag condition is triggered
 - ``open_hpi_slots`` missing from ``clinical_checklist``
 - ``time_critical_open`` and ``bundling_allowed`` rails
-- Optional ``bayesian_context`` (always ``None`` in default ``llm`` mode;
+- Optional ``bayesian_context`` (always ``None`` in default ``amie_kg`` mode;
   advisory posteriors, moving-answer drivers, and optional factor hints in
   ``bayesian`` mode)
 """

@@ -18,6 +18,12 @@ from app.services.amie_kg.kg_board import (
     build_factor_matches_from_state,
 )
 from app.services.graphrag.csv_rows import FactorSheetError, load_factor_sheet
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def test_ces_neighbourhood_includes_confirm_against_factors():

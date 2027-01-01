@@ -164,6 +164,60 @@ h1 {
 .sid .tag.ref { background: var(--warn-soft); color: var(--warn); }
 .sid .tag.eval { background: var(--bot-soft); color: var(--bot); }
 
+.mode-tag,
+.mode-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #efeae2;
+  color: var(--ink);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.meta-pill.mode-badge {
+  font-size: 0.8rem;
+  padding: 6px 12px;
+}
+
+.popup-header .mode-tag {
+  margin-left: 6px;
+}
+
+.mode-tag.mode-amie_kg,
+.mode-badge.mode-amie_kg {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: #9ad4be;
+}
+
+.mode-tag.mode-amie_llm,
+.mode-badge.mode-amie_llm {
+  background: #ede9fe;
+  color: #5b21b6;
+  border-color: #c4b5fd;
+}
+
+.mode-tag.mode-free_llm,
+.mode-badge.mode-free_llm {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+
+.mode-tag.mode-bayesian,
+.mode-badge.mode-bayesian {
+  background: #e0f2fe;
+  color: #075985;
+  border-color: #7dd3fc;
+}
+
 .when {
   color: var(--muted);
   font-size: 0.88rem;
@@ -602,6 +656,50 @@ h1 {
 .coverage-box.decision-thought {
   margin-top: 6px;
   background: var(--bot-soft);
+}
+
+.coverage-box.mode-note {
+  background: #f5f2eb;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.coverage-box.step-box {
+  margin-top: 6px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+}
+
+.coverage-box.step-box.step-critique {
+  background: #f5f3ff;
+  border-color: #ddd6fe;
+}
+
+.filter-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+}
+
+.filter-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--line);
+}
+
+.side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.side-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
 }
 
 .intervention-box {

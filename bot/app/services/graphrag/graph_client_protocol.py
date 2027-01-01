@@ -37,7 +37,7 @@ class PathSegment:
 def format_path_segment(
     segment: PathSegment, *, include_specific: bool = False
 ) -> str:
-    """Same path line the agent tools put in observations."""
+    """Format a path segment as a human-readable edge line for boards, prompts, and traces."""
     if segment.via_mediation and segment.mediator:
         base = (
             f"{segment.factor} -[{segment.relationship}]-> "

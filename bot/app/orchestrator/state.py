@@ -7,7 +7,7 @@ from app.orchestrator.intake_models import CoverageReport
 from app.schemas import ChecklistItemDump, Evidence
 
 
-# Single shared state object that every node in the 6-node AMIE KG graph reads and writes.
+# Single shared state object read and written by every node in the TRI-BACK LangGraph (including amie_llm_reply and free_llm_reply).
 class ChatState(TypedDict):
     session_id: str
     # Stamped on first preprocess; later turns keep these even if the request differs.

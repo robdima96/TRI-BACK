@@ -7,7 +7,13 @@ import pytest
 from app.config import settings
 from app.schemas import ChecklistItem, ChunkMatch
 from app.services.graphrag.orchestrator import traverse_from_turn
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.services.rag.evidence_builder import build_generator_evidence, evidence_from_trace
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def test_evidence_from_ces_trace():

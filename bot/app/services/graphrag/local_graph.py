@@ -1,4 +1,4 @@
-"""In-memory red-flags v1 graph traversal from CSV backup."""
+"""In-memory red-flags knowledge-graph traversal from the configured v6 CSV pack."""
 
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ def _load_graph_rows(csv_path: str) -> tuple[ChunkRow, ...]:
 
 
 class LocalGraphClient:
-    """Traverse the v1 red-flags graph from ``red_flags_manual_failsafe.csv``."""
+    """Traverse the red-flags knowledge graph from the configured v6 CSV pack."""
 
     def __init__(self, csv_path: Path | None = None) -> None:
         path = csv_path or DEFAULT_CSV_PATH

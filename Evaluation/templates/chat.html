@@ -16,11 +16,14 @@
         {% endif %}
       </p>
     </div>
-    {% if session_id %}
-      <div class="top-actions">
+    <div class="top-actions">
+      {% if disposition_mode %}
+        <span class="meta-pill mode-badge mode-{{ disposition_mode }}">{{ disposition_mode | mode_label }}</span>
+      {% endif %}
+      {% if session_id %}
         <a class="meta-pill" href="/chat">New chat</a>
-      </div>
-    {% endif %}
+      {% endif %}
+    </div>
   </header>
 
   <div class="metrics-layout">
@@ -73,7 +76,7 @@
       <div class="stack-field">
         <label>Bot disposition mode
           <select name="disposition_mode">
-            {% for option, label in [("llm", "LLM (AMIE-KG)"), ("bayesian", "Bayesian"), ("free_llm", "Free LLM (KG-free baseline)")] %}
+            {% for option, label in [("amie_kg", "AMIE-KG"), ("amie_llm", "AMIE LLM (No KG)"), ("free_llm", "Free LLM (Control)"), ("bayesian", "Bayesian")] %}
               <option value="{{ option }}" {{ "selected" if cfg.disposition_mode == option else "" }}>{{ label }}</option>
             {% endfor %}
           </select>

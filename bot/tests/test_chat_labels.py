@@ -43,9 +43,25 @@ def test_vertex_calls_sum_including_thoughts():
         turn = current_turn_usage()
     finally:
         end_turn_usage()
-    assert turn == {"prompt_tokens": 16, "output_tokens": 7, "total_tokens": 23}
+    assert turn == {
+        "prompt_tokens": 16,
+        "output_tokens": 7,
+        "total_tokens": 23,
+        "reasoning_tokens": 1,
+        "calls": 2,
+        "prompt_chars": 0,
+        "output_chars": 0,
+    }
     session = add_usage({"prompt_tokens": 1, "output_tokens": 1, "total_tokens": 2}, turn)
-    assert session == {"prompt_tokens": 17, "output_tokens": 8, "total_tokens": 25}
+    assert session == {
+        "prompt_tokens": 17,
+        "output_tokens": 8,
+        "total_tokens": 25,
+        "reasoning_tokens": 1,
+        "calls": 2,
+        "prompt_chars": 0,
+        "output_chars": 0,
+    }
     assert add_usage(None, None) is None
 
 
@@ -106,6 +122,10 @@ def test_generate_vertex_records_usage(vertex_settings, monkeypatch):
             "prompt_tokens": 18,
             "output_tokens": 10,
             "total_tokens": 28,
+            "reasoning_tokens": 4,
+            "calls": 2,
+            "prompt_chars": 7,
+            "output_chars": 4,
         }
     finally:
         end_turn_usage()

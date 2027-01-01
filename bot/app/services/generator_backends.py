@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import copy
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -22,7 +23,15 @@ _MISSING_GENAI = "google-genai not installed; pip install -e '.[generator-api]'"
 # TRI_BACK_VERTEX_*.
 _vertex_client: Any = None
 
-_USAGE_KEYS = ("prompt_tokens", "output_tokens", "total_tokens")
+_USAGE_KEYS = (
+    "prompt_tokens",
+    "output_tokens",
+    "total_tokens",
+    "reasoning_tokens",
+    "calls",
+    "prompt_chars",
+    "output_chars",
+)
 
 
 @dataclass
@@ -30,11 +39,15 @@ class _TurnUsage:
     prompt_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    reasoning_tokens: int = 0
     calls: int = 0
+    prompt_chars: int = 0
+    output_chars: int = 0
+    effective_schema_mode: str = ""
 
 
-# One chat request can call the generator several times (checklist, route, reply).
-# The request resets this, and each Vertex response adds its usage_metadata.
+# One chat request can call the generator several times (analyze, decide, draft/repair).
+# The request resets this, and each backend response adds its usage metrics.
 _turn_usage: contextvars.ContextVar[_TurnUsage | None] = contextvars.ContextVar(
     "tri_back_turn_usage",
     default=None,
@@ -72,7 +85,7 @@ def _meta_count(meta: Any, name: str) -> int | None:
 
 
 def usage_from_metadata(meta: Any) -> dict[str, int] | None:
-    """Vertex ``usage_metadata`` as prompt, output (candidates + thoughts), and total.
+    """Vertex ``usage_metadata`` as prompt, output (candidates + thoughts), reasoning, and total.
 
     Missing or non-numeric metadata returns None so a local backend is not given a fake count.
     """
@@ -85,17 +98,19 @@ def usage_from_metadata(meta: Any) -> dict[str, int] | None:
     if prompt is None and candidates is None and thoughts is None and reported is None:
         return None
     prompt_n = prompt or 0
-    output_n = (candidates or 0) + (thoughts or 0)
+    reasoning_n = thoughts or 0
+    output_n = (candidates or 0) + reasoning_n
     summed = prompt_n + output_n
     total_n = reported if reported is not None and reported >= summed else summed
     return {
         "prompt_tokens": prompt_n,
         "output_tokens": output_n,
         "total_tokens": total_n,
+        "reasoning_tokens": reasoning_n,
     }
 
 
-def note_response_usage(response: Any) -> None:
+def note_response_usage(response: Any, *, count_call: bool = True) -> None:
     """Add one Vertex response onto the current request, when a counter is active."""
     usage = _turn_usage.get()
     if usage is None or response is None:
@@ -106,18 +121,53 @@ def note_response_usage(response: Any) -> None:
     counted = usage_from_metadata(meta)
     if counted is None:
         return
-    usage.calls += 1
+    if count_call:
+        usage.calls += 1
     usage.prompt_tokens += counted["prompt_tokens"]
     usage.output_tokens += counted["output_tokens"]
     usage.total_tokens += counted["total_tokens"]
+    usage.reasoning_tokens += counted["reasoning_tokens"]
+
+
+def _messages_char_count(messages: list[dict[str, str]]) -> int:
+    return sum(len(str(m.get("content") or "")) for m in messages)
+
+
+def _note_call_metrics(
+    *,
+    prompt_chars: int,
+    output_chars: int,
+    schema_mode: str | None = None,
+    is_json_call: bool = False,
+    count_call: bool = True,
+) -> None:
+    """Record tokenizer-invariant call/char counts and effective schema mode."""
+    usage = _turn_usage.get()
+    if usage is None:
+        return
+    if count_call:
+        usage.calls += 1
+    usage.prompt_chars += max(0, int(prompt_chars))
+    usage.output_chars += max(0, int(output_chars))
+    if schema_mode:
+        if is_json_call or not usage.effective_schema_mode:
+            usage.effective_schema_mode = schema_mode
 
 
 def current_turn_usage() -> dict[str, int] | None:
-    """This request's Vertex total, or None when no counted API call happened."""
+    """This request's accumulated usage totals, or None when no counted call happened."""
     usage = _turn_usage.get()
     if usage is None or usage.calls == 0:
         return None
     return {key: getattr(usage, key) for key in _USAGE_KEYS}
+
+
+def current_turn_schema_mode() -> str:
+    """Return the effective schema mode observed on the active turn, or ``""``."""
+    usage = _turn_usage.get()
+    if usage is None:
+        return ""
+    return usage.effective_schema_mode
 
 
 def add_usage(prior: dict[str, Any] | None, turn: dict[str, Any] | None) -> dict[str, int] | None:
@@ -331,16 +381,34 @@ def generate_vertex(
 ) -> str:
     """Generate via google-genai on Vertex.
 
-    ``temperature`` is accepted for call-site compatibility with the local
-    backend but is not sent: Gemini 3.x ignores custom temperature/top_p.
+    By default (``settings.vertex_send_temperature=False``), ``temperature`` is
+    omitted to respect Gemini 3.x vendor guidance. When
+    ``settings.vertex_send_temperature=True``, the uniform
+    ``settings.generator_temperature`` override (or call-site ``temperature``) is
+    passed explicitly.
     """
-    del temperature  # unused on Gemini 3; kept in the signature for callers
+    eff_temp = (
+        float(settings.generator_temperature)
+        if settings.generator_temperature is not None
+        else float(temperature)
+    )
     types = _genai_types()
     client = _ensure_vertex_client()
     system_instruction, chat_messages = _split_system_messages(messages)
     contents = _to_contents(chat_messages, types)
     if not contents:
         raise GenerationEmptyError("generation_empty: no user contents")
+
+    prompt_chars = (len(system_instruction) if system_instruction else 0) + sum(
+        len(str(m.get("content") or "")) for m in chat_messages
+    )
+    is_json_call = bool(response_schema or response_mime_type == "application/json")
+    if response_schema:
+        vertex_schema_mode = "vertex_schema"
+    elif response_mime_type == "application/json":
+        vertex_schema_mode = "vertex_json"
+    else:
+        vertex_schema_mode = "plain"
 
     level = _normalize_thinking_level(thinking_level or settings.thinking_level)
 
@@ -357,6 +425,8 @@ def generate_vertex(
         config_kwargs: dict[str, Any] = {
             "max_output_tokens": output_tokens,
         }
+        if settings.vertex_send_temperature:
+            config_kwargs["temperature"] = float(eff_temp)
         if use_thinking and _supports_thinking(settings.generator_model):
             config_kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_level=thinking,
@@ -378,12 +448,30 @@ def generate_vertex(
                     contents=contents,
                     config=config,
                 )
-                note_response_usage(response)
+                note_response_usage(response, count_call=False)
                 _log_near_cap_usage(response, output_tokens)
-                return _extract_response_text(
-                    response,
-                    reject_max_tokens=(response_mime_type == "application/json"),
+                try:
+                    text = _extract_response_text(
+                        response,
+                        reject_max_tokens=(response_mime_type == "application/json"),
+                    )
+                except GenerationEmptyError:
+                    _note_call_metrics(
+                        prompt_chars=prompt_chars,
+                        output_chars=0,
+                        schema_mode=vertex_schema_mode,
+                        is_json_call=is_json_call,
+                        count_call=True,
+                    )
+                    raise
+                _note_call_metrics(
+                    prompt_chars=prompt_chars,
+                    output_chars=len(text),
+                    schema_mode=vertex_schema_mode,
+                    is_json_call=is_json_call,
+                    count_call=True,
                 )
+                return text
             except GenerationEmptyError:
                 raise
             except Exception as exc:
@@ -570,25 +658,56 @@ def _part_counts(parts: list[Any]) -> tuple[int, int, int]:
     return n_parts, n_thought, n_text
 
 
-def _note_openai_usage(usage_obj: Any) -> None:
+def _note_openai_usage(usage_obj: Any, *, count_call: bool = True) -> None:
     usage = _turn_usage.get()
     if usage is None or not isinstance(usage_obj, dict):
         return
     prompt_n = _as_token_count(usage_obj.get("prompt_tokens"))
     output_n = _as_token_count(usage_obj.get("completion_tokens"))
     total_n = _as_token_count(usage_obj.get("total_tokens"))
-    if prompt_n is None and output_n is None and total_n is None:
+    reasoning_n: int | None = None
+    details = usage_obj.get("completion_tokens_details")
+    if isinstance(details, dict):
+        reasoning_n = _as_token_count(details.get("reasoning_tokens"))
+    if reasoning_n is None:
+        reasoning_n = _as_token_count(usage_obj.get("reasoning_tokens"))
+    if (
+        prompt_n is None
+        and output_n is None
+        and total_n is None
+        and reasoning_n is None
+    ):
         return
     p = prompt_n or 0
     o = output_n or 0
+    r = reasoning_n or 0
     t = total_n if total_n is not None and total_n >= p + o else p + o
-    usage.calls += 1
+    if count_call:
+        usage.calls += 1
     usage.prompt_tokens += p
     usage.output_tokens += o
     usage.total_tokens += t
+    usage.reasoning_tokens += r
+
+
+_REASONING_BLOCK_RE = re.compile(
+    r"<(thought|think)\b[^>]*>.*?</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _strip_reasoning_blocks(text: str) -> tuple[str, bool]:
+    """Defensively strip leaked ``<thought>...</thought>`` or ``<think>...</think>`` blocks."""
+    if not text:
+        return "", False
+    cleaned, count = _REASONING_BLOCK_RE.subn("", text)
+    if count > 0:
+        return cleaned.strip(), True
+    return text, False
 
 
 _OPENAI_STRICT_SCHEMA_UNSUPPORTED: set[tuple[str, str]] = set()
+_OPENAI_MAX_COMPLETION_TOKENS_MODELS: set[tuple[str, str]] = set()
 
 _SCHEMA_REJECTION_TOKENS = (
     "response_format",
@@ -600,10 +719,22 @@ _SCHEMA_REJECTION_TOKENS = (
     "unsupported",
 )
 
+_MAX_TOKENS_REJECTION_TOKENS = (
+    "max_completion_tokens",
+    "unsupported",
+    "not supported",
+    "unrecognized",
+    "unknown",
+    "extra_forbidden",
+    "deprecated",
+    "invalid",
+)
+
 
 def clear_openai_schema_fallback_cache() -> None:
-    """Clear the cached set of OpenAI-compatible (url, model) pairs that reject strict schemas."""
+    """Clear cached OpenAI-compatible (url, model) fallback sets (schema & token parameter)."""
     _OPENAI_STRICT_SCHEMA_UNSUPPORTED.clear()
+    _OPENAI_MAX_COMPLETION_TOKENS_MODELS.clear()
 
 
 def _to_openai_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -654,6 +785,17 @@ def _is_schema_rejection_error(resp: Any) -> bool:
     return any(token in body for token in _SCHEMA_REJECTION_TOKENS)
 
 
+def _is_max_tokens_rejection_error(resp: Any) -> bool:
+    """True when an HTTP 400/422 response indicates ``max_tokens`` should be ``max_completion_tokens``."""
+    if getattr(resp, "status_code", None) not in (400, 422):
+        return False
+    raw_text = getattr(resp, "text", "") or ""
+    body = raw_text.lower() if isinstance(raw_text, str) else str(raw_text).lower()
+    if "max_tokens" not in body:
+        return False
+    return any(token in body for token in _MAX_TOKENS_REJECTION_TOKENS)
+
+
 def generate_openai_compat(
     messages: list[dict[str, str]],
     *,
@@ -670,14 +812,30 @@ def generate_openai_compat(
     if not base:
         raise RuntimeError("TRI_BACK_OPENAI_BASE_URL is required for openai_compat backend")
     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+
+    auth_mode = (settings.openai_auth or "api_key").strip().lower()
     headers = {"Content-Type": "application/json"}
-    if settings.openai_api_key:
+    if auth_mode == "adc":
+        from app.services.vertex_auth import mint_adc_bearer_token
+
+        headers["Authorization"] = f"Bearer {mint_adc_bearer_token()}"
+    elif settings.openai_api_key:
         headers["Authorization"] = f"Bearer {settings.openai_api_key}"
 
+    timeout_sec = float(settings.openai_timeout_sec)
+    eff_temp = (
+        float(settings.generator_temperature)
+        if settings.generator_temperature is not None
+        else float(temperature)
+    )
+
     normalized_messages = normalize_system_messages(messages)
+    prompt_chars = _messages_char_count(normalized_messages)
     model_key = (url, settings.generator_model)
+    use_max_completion_tokens = model_key in _OPENAI_MAX_COMPLETION_TOKENS_MODELS
+    is_json_call = response_mime_type == "application/json"
     active_response_format: dict[str, Any] | None = None
-    if response_mime_type == "application/json":
+    if is_json_call:
         if (
             response_schema
             and settings.openai_strict_schema
@@ -694,21 +852,70 @@ def generate_openai_compat(
         else:
             active_response_format = {"type": "json_object"}
 
+    def _active_schema_mode() -> str:
+        if isinstance(active_response_format, dict):
+            rf_t = str(active_response_format.get("type") or "").strip()
+            if rf_t:
+                return rf_t
+        return "plain"
+
     def _call_once(output_tokens: int) -> str:
-        nonlocal active_response_format
+        nonlocal active_response_format, use_max_completion_tokens
         last_exc: BaseException | None = None
+        refreshed_adc = False
         for attempt in range(_RETRY_ATTEMPTS):
             try:
                 while True:
+                    token_param = (
+                        "max_completion_tokens"
+                        if use_max_completion_tokens
+                        else "max_tokens"
+                    )
                     payload: dict[str, Any] = {
                         "model": settings.generator_model,
                         "messages": normalized_messages,
-                        "max_tokens": int(output_tokens),
-                        "temperature": float(temperature),
+                        token_param: int(output_tokens),
+                        "temperature": float(eff_temp),
                     }
+                    if settings.openai_enable_thinking is not None:
+                        payload["chat_template_kwargs"] = {
+                            "enable_thinking": bool(settings.openai_enable_thinking)
+                        }
+                    if settings.generator_seed is not None:
+                        payload["seed"] = int(settings.generator_seed)
                     if active_response_format is not None:
                         payload["response_format"] = active_response_format
-                    resp = httpx.post(url, headers=headers, json=payload, timeout=90.0)
+                    resp = httpx.post(
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=timeout_sec,
+                    )
+                    if (
+                        auth_mode == "adc"
+                        and not refreshed_adc
+                        and getattr(resp, "status_code", None) == 401
+                    ):
+                        from app.services.vertex_auth import mint_adc_bearer_token
+
+                        refreshed_adc = True
+                        headers["Authorization"] = (
+                            f"Bearer {mint_adc_bearer_token(force_refresh=True)}"
+                        )
+                        _log.warning(
+                            "openai_compat received 401 with ADC bearer; refreshed token and retrying once"
+                        )
+                        continue
+                    if not use_max_completion_tokens and _is_max_tokens_rejection_error(resp):
+                        _OPENAI_MAX_COMPLETION_TOKENS_MODELS.add(model_key)
+                        use_max_completion_tokens = True
+                        _log.warning(
+                            "openai_compat max_tokens rejected "
+                            "(status=%s model=%s); falling back to max_completion_tokens",
+                            getattr(resp, "status_code", None),
+                            settings.generator_model,
+                        )
+                        continue
                     rf_type = (
                         active_response_format.get("type")
                         if isinstance(active_response_format, dict)
@@ -737,14 +944,38 @@ def generate_openai_compat(
 
                 resp.raise_for_status()
                 data = resp.json()
-                _note_openai_usage(data.get("usage"))
+                _note_openai_usage(data.get("usage"), count_call=False)
+                schema_mode = _active_schema_mode()
                 choices = data.get("choices") or []
                 if not choices or not isinstance(choices[0], dict):
+                    _note_call_metrics(
+                        prompt_chars=prompt_chars,
+                        output_chars=0,
+                        schema_mode=schema_mode,
+                        is_json_call=is_json_call,
+                        count_call=True,
+                    )
                     raise GenerationEmptyError("generation_empty: no choices")
                 choice = choices[0]
                 finish_reason = choice.get("finish_reason")
                 msg = choice.get("message") or {}
-                text = str(msg.get("content") or "").strip()
+                raw_text = str(msg.get("content") or "").strip()
+                text, stripped_reasoning = _strip_reasoning_blocks(raw_text)
+                if stripped_reasoning:
+                    _log.warning(
+                        "openai_compat stripped leaked reasoning block "
+                        "(model=%s raw_len=%d clean_len=%d)",
+                        settings.generator_model,
+                        len(raw_text),
+                        len(text),
+                    )
+                _note_call_metrics(
+                    prompt_chars=prompt_chars,
+                    output_chars=len(text),
+                    schema_mode=schema_mode,
+                    is_json_call=is_json_call,
+                    count_call=True,
+                )
                 if not text:
                     if _is_max_tokens_finish(finish_reason):
                         raise GenerationEmptyError(

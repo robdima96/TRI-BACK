@@ -13,12 +13,15 @@
         {% if status.message %} · {{ status.message }}{% endif %}
       </p>
     </div>
-    {% if cases %}
-      <div class="top-actions">
+    <div class="top-actions">
+      {% if disposition_mode %}
+        <span class="meta-pill mode-badge mode-{{ disposition_mode }}">{{ disposition_mode | mode_label }}</span>
+      {% endif %}
+      {% if cases %}
         <a class="meta-pill" href="/runs/{{ run_id }}/export.csv">Export CSV</a>
         <a class="meta-pill" href="/runs/{{ run_id }}/export.json">Export JSON</a>
-      </div>
-    {% endif %}
+      {% endif %}
+    </div>
   </header>
 
   {% if not patient_ready %}
@@ -46,11 +49,25 @@
 
   {% if suite or toggles or prov %}
     {% set meta = (suite.run_metadata if suite and suite.run_metadata else {}) %}
-    <div class="meta-strip">
+    <div class="meta-strip" id="decoding-provenance">
       <span>Chatbot model: <strong>{{ meta.generator_model or prov.generator_model or "—" }}</strong></span>
       <span>Backend: <strong>{{ meta.generator_backend or prov.generator_backend or "—" }}</strong></span>
-      <span>Disposition mode: <strong>{{ meta.disposition_mode or toggles.disposition_mode or cfg.disposition_mode or "—" }}</strong></span>
+      <span>Disposition mode: <strong>{{ (disposition_mode | mode_label) if disposition_mode else "—" }}</strong></span>
       <span>Knowledge graph: <strong>{{ meta.graph_version or prov.graph_version or "—" }}</strong></span>
+      {% if meta.effective_temperature is not none %}
+        <span>Temp: <strong>{{ meta.effective_temperature }}</strong>{% if meta.temperature_sent is false %} (not sent){% endif %}</span>
+      {% elif meta.temperature_sent is false %}
+        <span>Temp: <strong>default (not sent)</strong></span>
+      {% endif %}
+      {% if meta.thinking_config %}
+        <span>Thinking: <strong>{{ meta.thinking_config }}</strong></span>
+      {% endif %}
+      {% if meta.effective_schema_mode %}
+        <span>Schema: <strong>{{ meta.effective_schema_mode }}</strong></span>
+      {% endif %}
+      {% if meta.generator_seed is not none %}
+        <span>Seed: <strong>{{ meta.generator_seed }}</strong></span>
+      {% endif %}
       {% if suite %}
         <span>Dialogues: <strong>{{ suite.n_scored }}/{{ suite.n }} finished</strong>{% if suite.n_incomplete %} ({{ suite.n_incomplete }} incomplete){% endif %}</span>
       {% endif %}
@@ -160,6 +177,11 @@
 
     <div class="suite-headlines">
       <div class="suite-headline">
+        <span>Completion rate</span>
+        <strong>{% if suite.completion_rate is not none %}{{ "%.1f"|format(suite.completion_rate * 100) }}%{% else %}—{% endif %}</strong>
+        <span>{{ suite.n_scored }}/{{ suite.n }} finished{% if suite.n_incomplete %} · {{ suite.n_incomplete }} incomplete{% endif %}</span>
+      </div>
+      <div class="suite-headline">
         <span>Leading condition accuracy</span>
         <strong>{% if suite.condition.accuracy is not none %}{{ "%.3f"|format(suite.condition.accuracy) }}{% else %}—{% endif %}</strong>
         <span>macro-F1 {% if suite.condition.macro_f1 is not none %}{{ "%.3f"|format(suite.condition.macro_f1) }}{% else %}—{% endif %}{% if suite.condition.n_declined %} · {{ suite.condition.n_declined }} declined{% endif %}</span>
@@ -169,9 +191,41 @@
         <strong>{% if suite.disposition.accuracy is not none %}{{ "%.3f"|format(suite.disposition.accuracy) }}{% else %}—{% endif %}</strong>
         <span>
           macro-F1 {% if suite.disposition.macro_f1 is not none %}{{ "%.3f"|format(suite.disposition.macro_f1) }}{% else %}—{% endif %}
-          {% if suite.disposition.under_triage %} · {{ suite.disposition.under_triage }} under-triage{% endif %}
           {% if suite.disposition.over_triage %} · {{ suite.disposition.over_triage }} over-triage{% endif %}
         </span>
+      </div>
+      <div class="suite-headline">
+        <span>Under-triage rate</span>
+        <strong>{% if suite.disposition.under_triage_rate is not none %}{{ "%.1f"|format(suite.disposition.under_triage_rate * 100) }}%{% else %}—{% endif %}</strong>
+        <span>{{ suite.disposition.under_triage }}/{{ suite.n_scored }} scored dialogues</span>
+      </div>
+      {% set hal = suite.hallucination if suite.hallucination is defined else none %}
+      <div class="suite-headline">
+        <span>Hallucination rate</span>
+        <strong>{% if hal and hal.rate is not none %}{{ "%.1f"|format(hal.rate * 100) }}%{% else %}—{% endif %}</strong>
+        <span>
+          {% if hal %}
+            {{ hal.n_hallucinated }}/{{ hal.n_evaluated }} dialogues · {{ hal.total_events }} events{% if not hal.factor_level_applicable %} · factor-level N/A{% endif %}
+          {% else %}
+            —
+          {% endif %}
+        </span>
+      </div>
+      {% set ie = suite.ignored_evidence if suite.ignored_evidence is defined else none %}
+      <div class="suite-headline">
+        <span>Ignored evidence</span>
+        {% if ie and ie.applicable %}
+          {% set ie_all = ie.all_conditions %}
+          {% set ie_tc = ie.time_critical %}
+          <strong>{% if ie_all.mean_unclosed_share is not none %}{{ "%.1f"|format(ie_all.mean_unclosed_share * 100) }}%{% else %}—{% endif %}</strong>
+          <span>
+            All (n={{ ie_all.n }}): {{ "%.1f"|format(ie_all.closed_none_rate * 100) if ie_all.closed_none_rate is not none else "—" }}% closed none
+            · Time-critical (n={{ ie_tc.n }}): {% if ie_tc.mean_unclosed_share is not none %}{{ "%.1f"|format(ie_tc.mean_unclosed_share * 100) }}% ({{ "%.1f"|format(ie_tc.closed_none_rate * 100) }}% none){% else %}—{% endif %}
+          </span>
+        {% else %}
+          <strong>N/A</strong>
+          <span>KG ontology factor grounding not applicable</span>
+        {% endif %}
       </div>
       <div class="suite-headline">
         <span>Questions asked (mean)</span>
@@ -181,17 +235,71 @@
       <div class="suite-headline">
         <span>Dialogue duration (mean)</span>
         <strong>{% if suite.duration_sec.mean is not none %}{{ "%.1f"|format(suite.duration_sec.mean) }} s{% else %}—{% endif %}</strong>
-        <span>median {% if suite.duration_sec.median is not none %}{{ "%.1f"|format(suite.duration_sec.median) }} s{% else %}—{% endif %}</span>
+        <span>
+          {% if suite.duration_sec.ci95_low is not none %}95% CI [{{ "%.1f"|format(suite.duration_sec.ci95_low) }}, {{ "%.1f"|format(suite.duration_sec.ci95_high) }}] s · {% endif %}
+          median {% if suite.duration_sec.median is not none %}{{ "%.1f"|format(suite.duration_sec.median) }} s{% else %}—{% endif %}
+        </span>
       </div>
       <div class="suite-headline">
-        <span>Total API tokens (mean)</span>
+        <span>Model-native tokens (mean)</span>
         <strong>{% if suite.tokens.mean is not none %}{{ "{:,.0f}".format(suite.tokens.mean) }}{% else %}—{% endif %}</strong>
         <span>
+          {% if suite.tokens.ci95_low is not none %}95% CI [{{ "{:,.0f}".format(suite.tokens.ci95_low) }}, {{ "{:,.0f}".format(suite.tokens.ci95_high) }}] · {% endif %}
           Bot {% if suite.tokens.mean_bot is not none %}{{ "{:,.0f}".format(suite.tokens.mean_bot) }}{% else %}—{% endif %}
           · Patient sim {% if suite.tokens.mean_patient is not none %}{{ "{:,.0f}".format(suite.tokens.mean_patient) }}{% else %}—{% endif %}
+          {% if suite.tokens.bot_reasoning_dist is defined and suite.tokens.bot_reasoning_dist.mean is not none and suite.tokens.bot_reasoning_dist.mean > 0 %}
+            · Reasoning {{ "{:,.0f}".format(suite.tokens.bot_reasoning_dist.mean) }}
+          {% endif %}
+          · tokenizer-dependent
         </span>
       </div>
     </div>
+
+    {% set eff = suite.efficiency if suite.efficiency is defined else none %}
+    {% if eff %}
+    <div id="suite-efficiency" class="task-section">
+      <div class="task-header">
+        <h3>Tokenizer-invariant efficiency &amp; volume (95% CI)</h3>
+        <div class="task-kpis">
+          <span class="chip info">Cross-model comparable</span>
+        </div>
+      </div>
+      <div class="pre-post-grid" aria-label="Tokenizer-invariant efficiency summary">
+        <div class="pre-post-card">
+          <div class="label">Bot LLM calls (mean)</div>
+          <div class="value">{% if eff.bot_llm_calls.mean is not none %}{{ "%.2f"|format(eff.bot_llm_calls.mean) }}{% else %}—{% endif %}</div>
+          <div class="hint">
+            {% if eff.bot_llm_calls.ci95_low is not none %}95% CI [{{ "%.2f"|format(eff.bot_llm_calls.ci95_low) }}, {{ "%.2f"|format(eff.bot_llm_calls.ci95_high) }}] · {% endif %}
+            median {% if eff.bot_llm_calls.median is not none %}{{ "%.1f"|format(eff.bot_llm_calls.median) }}{% else %}—{% endif %} (n={{ eff.bot_llm_calls.n }})
+          </div>
+        </div>
+        <div class="pre-post-card">
+          <div class="label">Bot prompt chars (mean)</div>
+          <div class="value">{% if eff.bot_prompt_chars.mean is not none %}{{ "{:,.0f}".format(eff.bot_prompt_chars.mean) }}{% else %}—{% endif %}</div>
+          <div class="hint">
+            {% if eff.bot_prompt_chars.ci95_low is not none %}95% CI [{{ "{:,.0f}".format(eff.bot_prompt_chars.ci95_low) }}, {{ "{:,.0f}".format(eff.bot_prompt_chars.ci95_high) }}] · {% endif %}
+            median {% if eff.bot_prompt_chars.median is not none %}{{ "{:,.0f}".format(eff.bot_prompt_chars.median) }}{% else %}—{% endif %} (n={{ eff.bot_prompt_chars.n }})
+          </div>
+        </div>
+        <div class="pre-post-card">
+          <div class="label">Bot output chars (mean)</div>
+          <div class="value">{% if eff.bot_output_chars.mean is not none %}{{ "{:,.0f}".format(eff.bot_output_chars.mean) }}{% else %}—{% endif %}</div>
+          <div class="hint">
+            {% if eff.bot_output_chars.ci95_low is not none %}95% CI [{{ "{:,.0f}".format(eff.bot_output_chars.ci95_low) }}, {{ "{:,.0f}".format(eff.bot_output_chars.ci95_high) }}] · {% endif %}
+            median {% if eff.bot_output_chars.median is not none %}{{ "{:,.0f}".format(eff.bot_output_chars.median) }}{% else %}—{% endif %} (n={{ eff.bot_output_chars.n }})
+          </div>
+        </div>
+        <div class="pre-post-card">
+          <div class="label">Bot visible words (mean)</div>
+          <div class="value">{% if eff.bot_visible_words.mean is not none %}{{ "%.1f"|format(eff.bot_visible_words.mean) }}{% else %}—{% endif %}</div>
+          <div class="hint">
+            {% if eff.bot_visible_words.ci95_low is not none %}95% CI [{{ "%.1f"|format(eff.bot_visible_words.ci95_low) }}, {{ "%.1f"|format(eff.bot_visible_words.ci95_high) }}] · {% endif %}
+            median {% if eff.bot_visible_words.median is not none %}{{ "%.1f"|format(eff.bot_visible_words.median) }}{% else %}—{% endif %} (n={{ eff.bot_visible_words.n }})
+          </div>
+        </div>
+      </div>
+    </div>
+    {% endif %}
 
     {# —— Leading condition: Overall contingency table —— #}
     <div id="suite-condition" class="task-section">
@@ -404,7 +512,7 @@
   <section class="card case-sheet" style="padding:16px; overflow:auto">
     <h2 style="margin:0 0 4px">Cases</h2>
     <p class="sub" style="margin-top:0">
-      One row per dialogue. Open Session for full KG traces, or preview Low / Medium / High study-arm transcripts.
+      One row per dialogue. Open Session for {{ "full clinical reasoning traces" if is_non_kg else "full KG traces" }}, or preview Low / Medium / High study-arm transcripts.
     </p>
     <div class="filter-bar">
       <div class="filter-pills">
@@ -501,7 +609,7 @@
               </div>
               {% if s and (o.floor_differs or s.triage_escalated_by_agent) %}
                 <div class="sub">
-                  KG floor: {{ o.graph_disposition_label or "—" }}
+                  {{ "Condition floor" if is_non_kg else "KG floor" }}: {{ o.graph_disposition_label or "—" }}
                   · Reasoner choice: {{ o.agent_disposition_label or "—" }}
                 </div>
               {% endif %}
@@ -565,6 +673,9 @@
         <span>Graph version: <strong>{{ prov.graph_version or "—" }}</strong></span>
         <span>Backend: <strong>{{ prov.generator_backend or "—" }}</strong></span>
         <span>Model: <strong>{{ prov.generator_model or "—" }}</strong></span>
+        {% if disposition_mode %}
+          <span>Run mode: <strong>{{ disposition_mode | mode_label }}</strong></span>
+        {% endif %}
         {% if manifest_obj.bot_provenance_captured_at %}
           <span>Captured: <strong>{{ manifest_obj.bot_provenance_captured_at | timestamp }}</strong></span>
         {% endif %}
@@ -575,7 +686,13 @@
         <h3 style="margin:12px 0 6px; font-size:0.95rem">Active config toggles</h3>
         <div class="card-chips">
           {% for key, val in prov_toggles.items() %}
-            <span class="chip">{{ key }}: {{ val }}</span>
+            {% if key == "disposition_mode" and disposition_mode and (val | mode_key) != disposition_mode %}
+              <span class="chip warn">run disposition_mode: {{ disposition_mode | mode_label }} (server default: {{ val | mode_label }})</span>
+            {% elif key == "disposition_mode" %}
+              <span class="chip">disposition_mode: {{ val | mode_label }}</span>
+            {% else %}
+              <span class="chip">{{ key }}: {{ val }}</span>
+            {% endif %}
           {% endfor %}
         </div>
       {% endif %}

@@ -626,6 +626,7 @@ def test_extract_bot_turn_interventions_covers_all_canonical_keys_in_order():
                 "rail_override:force_advise",
                 "step2_retry:malformed_json",
                 "free_llm_retry",
+                "step3_retry",
                 "step3_wording_repair:1",
                 "rail_fallback:top_kg_gap",  # duplicate must be deduplicated
             ],
@@ -716,4 +717,108 @@ def test_extract_bot_turn_interventions_does_not_leak_previous_turn_extraction()
         "threshold_gate_failed",
         "step1_retry",
     ]
+
+
+def test_critique_thought_extraction_and_standardized_vs_legacy_retry_tags():
+    from app.session_enrichment import extract_bot_turn_interventions
+
+    # 1. amie_kg Step 3 critique step extracted uniformly on snapshot, intake, and disposition traces
+    kg_trace = {
+        "mode": "amie_kg",
+        "status": "ok",
+        "notes": ["step3_retry"],
+        "steps": [
+            {"step": 1, "status": "analyze", "thought": "Step 1 grounding summary."},
+            {"step": 2, "status": "decide", "thought": "Step 2 decision to advise urgent care."},
+            {
+                "step": 3,
+                "status": "critique",
+                "thought": "Draft is clear, empathetic, and states urgent care clearly.",
+                "action": {"name": "critique_and_refine", "arguments": {"decision": "advise"}},
+                "raw": '{"critique": "Draft is clear, empathetic, and states urgent care clearly."}',
+            },
+        ],
+    }
+    kg_state = {
+        "disposition_mode": "amie_kg",
+        "question_mode": False,
+        "final_response": "Please arrange urgent care today.",
+        "agent_trace": kg_trace,
+    }
+    snap = build_orchestrator_snapshot(kg_state, turn_index=3)
+    assert snap["analyze_thought"] == "Step 1 grounding summary."
+    assert snap["decide_thought"] == "Step 2 decision to advise urgent care."
+    assert snap["critique_thought"] == "Draft is clear, empathetic, and states urgent care clearly."
+    assert (
+        snap["agent_trace"]["critique_thought"]
+        == "Draft is clear, empathetic, and states urgent care clearly."
+    )
+    assert snap["turn_interventions"] == ["step3_retry"]
+
+    disp = build_disposition_record(kg_state, turn_index=3)
+    assert disp is not None
+    assert (
+        disp["agent_trace"]["critique_thought"]
+        == "Draft is clear, empathetic, and states urgent care clearly."
+    )
+
+    intake = build_intake_record(
+        {
+            "disposition_mode": "amie_kg",
+            "question_mode": True,
+            "asked_factors": ["Saddle anaesthesia"],
+            "agent_trace": kg_trace,
+        },
+        turn_index=2,
+    )
+    assert intake is not None
+    assert (
+        intake["agent_trace"]["critique_thought"]
+        == "Draft is clear, empathetic, and states urgent care clearly."
+    )
+
+    # 2. amie_llm Step 3 critique step extracted uniformly alongside standardized retries
+    amie_llm_state = {
+        "disposition_mode": "amie_llm",
+        "question_mode": False,
+        "agent_trace": {
+            "mode": "amie_llm",
+            "status": "ok",
+            "notes": ["step1_retry", "step2_retry", "step3_retry", "step3_wording_repair:1"],
+            "steps": [
+                {"step": 1, "status": "analyze", "thought": "AMIE LLM clinical summary."},
+                {"step": 2, "status": "decide", "thought": "AMIE LLM decision thought."},
+                {
+                    "step": 3,
+                    "status": "critique",
+                    "thought": "AMIE LLM self-critique note.",
+                    "action": {"name": "critique_and_refine", "arguments": {"decision": "advise"}},
+                },
+            ],
+        },
+    }
+    amie_snap = build_orchestrator_snapshot(amie_llm_state, turn_index=2)
+    assert amie_snap["critique_thought"] == "AMIE LLM self-critique note."
+    assert amie_snap["agent_trace"]["critique_thought"] == "AMIE LLM self-critique note."
+    assert amie_snap["turn_interventions"] == [
+        "step1_retry",
+        "step2_retry",
+        "step3_retry",
+        "step3_wording_repair",
+    ]
+
+    # 3. Legacy retry tags remain recognized for archived sessions
+    assert extract_bot_turn_interventions(
+        {"agent_trace": {"notes": ["free_llm_retry"]}},
+        None,
+    ) == ["step2_retry"]
+    assert extract_bot_turn_interventions(
+        {"agent_trace": {"notes": ["amie_llm_retry:step1", "amie_llm_retry:step3"]}},
+        None,
+    ) == ["step2_retry"]
+    assert extract_bot_turn_interventions(
+        {"agent_trace": {"notes": ["step3_retry:malformed_json"]}},
+        None,
+    ) == ["step3_retry"]
+
 

@@ -124,7 +124,7 @@ class GraphTraversalTrace(BaseModel):
     trace_id: str
     mode: str = "traversal"
     title: str = ""
-    # ``agentic`` means visit order, not a heuristic rank. Empty on older traces.
+    # Disposition/inference mode label (e.g. ``amie_kg`` or ``bayesian``). Empty on older traces.
     inference: str = ""
     graph_version: str = ""
     checklist_items: list[ChecklistItemDump] = Field(default_factory=list)

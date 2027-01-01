@@ -28,6 +28,7 @@ CANONICAL_BOT_INTERVENTION_KEYS: tuple[str, ...] = (
     "negated_evidence_span",
     "step1_retry",
     "step2_retry",
+    "step3_retry",
     "step3_wording_repair",
     "system_failure",
 )
@@ -246,7 +247,11 @@ def _enriched_agent_trace(state: dict[str, Any]) -> dict[str, Any] | None:
         raw, "analyze"
     )
     decide_thought = _extract_step_thought(raw, "decide")
-    if not any((consult_phase, analyze_thought, decide_thought)):
+    critique_thought = (
+        str(state.get("critique_thought") or "").strip()
+        or _extract_step_thought(raw, "critique")
+    )
+    if not any((consult_phase, analyze_thought, decide_thought, critique_thought)):
         return raw
     enriched = dict(raw)
     if consult_phase:
@@ -255,6 +260,8 @@ def _enriched_agent_trace(state: dict[str, Any]) -> dict[str, Any] | None:
         enriched["analyze_thought"] = analyze_thought
     if decide_thought:
         enriched["decide_thought"] = decide_thought
+    if critique_thought:
+        enriched["critique_thought"] = critique_thought
     return enriched
 
 
@@ -280,7 +287,8 @@ def current_turn_extraction(
     if (
         state.get("escalated")
         or state.get("canned_dormant")
-        or str(state.get("disposition_mode") or "").strip().casefold() == "free_llm"
+        or str(state.get("disposition_mode") or "").strip().casefold()
+        in {"free_llm", "amie_llm"}
     ):
         return None
 
@@ -425,10 +433,15 @@ def extract_bot_turn_interventions(
         found.add("step1_retry")
 
     if any(
-        _note_matches(n, "step2_retry") or _note_matches(n, "free_llm_retry")
+        _note_matches(n, "step2_retry")
+        or _note_matches(n, "free_llm_retry")
+        or _note_matches(n, "amie_llm_retry")
         for n in notes
     ):
         found.add("step2_retry")
+
+    if any(_note_matches(n, "step3_retry") for n in notes):
+        found.add("step3_retry")
 
     if (
         any(_note_matches(n, "step3_wording_repair") for n in notes)
@@ -465,6 +478,11 @@ def build_orchestrator_snapshot(
         trace, "analyze"
     )
     decide_thought = _extract_step_thought(trace, "decide")
+    critique_thought = (
+        str(state.get("critique_thought") or "").strip()
+        or (str(trace.get("critique_thought") or "").strip() if isinstance(trace, dict) else "")
+        or _extract_step_thought(trace, "critique")
+    )
     turn_interventions = extract_bot_turn_interventions(
         state,
         turn_extraction,
@@ -510,6 +528,7 @@ def build_orchestrator_snapshot(
         "opened_neighborhoods": _clean_slot_names(state.get("opened_neighborhoods")),
         "analyze_thought": analyze_thought,
         "decide_thought": decide_thought,
+        "critique_thought": critique_thought,
         "turn_interventions": turn_interventions,
         "agent_trace": trace,
     }

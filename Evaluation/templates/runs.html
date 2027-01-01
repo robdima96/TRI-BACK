@@ -27,12 +27,35 @@
     {% if not runs %}
       <div class="card empty-state">No evaluation runs yet.</div>
     {% else %}
-      <div class="session-list">
+      <div class="filter-bar">
+        <div class="filter-pills">
+          <button type="button" class="filter-pill on" data-run-mode-filter="all">All modes ({{ runs|length }})</button>
+          <button type="button" class="filter-pill" data-run-mode-filter="amie_kg">AMIE-KG</button>
+          <button type="button" class="filter-pill" data-run-mode-filter="amie_llm">AMIE LLM</button>
+          <button type="button" class="filter-pill" data-run-mode-filter="free_llm">Free LLM</button>
+          {% if runs | selectattr("disposition_mode", "equalto", "bayesian") | list %}
+            <button type="button" class="filter-pill" data-run-mode-filter="bayesian">Bayesian</button>
+          {% endif %}
+        </div>
+        <div class="filter-right">
+          <input id="runs-search" class="filter-search" type="search" placeholder="Search run ID, mode, model…" />
+          <span id="runs-filter-count" class="chip"></span>
+        </div>
+      </div>
+
+      <div class="session-list" id="runs-list">
         {% for run in runs %}
-          <a class="session-row" href="/runs/{{ run.run_id }}/metrics">
+          <a
+            class="session-row"
+            href="/runs/{{ run.run_id }}/metrics"
+            data-mode="{{ run.disposition_mode }}"
+            data-search="{{ run.run_id }} {{ run.disposition_mode }} {{ run.disposition_mode | mode_label }} {{ run.model }} {{ run.state }} {{ run.message }}"
+          >
             <div class="sid">
               {{ run.run_id }}
-              {% if run.disposition_mode %}<span class="tag eval">{{ run.disposition_mode }}</span>{% endif %}
+              {% if run.disposition_mode %}
+                <span class="tag mode-tag mode-{{ run.disposition_mode }}">{{ run.disposition_mode | mode_label }}</span>
+              {% endif %}
             </div>
             <div class="when">{{ run.when or "—" }}{% if run.message %} · {{ run.message }}{% endif %}</div>
             <div class="stats">
@@ -62,4 +85,42 @@
       {% endwith %}
     </div>
   </details>
+{% endblock %}
+
+{% block scripts %}
+  <script>
+    (function () {
+      var list = document.getElementById("runs-list");
+      if (!list) return;
+      var rows = Array.prototype.slice.call(list.querySelectorAll(".session-row"));
+      var search = document.getElementById("runs-search");
+      var modeButtons = Array.prototype.slice.call(document.querySelectorAll("[data-run-mode-filter]"));
+      var badge = document.getElementById("runs-filter-count");
+      var activeMode = "all";
+
+      function apply() {
+        var q = (search ? search.value : "").trim().toLowerCase();
+        var shown = 0;
+        rows.forEach(function (row) {
+          var mode = row.getAttribute("data-mode") || "";
+          var text = (row.getAttribute("data-search") || "").toLowerCase();
+          var okMode = activeMode === "all" || mode === activeMode;
+          var visible = okMode && (!q || text.indexOf(q) !== -1);
+          row.style.display = visible ? "" : "none";
+          if (visible) shown += 1;
+        });
+        if (badge) badge.textContent = shown + " of " + rows.length + " shown";
+      }
+
+      modeButtons.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activeMode = btn.getAttribute("data-run-mode-filter") || "all";
+          modeButtons.forEach(function (b) { b.classList.toggle("on", b === btn); });
+          apply();
+        });
+      });
+      if (search) search.addEventListener("input", apply);
+      apply();
+    })();
+  </script>
 {% endblock %}

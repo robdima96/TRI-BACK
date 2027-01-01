@@ -2,7 +2,7 @@
 
 Run from Evaluation/:
   uvicorn app:app --reload --port 8765
-Then open http://127.0.0.1:8001 is the bot; this app is http://127.0.0.1:8765
+Then open http://127.0.0.1:8765 (the bot runs at http://127.0.0.1:8001).
 """
 
 from __future__ import annotations
@@ -10,11 +10,13 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -30,11 +32,16 @@ from eval_config import DialogueConfig, config_from_mapping, prompt_hash
 from eval_metrics import (
     INTERVENTION_SPEC,
     annotate_case_outcome,
+    default_ontology_index,
     display_condition,
     display_disposition,
+    extract_decoding_provenance,
     format_stop_reason,
     infer_agent_below_floor_clamped,
     suite_summary,
+    summarize_case_efficiency,
+    summarize_case_hallucination,
+    summarize_case_ignored_evidence,
     summarize_case_interventions,
 )
 from eval_render import (
@@ -46,6 +53,7 @@ from eval_render import (
     view_turns,
 )
 from eval_runner import (
+    _safe,
     execute_run,
     load_card_paths,
     patient_agent_available,
@@ -61,13 +69,17 @@ from gold_labels import (
     live_csv_sha256,
 )
 from session_index import (
+    _decide_thought_from_trace,
     build_chat_turns,
     compact_turn_for_popup,
     derive_session_duration_sec,
     extract_session_metadata,
     format_timestamp,
+    is_non_kg_mode,
     list_session_summaries,
     load_session_by_key,
+    mode_key,
+    mode_label,
     parse_timestamp,
     pretty_json,
     session_file_key,
@@ -110,6 +122,8 @@ templates.env.filters["timestamp"] = format_timestamp
 templates.env.filters["cond_label"] = display_condition
 templates.env.filters["disp_label"] = display_disposition
 templates.env.filters["stop_label"] = format_stop_reason
+templates.env.filters["mode_label"] = mode_label
+templates.env.filters["mode_key"] = mode_key
 templates.env.globals["asset_url"] = asset_url
 
 app = FastAPI(title="TRI-BACK Session Lab", docs_url="/api/docs")
@@ -170,11 +184,53 @@ def _default_prompt() -> str:
     )
 
 
+def _safe_child_dir(base: Path, raw: str) -> Path:
+    """Resolve a direct child directory under ``base``, rejecting traversal or separators."""
+    text = str(raw or "")
+    if (
+        not text
+        or not text.strip()
+        or text in {".", ".."}
+        or "/" in text
+        or "\\" in text
+        or "\x00" in text
+        or Path(text).name != text
+    ):
+        raise ValueError(f"Invalid path segment: {raw!r}")
+    base_resolved = base.resolve()
+    resolved = (base_resolved / text).resolve()
+    if resolved.parent != base_resolved:
+        raise ValueError(f"Invalid path segment: {raw!r}")
+    return resolved
+
+
+def _safe_case_dir(run_dir: Path, raw_case_id: str) -> Path:
+    """Resolve a case directory using ``_safe(case_id)`` after rejecting blank/traversal raw IDs."""
+    raw_cid = str(raw_case_id or "")
+    if (
+        not raw_cid.strip()
+        or raw_cid in {".", ".."}
+        or "/" in raw_cid
+        or "\\" in raw_cid
+        or "\x00" in raw_cid
+    ):
+        raise ValueError(f"Invalid case id: {raw_case_id!r}")
+    return _safe_child_dir(run_dir, _safe(raw_cid))
+
+
+def _safe_filename_token(raw: str) -> str:
+    """Sanitize a dynamic token for Content-Disposition filenames."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "")).strip("._")
+    return cleaned or "run"
+
+
 def _load_run(run_id: str) -> tuple[Path, DialogueConfig, str]:
-    safe = Path(run_id).name
-    run_dir = RUNS / safe
+    try:
+        run_dir = _safe_child_dir(RUNS, run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid run id.") from exc
     if not run_dir.is_dir():
-        raise HTTPException(status_code=404, detail=f"Run not found: {safe}")
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_dir.name}")
     cfg = config_from_mapping(_read_json(run_dir / "config.json", {}))
     prompt_path = run_dir / "prompt.txt"
     prompt = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else _default_prompt()
@@ -376,8 +432,9 @@ def _hydrate_suite_row(
     suite_row: dict[str, Any],
     *,
     session: dict[str, Any] | None = None,
+    ontology_index: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Ensure escalated, safety_reason, clamping, and interventions flow cleanly on legacy and new runs."""
+    """Ensure escalated, safety_reason, clamping, interventions, and study outcomes flow cleanly on legacy and new runs."""
     row = dict(suite_row)
     if "escalated" not in row:
         legacy_escalated = bool(
@@ -439,6 +496,59 @@ def _hydrate_suite_row(
         "has_rail_or_clamp": any(k in _RAIL_INTERVENTION_KEYS for k in active_keys),
         "active_keys": active_keys,
     }
+
+    # Backfill decoding provenance from raw_turns / bot_session when absent on stored row.
+    prov = extract_decoding_provenance(messages, session=session)
+    for str_key in (
+        "generator_backend",
+        "generator_model",
+        "disposition_mode",
+        "graph_version",
+        "thinking_config",
+        "effective_schema_mode",
+    ):
+        if not str(row.get(str_key) or "").strip() and prov.get(str_key):
+            row[str_key] = prov[str_key]
+        elif str_key not in row:
+            row[str_key] = prov.get(str_key, "")
+    for opt_key in ("effective_temperature", "temperature_sent", "generator_seed"):
+        if row.get(opt_key) is None and prov.get(opt_key) is not None:
+            row[opt_key] = prov[opt_key]
+        elif opt_key not in row:
+            row[opt_key] = prov.get(opt_key)
+
+    # Hydrate tokenizer-invariant efficiency counters.
+    fresh_eff = summarize_case_efficiency(messages, session=session)
+    existing_eff = row.get("efficiency") if isinstance(row.get("efficiency"), dict) else {}
+    merged_eff: dict[str, Any] = {}
+    for k in ("bot_llm_calls", "bot_prompt_chars", "bot_output_chars", "bot_reasoning_tokens"):
+        merged_eff[k] = fresh_eff[k] if fresh_eff.get(k) is not None else existing_eff.get(k)
+    has_live_text = bool(messages) or (
+        isinstance(session, dict) and bool(session.get("messages"))
+    )
+    if has_live_text:
+        merged_eff["bot_visible_words"] = fresh_eff["bot_visible_words"]
+    elif "bot_visible_words" in existing_eff:
+        merged_eff["bot_visible_words"] = existing_eff["bot_visible_words"]
+    else:
+        merged_eff["bot_visible_words"] = None
+    row["efficiency"] = merged_eff
+
+    # Hydrate Outcome 5 (hallucination) and Outcome 6 (ignored evidence).
+    mode_for_outcomes = str(row.get("disposition_mode") or "")
+    if messages or session is not None or not isinstance(row.get("hallucination"), dict):
+        row["hallucination"] = summarize_case_hallucination(
+            messages,
+            session=session,
+            disposition_mode=mode_for_outcomes,
+        )
+    if session is not None or not isinstance(row.get("ignored_evidence"), dict):
+        row["ignored_evidence"] = summarize_case_ignored_evidence(
+            str(row.get("gold_condition") or ""),
+            session=session,
+            disposition_mode=mode_for_outcomes,
+            ontology_index=ontology_index,
+        )
     return row
 
 
@@ -446,10 +556,16 @@ def _collect_run_cases(run_dir: Path, cfg: DialogueConfig) -> tuple[list[dict[st
     cases = _read_json(run_dir / "cases.json", [])
     per_case: list[dict[str, Any]] = []
     records: list[dict[str, Any]] = []
+    ontology_index = default_ontology_index()
     if isinstance(cases, list):
         for row in cases:
-            case_id = str(row.get("case_id") or "")
-            case_dir = run_dir / case_id
+            if not isinstance(row, dict):
+                continue
+            raw_cid = str(row.get("case_id") or "")
+            try:
+                case_dir = _safe_case_dir(run_dir, raw_cid)
+            except ValueError:
+                continue
             metrics = _read_json(case_dir / "metrics.json", {})
             qc = _read_json(case_dir / "qc.json", {})
             selected = _read_json(case_dir / "selected.json", {})
@@ -461,7 +577,13 @@ def _collect_run_cases(run_dir: Path, cfg: DialogueConfig) -> tuple[list[dict[st
             case_session = _load_case_session(case_dir, selected_map)
             raw_suite = metrics.get("suite") if isinstance(metrics, dict) else None
             suite_row = (
-                _hydrate_suite_row(case_dir, metrics, raw_suite, session=case_session)
+                _hydrate_suite_row(
+                    case_dir,
+                    metrics,
+                    raw_suite,
+                    session=case_session,
+                    ontology_index=ontology_index,
+                )
                 if isinstance(raw_suite, dict)
                 else None
             )
@@ -554,6 +676,52 @@ def session_detail(request: Request, file_key: str) -> HTMLResponse:
 
     graph_json = session_graph_json(data.get("graph_traversal"), session=data)
     resolved_key = str(data.get("_file_key") or file_key)
+    disposition_mode = meta["disposition_mode_key"]
+    is_non_kg = is_non_kg_mode(disposition_mode)
+
+    raw_reasoning_steps = (
+        (latest_disp.get("reasoning_steps") if isinstance(latest_disp, dict) else None)
+        or data.get("reasoning_steps")
+        or []
+    )
+    latest_reasoning_steps = [
+        {
+            "title": str(step.get("title") or "").strip(),
+            "summary": str(step.get("summary") or "").strip(),
+        }
+        for step in raw_reasoning_steps
+        if isinstance(step, dict)
+        and (str(step.get("title") or "").strip() or str(step.get("summary") or "").strip())
+    ]
+
+    orch_obj = data.get("orchestrator") if isinstance(data.get("orchestrator"), dict) else {}
+    latest_rationale = str(
+        latest_brief.get("agent_triage_reason")
+        or (latest_disp.get("decide_thought") if isinstance(latest_disp, dict) else "")
+        or _decide_thought_from_trace(
+            latest_disp.get("agent_trace") if isinstance(latest_disp, dict) else None
+        )
+        or _decide_thought_from_trace(data.get("agent_trace"))
+        or orch_obj.get("decide_thought")
+        or ""
+    ).strip()
+
+    if (
+        disposition_mode == "free_llm"
+        and len(latest_reasoning_steps) == 1
+        and latest_rationale
+        and latest_reasoning_steps[0].get("summary") == latest_rationale
+    ):
+        latest_reasoning_steps = []
+
+    has_agent_trace = bool(
+        data.get("agent_trace")
+        or orch_obj.get("agent_trace")
+        or any(
+            isinstance(h, dict) and h.get("agent_trace")
+            for h in (data.get("orchestrator_history") or [])
+        )
+    )
 
     return templates.TemplateResponse(
         request,
@@ -561,6 +729,12 @@ def session_detail(request: Request, file_key: str) -> HTMLResponse:
         {
             "data": data,
             "meta": meta,
+            "disposition_mode": disposition_mode,
+            "is_non_kg": is_non_kg,
+            "latest_reasoning_steps": latest_reasoning_steps,
+            "latest_rationale": latest_rationale,
+            "api_calls": meta["api_calls"],
+            "reasoning_tokens": meta["reasoning_tokens"],
             "duration_sec": duration_sec,
             "turns": turns,
             "chart": chart,
@@ -579,7 +753,7 @@ def session_detail(request: Request, file_key: str) -> HTMLResponse:
             "kg_board": kg_board,
             "bayesian_context": bayesian_context,
             "factor_audit": data.get("factor_matching_audit"),
-            "has_agent_trace": bool(data.get("agent_trace")),
+            "has_agent_trace": has_agent_trace,
             "has_graph_traversal": bool(data.get("graph_traversal")),
             "graph_json": graph_json,
             "consultation_phase": meta["consultation_phase"],
@@ -611,6 +785,7 @@ def chat_page(request: Request, session_id: str = "") -> HTMLResponse:
     sid = session_id.strip()
     activity = ""
     resolved_key = ""
+    session_mode = ""
     if sid:
         data = load_session_by_key(sid)
         if data:
@@ -618,7 +793,9 @@ def chat_page(request: Request, session_id: str = "") -> HTMLResponse:
             turns = [{**t, "popup": compact_turn_for_popup(t)} for t in raw_turns]
             activity = str(data.get("_activity_display") or "")
             resolved_key = str(data.get("_file_key") or sid)
+            session_mode = extract_session_metadata(data).get("disposition_mode_key") or ""
     cfg, _prompt = _global_settings()
+    disposition_mode = mode_key(session_mode or cfg.disposition_mode)
     return templates.TemplateResponse(
         request,
         "chat.html",
@@ -628,6 +805,7 @@ def chat_page(request: Request, session_id: str = "") -> HTMLResponse:
             "turns": turns,
             "activity": activity,
             "bot_url": cfg.bot_url,
+            "disposition_mode": disposition_mode,
             "error": "",
             **_knob_context(),
         },
@@ -643,8 +821,9 @@ def chat_send(
 
     text = message.strip()
     sid = session_id.strip() or f"lab_{uuid.uuid4().hex[:12]}"
+    encoded_sid = quote(sid, safe="")
     if not text:
-        return RedirectResponse(url=f"/chat?session_id={sid}", status_code=303)
+        return RedirectResponse(url=f"/chat?session_id={encoded_sid}", status_code=303)
     cfg = DialogueConfig()
     saved = OUTPUTS / "last_config.json"
     if saved.is_file():
@@ -683,7 +862,7 @@ def chat_send(
             status_code=502,
             detail=f"Bot chat failed at {cfg.bot_url}: {exc}",
         ) from exc
-    return RedirectResponse(url=f"/chat?session_id={sid}", status_code=303)
+    return RedirectResponse(url=f"/chat?session_id={encoded_sid}", status_code=303)
 
 
 @app.get("/runs", response_class=HTMLResponse)
@@ -698,18 +877,29 @@ def runs_page(request: Request) -> HTMLResponse:
                 status = {}
             cases = _read_json(path / "cases.json", [])
             run_cfg = config_from_mapping(_read_json(path / "config.json", {}))
+            manifest = _load_run_manifest(path)
             when, sort_ts = _run_when(path, status)
 
             suite_records: list[dict[str, Any]] = []
             if isinstance(cases, list):
                 for row in cases:
-                    cid = str(row.get("case_id") or "")
-                    case_dir = path / cid
+                    if not isinstance(row, dict):
+                        continue
+                    raw_cid = str(row.get("case_id") or "")
+                    try:
+                        case_dir = _safe_case_dir(path, raw_cid)
+                    except ValueError:
+                        continue
                     m = _read_json(case_dir / "metrics.json", {})
                     if isinstance(m, dict) and isinstance(m.get("suite"), dict):
                         suite_records.append(_hydrate_suite_row(case_dir, m, m["suite"]))
             summary = suite_summary(suite_records) if suite_records else None
             meta = (summary or {}).get("run_metadata") or {}
+            run_mode = mode_key(
+                meta.get("disposition_mode")
+                or manifest.get("disposition_mode")
+                or run_cfg.disposition_mode
+            )
 
             rows.append(
                 {
@@ -720,7 +910,7 @@ def runs_page(request: Request) -> HTMLResponse:
                     "when": when,
                     "sort_ts": sort_ts,
                     "model": meta.get("generator_model") or "",
-                    "disposition_mode": meta.get("disposition_mode") or run_cfg.disposition_mode,
+                    "disposition_mode": run_mode,
                     "cond_acc": (summary or {}).get("condition", {}).get("accuracy"),
                     "disp_acc": (summary or {}).get("disposition", {}).get("accuracy"),
                     "n_scored": (summary or {}).get("n_scored", 0),
@@ -777,7 +967,12 @@ async def runs_create(request: Request) -> RedirectResponse:
     missing = [str(path) for path in paths if not path.exists()]
     if missing:
         raise HTTPException(status_code=400, detail="Card path not found: " + ", ".join(missing))
-    loaded = load_card_paths(paths)
+    try:
+        loaded = load_card_paths(paths)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Could not read OSCE card JSON: {exc}"
+        ) from exc
     stub_on = allow_stub.strip().lower() in {"1", "true", "on", "yes"}
     if "backend" in form or "prompt" in form:
         cfg = _form_config(form, allow_stub=stub_on, base=_global_settings()[0])
@@ -886,11 +1081,25 @@ def metrics_page(request: Request, run_id: str) -> HTMLResponse:
     when, _sort_ts = _run_when(run_dir, status)
     run_gold_sha = str(manifest.get("gold_csv_sha256") or "")
     current_gold_sha = live_csv_sha256(_validated_csv_path()) or ""
+    suite_meta = (suite.get("run_metadata") or {}) if isinstance(suite, dict) else {}
+    prov_obj = manifest.get("bot_provenance") if isinstance(manifest.get("bot_provenance"), dict) else {}
+    prov_toggles = (
+        prov_obj.get("config_toggles")
+        if isinstance(prov_obj.get("config_toggles"), dict)
+        else {}
+    )
+    disposition_mode = mode_key(
+        suite_meta.get("disposition_mode")
+        or manifest.get("disposition_mode")
+        or cfg.disposition_mode
+        or prov_toggles.get("disposition_mode")
+    )
+    is_non_kg = is_non_kg_mode(disposition_mode)
     return templates.TemplateResponse(
         request,
         "metrics.html",
         {
-            "run_id": Path(run_id).name,
+            "run_id": run_dir.name,
             "cfg": cfg.to_dict(),
             "prompt": prompt,
             "status": status,
@@ -898,6 +1107,8 @@ def metrics_page(request: Request, run_id: str) -> HTMLResponse:
             "cases": per_case,
             "suite": suite,
             "manifest": manifest,
+            "disposition_mode": disposition_mode,
+            "is_non_kg": is_non_kg,
             "card_files": [path.name for path, _card in _card_list(run_dir)],
             "busy": run_is_busy(),
             "patient_ready": patient_agent_available(),
@@ -916,7 +1127,8 @@ def export_run_json(run_id: str) -> Response:
     status = reconcile_run_status(run_dir)
     per_case, suite = _collect_run_cases(run_dir, cfg)
     manifest = _load_run_manifest(run_dir)
-    safe_id = Path(run_id).name
+    safe_id = run_dir.name
+    filename_token = _safe_filename_token(safe_id)
     payload = {
         "run_id": safe_id,
         "status": status,
@@ -941,7 +1153,9 @@ def export_run_json(run_id: str) -> Response:
     }
     return JSONResponse(
         content=payload,
-        headers={"Content-Disposition": f'attachment; filename="triback_run_{safe_id}.json"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="triback_run_{filename_token}.json"'
+        },
     )
 
 
@@ -949,7 +1163,7 @@ def export_run_json(run_id: str) -> Response:
 def export_run_csv(run_id: str) -> Response:
     run_dir, cfg, _prompt = _load_run(run_id)
     per_case, _suite = _collect_run_cases(run_dir, cfg)
-    safe_id = Path(run_id).name
+    filename_token = _safe_filename_token(run_dir.name)
 
     buf = io.StringIO()
     fields = [
@@ -976,10 +1190,23 @@ def export_run_csv(run_id: str) -> Response:
         "tokens_bot",
         "tokens_patient",
         "tokens_total",
+        "hallucinated_any",
+        "hallucinated_count",
+        "ignored_evidence_share",
+        "ignored_evidence_closed_none",
+        "bot_llm_calls",
+        "bot_prompt_chars",
+        "bot_output_chars",
+        "bot_reasoning_tokens",
+        "bot_visible_words",
         "generator_backend",
         "generator_model",
         "disposition_mode",
         "graph_version",
+        "effective_temperature",
+        "thinking_config",
+        "effective_schema_mode",
+        "generator_seed",
         "sim_gate_pass",
     ]
     writer = csv.DictWriter(buf, fieldnames=fields)
@@ -989,6 +1216,10 @@ def export_run_csv(run_id: str) -> Response:
         o = c.get("outcome") or {}
         iv = c.get("interventions") if isinstance(c.get("interventions"), dict) else {}
         tok = s.get("tokens") if isinstance(s.get("tokens"), dict) else {}
+        eff = s.get("efficiency") if isinstance(s.get("efficiency"), dict) else {}
+        hal = s.get("hallucination") if isinstance(s.get("hallucination"), dict) else {}
+        ie = s.get("ignored_evidence") if isinstance(s.get("ignored_evidence"), dict) else {}
+        ie_applicable = bool(ie.get("applicable"))
         writer.writerow(
             {
                 "case_id": c.get("case_id") or "",
@@ -1014,17 +1245,40 @@ def export_run_csv(run_id: str) -> Response:
                 "tokens_bot": tok.get("bot") if tok.get("bot") is not None else "",
                 "tokens_patient": tok.get("patient") if tok.get("patient") is not None else "",
                 "tokens_total": tok.get("total") if tok.get("total") is not None else "",
+                "hallucinated_any": bool(hal.get("any")) if hal else "",
+                "hallucinated_count": hal.get("count") if hal.get("count") is not None else "",
+                "ignored_evidence_share": (
+                    ie.get("unclosed_share")
+                    if ie_applicable and ie.get("unclosed_share") is not None
+                    else ""
+                ),
+                "ignored_evidence_closed_none": (
+                    bool(ie.get("closed_none"))
+                    if ie_applicable and ie.get("closed_none") is not None
+                    else ""
+                ),
+                "bot_llm_calls": eff.get("bot_llm_calls") if eff.get("bot_llm_calls") is not None else "",
+                "bot_prompt_chars": eff.get("bot_prompt_chars") if eff.get("bot_prompt_chars") is not None else "",
+                "bot_output_chars": eff.get("bot_output_chars") if eff.get("bot_output_chars") is not None else "",
+                "bot_reasoning_tokens": eff.get("bot_reasoning_tokens") if eff.get("bot_reasoning_tokens") is not None else "",
+                "bot_visible_words": eff.get("bot_visible_words") if eff.get("bot_visible_words") is not None else "",
                 "generator_backend": s.get("generator_backend") or "",
                 "generator_model": s.get("generator_model") or "",
                 "disposition_mode": s.get("disposition_mode") or "",
                 "graph_version": s.get("graph_version") or "",
+                "effective_temperature": s.get("effective_temperature") if s.get("effective_temperature") is not None else "",
+                "thinking_config": s.get("thinking_config") or "",
+                "effective_schema_mode": s.get("effective_schema_mode") or "",
+                "generator_seed": s.get("generator_seed") if s.get("generator_seed") is not None else "",
                 "sim_gate_pass": bool(c.get("pass")),
             }
         )
     return Response(
         content=buf.getvalue(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="triback_run_{safe_id}.csv"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="triback_run_{filename_token}.csv"'
+        },
     )
 
 
@@ -1036,16 +1290,17 @@ async def run_again(run_id: str, request: Request) -> RedirectResponse:
     action = str(form.get("action") or "")
     cfg = _form_config(form, allow_stub=None, base=saved_cfg)
     _save_inputs(run_dir, cfg, prompt, preserve_provenance=(action == "save_prompt"))
+    encoded_run_id = quote(run_dir.name, safe="")
     if action == "save_prompt":
         DEFAULT_PROMPT.parent.mkdir(parents=True, exist_ok=True)
         DEFAULT_PROMPT.write_text(prompt, encoding="utf-8")
-        return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics", status_code=303)
+        return RedirectResponse(url=f"/runs/{encoded_run_id}/metrics", status_code=303)
     _write_json(OUTPUTS / "last_config.json", cfg.to_dict())
     try:
         _start(run_dir, cfg, prompt)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics", status_code=303)
+    return RedirectResponse(url=f"/runs/{encoded_run_id}/metrics", status_code=303)
 
 
 @app.get("/runs/{run_id}/status")
@@ -1098,7 +1353,7 @@ async def upload_cards(run_id: str, request: Request) -> RedirectResponse:
     gold_sha = _require_fresh_validated_gold(loaded)
     _write_json(run_dir / "card_paths.json", [str(path) for path, _card in loaded])
     _record_gold_provenance(run_dir, csv_sha256=gold_sha, card_count=len(loaded))
-    return RedirectResponse(url=f"/runs/{Path(run_id).name}/metrics", status_code=303)
+    return RedirectResponse(url=f"/runs/{quote(run_dir.name, safe='')}/metrics", status_code=303)
 
 
 _ARM_DOWNLOAD_MAP: dict[str, tuple[int, str, str]] = {
@@ -1125,8 +1380,13 @@ def _load_case_session(case_dir: Path, selected: dict[str, Any] | None) -> dict[
     if isinstance(session, dict):
         return session
     attempt = (selected or {}).get("attempt")
+    candidates: list[Path] = []
     if isinstance(attempt, int) and attempt > 0:
-        fallback = case_dir / f"attempt_{attempt:02d}" / "bot_session.json"
+        candidates.append(case_dir / f"attempt_{attempt:02d}" / "bot_session.json")
+    candidates.append(case_dir / "bot_session.json")
+    if not (isinstance(attempt, int) and attempt > 0):
+        candidates.append(case_dir / "attempt_01" / "bot_session.json")
+    for fallback in candidates:
         loaded = _read_json(fallback, None)
         if isinstance(loaded, dict):
             return loaded
@@ -1150,7 +1410,10 @@ def download_arm_file(run_id: str, case_id: str, name: str) -> Response:
     if name not in allowed:
         raise HTTPException(status_code=404, detail="Unknown file.")
     run_dir, _cfg, _prompt = _load_run(run_id)
-    case_dir = run_dir / Path(case_id).name
+    try:
+        case_dir = _safe_case_dir(run_dir, case_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid case id.") from exc
     path = case_dir / name
 
     arm_spec = _ARM_DOWNLOAD_MAP.get(name)
@@ -1191,12 +1454,15 @@ def download_arm_file(run_id: str, case_id: str, name: str) -> Response:
 def arm_page(request: Request, run_id: str, case_id: str, arm: int) -> HTMLResponse:
     if arm not in ARM_LABELS:
         raise HTTPException(status_code=404, detail="Arm must be 1, 2, or 3.")
-    run_dir, _cfg, _prompt = _load_run(run_id)
+    run_dir, cfg, _prompt = _load_run(run_id)
     status = reconcile_run_status(run_dir)
     if not isinstance(status, dict):
         status = {}
     when, _sort_ts = _run_when(run_dir, status)
-    case_dir = run_dir / Path(case_id).name
+    try:
+        case_dir = _safe_case_dir(run_dir, case_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid case id.") from exc
     payload = _read_json(case_dir / "raw_turns.json", {})
     messages = payload.get("messages") or []
     selected = _read_json(case_dir / "selected.json", {})
@@ -1237,13 +1503,21 @@ def arm_page(request: Request, run_id: str, case_id: str, arm: int) -> HTMLRespo
         else None
     )
     outcome = annotate_case_outcome(suite_row)
+    manifest = _load_run_manifest(run_dir)
+    disposition_mode = mode_key(
+        (suite_row.get("disposition_mode") if isinstance(suite_row, dict) else "")
+        or (extract_session_metadata(session).get("disposition_mode") if isinstance(session, dict) else "")
+        or manifest.get("disposition_mode")
+        or cfg.disposition_mode
+    )
+    is_non_kg = is_non_kg_mode(disposition_mode)
     return templates.TemplateResponse(
         request,
         "arm.html",
         {
-            "run_id": Path(run_id).name,
+            "run_id": run_dir.name,
             "run_when": when,
-            "case_id": Path(case_id).name,
+            "case_id": case_dir.name,
             "arm": arm,
             "arm_label": ARM_LABELS[arm],
             "turns": turns,
@@ -1252,6 +1526,8 @@ def arm_page(request: Request, run_id: str, case_id: str, arm: int) -> HTMLRespo
             "metrics": metrics,
             "suite_row": suite_row if isinstance(suite_row, dict) else None,
             "outcome": outcome,
+            "disposition_mode": disposition_mode,
+            "is_non_kg": is_non_kg,
             "selected": selected,
             "qc": _read_json(case_dir / "qc.json", {}),
         },

@@ -1,6 +1,7 @@
 # Cloud Build context for the TRI-BACK bot image (Dockerfile.bot).
 .git/
 .cursor/
+**/.env
 **/.venv/
 **/__pycache__/
 **/.pytest_cache/
@@ -30,5 +31,15 @@ bot/Knowledge Base/
 bot/docs/
 bot/scripts/
 bot/tests/
+bot/app/services/public_host/.env.public
+bot/app/services/public_host/.run/
+bot/app/services/public_host/cloud_run/.env.cloud
+bot/app/services/public_host/cloud_run/.env.cloud.example
+bot/app/services/public_host/cloud_run/*.md
+bot/app/services/public_host/cloud_run/*.local.ps1
+
+**/*.db
+**/*.db-*
+**/*.sqlite*
 
 # Keep bot/pyproject.toml, README.md, and bot/app for Dockerfile.bot

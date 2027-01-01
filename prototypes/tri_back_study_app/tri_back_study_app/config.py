@@ -89,8 +89,12 @@ PUBLIC_ACCESS = _env_bool("TRI_BACK_PUBLIC_ACCESS", False)
 # 7 days local; 12 hours when public HTTPS share link is active.
 SESSION_COOKIE_MAX_AGE = 12 * 60 * 60 if PUBLIC_ACCESS else 7 * 24 * 60 * 60
 
-# Arm 3 frozen graph display style config.
-VALID_GRAPH_STYLES: tuple[str, ...] = ("basic", "tree", "replay")
+# Arm 3 graph display style config.
+# Archived multi-view modes ("tree", "replay") are preserved below and in
+# archive/graph_inline_multiview.js; the study app renders only the single
+# radial graph view without a mode switcher.
+# VALID_GRAPH_STYLES: tuple[str, ...] = ("basic", "tree", "replay")
+VALID_GRAPH_STYLES: tuple[str, ...] = ("basic",)
 
 
 def normalize_graph_style(raw: str | None, default: str = "basic") -> str:
@@ -104,9 +108,9 @@ def normalize_graph_style(raw: str | None, default: str = "basic") -> str:
 GRAPH_DEFAULT_STYLE = normalize_graph_style(
     env_lookup("TRI_BACK_GRAPH_STYLE"), "basic"
 )
-# When True, hides the Basic/Tree/Replay switcher in the Study App and locks
-# participants to GRAPH_DEFAULT_STYLE.
-GRAPH_STYLE_LOCK = _env_bool("TRI_BACK_GRAPH_STYLE_LOCK", False)
+# Locked to True so the study app displays a single graph view without mode options.
+# GRAPH_STYLE_LOCK = _env_bool("TRI_BACK_GRAPH_STYLE_LOCK", False)
+GRAPH_STYLE_LOCK = _env_bool("TRI_BACK_GRAPH_STYLE_LOCK", True)
 
 # Hosted study UI must send the same Bearer key the bot requires.
 if PUBLIC_ACCESS and not BOT_API_KEY:

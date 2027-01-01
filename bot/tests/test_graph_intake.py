@@ -6,6 +6,12 @@ import pytest
 from langchain_core.messages import HumanMessage
 
 from app.orchestrator.graph import build_chat_graph
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def test_first_turn_asks_intake_question(monkeypatch: pytest.MonkeyPatch):
@@ -39,13 +45,13 @@ def test_first_turn_asks_intake_question(monkeypatch: pytest.MonkeyPatch):
                 "triage_level": "",
                 "cited_factors": [],
                 "rationale": "Age is an open HPI slot.",
+                "draft_response": "How old are you?",
             }
         ),
         json.dumps(
             {
+                "critique": "Direct plain-language age question.",
                 "patient_response": "How old are you?",
-                "named_factors": [],
-                "named_conditions": [],
             }
         ),
     ]

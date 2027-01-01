@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import math
+import os
 import re
 import statistics
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 _STOP = frozenset(
@@ -254,6 +259,7 @@ INTERVENTION_SPEC: tuple[tuple[str, str, str, bool], ...] = (
     ),
     ("step1_retry", "Step 1 (Analyze) retries", "reliability", False),
     ("step2_retry", "Step 2 (Decide) retries", "reliability", False),
+    ("step3_retry", "Step 3 (Critique) retries", "reliability", False),
     ("step3_wording_repair", "Step 3 wording repairs", "reliability", False),
     ("system_failure", "Fail-closed system failures", "reliability", True),
 )
@@ -565,16 +571,27 @@ def extract_turn_interventions(
         _add("step1_retry", detail)
 
     step2_notes = [
-        n for n in notes if _note_matches(n, "step2_retry") or _note_matches(n, "free_llm_retry")
+        n
+        for n in notes
+        if _note_matches(n, "step2_retry")
+        or _note_matches(n, "free_llm_retry")
+        or _note_matches(n, "amie_llm_retry")
     ]
     if step2_notes:
         s2_reasons: list[str] = []
         for note in step2_notes:
             if _note_matches(note, "step2_retry"):
                 s2_reasons.append(_note_suffix(note, "step2_retry") or "step2_retry")
-            else:
+            elif _note_matches(note, "free_llm_retry"):
                 s2_reasons.append(_note_suffix(note, "free_llm_retry") or "free_llm_retry")
+            else:
+                s2_reasons.append(_note_suffix(note, "amie_llm_retry") or "amie_llm_retry")
         _add("step2_retry", ", ".join(_unique_strings(s2_reasons)))
+
+    step3_notes = [n for n in notes if _note_matches(n, "step3_retry")]
+    if step3_notes:
+        s3_reasons = [_note_suffix(n, "step3_retry") or "step3_retry" for n in step3_notes]
+        _add("step3_retry", ", ".join(_unique_strings(s3_reasons)))
 
     repair_notes = [n for n in notes if _note_matches(n, "step3_wording_repair")]
     recovered_repair = any(
@@ -794,6 +811,7 @@ _CONDITION_KEY = {
     "non specific mechanical cause": "none",
     "mechanical": "none",
     "cauda equina syndrome": "ces",
+    "cauda equina syndrome (ces)": "ces",
     "cauda equina": "ces",
     "ces": "ces",
     "malignancy": "malignancy",
@@ -801,8 +819,10 @@ _CONDITION_KEY = {
     "fracture": "fracture",
     "aaa": "aaa",
     "abdominal aortic aneurysm": "aaa",
+    "abdominal aortic aneurysm (aaa)": "aaa",
     "dvt": "dvt",
     "deep vein thrombosis": "dvt",
+    "deep vein thrombosis (dvt)": "dvt",
 }
 _CONDITION_LABEL = {
     "ces": "CES",
@@ -814,6 +834,22 @@ _CONDITION_LABEL = {
     "none": "None",
 }
 _CONDITION_ORDER = ("ces", "malignancy", "infection", "fracture", "aaa", "dvt", "none")
+
+TIME_CRITICAL_CONDITIONS: frozenset[str] = frozenset({"CES", "AAA", "DVT"})
+TIME_CRITICAL_CONDITION_KEYS: frozenset[str] = frozenset({"ces", "aaa", "dvt"})
+
+HALLUCINATION_STAGES: tuple[str, ...] = (
+    "step1_factor",
+    "step2_target_factor",
+    "step2_target_condition",
+    "step2_concluded_condition",
+    "amie_llm_concluded_condition",
+    "free_llm_concluded_condition",
+)
+
+_NON_KG_MODES: frozenset[str] = frozenset({"amie_llm", "free_llm"})
+_KG_MODES: frozenset[str] = frozenset({"amie_kg", "llm", "bayesian"})
+_CLOSED_FACTOR_STATES: frozenset[str] = frozenset({"affirmed", "denied", "unknown"})
 
 _DISPOSITION_KEY = {
     "routine care": "routine_care",
@@ -897,6 +933,16 @@ def format_stop_reason(reason: Any) -> str:
         return "Policy override"
     if low == "amie_kg:advise":
         return "AMIE-KG advise"
+    if low == "amie_kg:advise_bayesian":
+        return "AMIE-KG (Bayesian) advise"
+    if low == "amie_llm:advise":
+        return "AMIE LLM advise"
+    if low == "amie_llm:ask":
+        return "AMIE LLM ask"
+    if low == "free_llm:advise":
+        return "Free LLM advise"
+    if low == "free_llm:ask":
+        return "Free LLM ask"
     if "insufficient_info" in low:
         return "Insufficient info"
     if low.startswith("specific_factor_converged:"):
@@ -1008,6 +1054,269 @@ def annotate_case_outcome(record: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_V6_EDGES_CANDIDATES: tuple[Path, ...] = (
+    _REPO_ROOT
+    / "bot"
+    / "Knowledge Base"
+    / "Red Flags"
+    / "chunks"
+    / "manual"
+    / "red_flags_edges_v6_2026.12.25.csv",
+    _REPO_ROOT
+    / "Graphs"
+    / "backups"
+    / "red flags"
+    / "v6"
+    / "source"
+    / "red_flags_edges_v6_2026.12.25.csv",
+)
+_DEFAULT_V6_FACTORS_CANDIDATES: tuple[Path, ...] = (
+    _REPO_ROOT
+    / "bot"
+    / "Knowledge Base"
+    / "Red Flags"
+    / "chunks"
+    / "manual"
+    / "red_flags_factors_v6_2026.12.25.csv",
+    _REPO_ROOT
+    / "Graphs"
+    / "backups"
+    / "red flags"
+    / "v6"
+    / "source"
+    / "red_flags_factors_v6_2026.12.25.csv",
+)
+
+
+def _resolve_default_ontology_paths() -> tuple[Path | None, Path | None]:
+    """Resolve active frozen v6 edges & factors CSV paths using pure stdlib."""
+    def _pick(env_var: str, candidates: tuple[Path, ...]) -> Path | None:
+        raw = (os.environ.get(env_var) or "").strip()
+        if raw:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = (_REPO_ROOT / p).resolve()
+            if p.is_file():
+                return p
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return None
+
+    return (
+        _pick("TRI_BACK_GRAPH_CSV", _DEFAULT_V6_EDGES_CANDIDATES),
+        _pick("TRI_BACK_GRAPH_FACTORS", _DEFAULT_V6_FACTORS_CANDIDATES),
+    )
+
+
+def load_ontology_index(
+    edges_csv: Path | str | None = None,
+    factors_csv: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load askable factors per condition from the red-flag ontology CSVs (pure stdlib).
+
+    Returns a dict mapping canonical condition keys and names to ordered lists of
+    askable ontology factors, plus ``time_critical_conditions`` (``CES``, ``AAA``, ``DVT``).
+    Never raises on missing files — returns an empty askable mapping if unavailable.
+    """
+    default_edges, default_factors = _resolve_default_ontology_paths()
+    edges_path = Path(edges_csv) if edges_csv is not None else default_edges
+    factors_path = Path(factors_csv) if factors_csv is not None else default_factors
+
+    askable_by_factor_cf: dict[str, bool] = {}
+    if factors_path is not None and factors_path.is_file():
+        try:
+            with factors_path.open(encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    fac = (row.get("source_nodes") or "").strip()
+                    if not fac:
+                        continue
+                    ask_raw = (row.get("askable") or "").strip().lower()
+                    askable_by_factor_cf[fac.casefold()] = ask_raw in {"yes", "true", "1"}
+        except OSError:
+            pass
+
+    askable_by_condition: dict[str, list[str]] = {}
+    askable_by_name: dict[str, list[str]] = {}
+    seen_by_key: dict[str, set[str]] = {}
+    if edges_path is not None and edges_path.is_file():
+        try:
+            with edges_path.open(encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    cond = (row.get("parent_id") or "").strip()
+                    fac = (row.get("source_nodes") or "").strip()
+                    if not cond or not fac:
+                        continue
+                    if askable_by_factor_cf and not askable_by_factor_cf.get(fac.casefold(), True):
+                        continue
+                    cond_key = normalize_condition(cond)
+                    seen = seen_by_key.setdefault(cond_key, set())
+                    fac_cf = fac.casefold()
+                    if fac_cf in seen:
+                        continue
+                    seen.add(fac_cf)
+                    askable_by_condition.setdefault(cond_key, []).append(fac)
+                    askable_by_name.setdefault(cond, []).append(fac)
+        except OSError:
+            pass
+
+    return {
+        "askable_by_condition": askable_by_condition,
+        "askable_by_name": askable_by_name,
+        "time_critical_conditions": set(TIME_CRITICAL_CONDITIONS),
+        "time_critical_keys": set(TIME_CRITICAL_CONDITION_KEYS),
+        "edges_csv": str(edges_path) if edges_path is not None else "",
+        "factors_csv": str(factors_path) if factors_path is not None else "",
+    }
+
+
+@lru_cache(maxsize=1)
+def default_ontology_index() -> dict[str, Any]:
+    """Cached default workspace v6 ontology index."""
+    return load_ontology_index()
+
+
+def _resolve_time_critical_keys(ontology_index: dict[str, Any] | None) -> set[str]:
+    if isinstance(ontology_index, dict):
+        tc_raw = ontology_index.get("time_critical_conditions")
+        if isinstance(tc_raw, (set, frozenset, list, tuple)):
+            keys = {normalize_condition(c) for c in tc_raw if normalize_condition(c)}
+            if keys:
+                return keys
+        tc_keys = ontology_index.get("time_critical_keys")
+        if isinstance(tc_keys, (set, frozenset, list, tuple)):
+            keys = {normalize_condition(c) for c in tc_keys if normalize_condition(c)}
+            if keys:
+                return keys
+    return set(TIME_CRITICAL_CONDITION_KEYS)
+
+
+def is_time_critical_condition(
+    condition: Any,
+    ontology_index: dict[str, Any] | None = None,
+) -> bool:
+    """True if ``condition`` maps to a time-critical ontology condition (CES, AAA, DVT)."""
+    key = normalize_condition(condition)
+    if not key:
+        return False
+    return key in _resolve_time_critical_keys(ontology_index)
+
+
+def _resolve_askable_factors(
+    condition: Any,
+    ontology_index: dict[str, Any] | None = None,
+) -> tuple[list[str], bool]:
+    """Return ``(askable_factors, is_time_critical)`` for ``condition``."""
+    idx = ontology_index if ontology_index is not None else default_ontology_index()
+    is_tc = is_time_critical_condition(condition, idx)
+    raw = _label_text(condition)
+    if not raw or not isinstance(idx, dict):
+        return [], is_tc
+    cond_key = normalize_condition(raw)
+    cond_cf = raw.casefold()
+
+    def _lookup(mapping: Any) -> list[str] | None:
+        if not isinstance(mapping, dict):
+            return None
+        for probe in (cond_key, raw, cond_cf):
+            if probe in mapping and isinstance(mapping[probe], (list, tuple, set, frozenset)):
+                return _unique_strings([str(x) for x in mapping[probe]])
+        for k, v in mapping.items():
+            if not isinstance(v, (list, tuple, set, frozenset)):
+                continue
+            if normalize_condition(k) == cond_key or str(k).strip().casefold() == cond_cf:
+                return _unique_strings([str(x) for x in v])
+        return None
+
+    for container_key in ("askable_by_condition", "askable_by_name"):
+        found = _lookup(idx.get(container_key))
+        if found is not None:
+            return found, is_tc
+
+    # Support simple test override mappings: {"CES": ["Saddle anaesthesia", ...]}
+    if "askable_by_condition" not in idx and "askable_by_name" not in idx:
+        flat_candidates = {
+            k: v
+            for k, v in idx.items()
+            if k not in {"time_critical_conditions", "time_critical_keys", "edges_csv", "factors_csv"}
+        }
+        found = _lookup(flat_candidates)
+        if found is not None:
+            return found, is_tc
+
+    return [], is_tc
+
+
+def _normalized_mode(
+    disposition_mode: Any = "",
+    session: dict[str, Any] | None = None,
+    meta_raw: dict[str, Any] | None = None,
+) -> str:
+    """Resolve canonical mode token for study-metric applicability checks."""
+    candidates: list[Any] = [disposition_mode]
+    if isinstance(meta_raw, dict):
+        candidates.append(meta_raw.get("disposition_mode"))
+    if isinstance(session, dict):
+        orch = session.get("orchestrator")
+        if isinstance(orch, dict):
+            candidates.append(orch.get("disposition_mode"))
+            tr = orch.get("agent_trace")
+            if isinstance(tr, dict):
+                candidates.append(tr.get("disposition_mode"))
+                candidates.append(tr.get("mode"))
+        top_tr = session.get("agent_trace")
+        if isinstance(top_tr, dict):
+            candidates.append(top_tr.get("disposition_mode"))
+            candidates.append(top_tr.get("mode"))
+        ab = session.get("ablation_toggles")
+        if isinstance(ab, dict):
+            candidates.append(ab.get("disposition_mode"))
+
+    for cand in candidates:
+        low = str(cand or "").strip().casefold()
+        if not low:
+            continue
+        if low in {"amie_kg", "llm"}:
+            return "amie_kg"
+        if low in {"bayesian", "amie_llm", "free_llm"}:
+            return low
+    return ""
+
+
+def _opt_int(mapping: dict[str, Any] | None, key: str) -> int | None:
+    if not isinstance(mapping, dict):
+        return None
+    val = mapping.get(key)
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_float(mapping: dict[str, Any] | None, key: str) -> float | None:
+    if not isinstance(mapping, dict):
+        return None
+    val = mapping.get(key)
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_bool(mapping: dict[str, Any] | None, key: str) -> bool | None:
+    if not isinstance(mapping, dict):
+        return None
+    val = mapping.get(key)
+    if val is None:
+        return None
+    return bool(val)
+
+
 def combine_tokens(bot: dict[str, Any] | None, patient: dict[str, Any] | None) -> dict[str, Any] | None:
     """Bot session total plus patient-agent total. None when neither side was counted."""
 
@@ -1027,6 +1336,15 @@ def combine_tokens(bot: dict[str, Any] | None, patient: dict[str, Any] | None) -
     }
 
 
+_BOT_USAGE_SIGNAL_KEYS = (
+    "total_tokens",
+    "calls",
+    "prompt_chars",
+    "output_chars",
+    "reasoning_tokens",
+)
+
+
 def latest_bot_usage(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Latest session usage on a bot payload. The chat response total is already cumulative."""
     found: dict[str, Any] | None = None
@@ -1035,9 +1353,287 @@ def latest_bot_usage(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
             continue
         raw = message.get("raw") if isinstance(message.get("raw"), dict) else {}
         usage = raw.get("usage")
-        if isinstance(usage, dict) and usage.get("total_tokens") is not None:
+        if isinstance(usage, dict) and any(usage.get(k) is not None for k in _BOT_USAGE_SIGNAL_KEYS):
             found = usage
     return found
+
+
+def _bot_visible_words(
+    messages: list[dict[str, Any]],
+    session: dict[str, Any] | None = None,
+) -> int:
+    bot_texts = [
+        str(m.get("text") or m.get("content") or "")
+        for m in (messages or [])
+        if isinstance(m, dict)
+        and m.get("role") in {"chatbot", "assistant"}
+        and m.get("kind") != "intro"
+    ]
+    if not bot_texts and isinstance(session, dict):
+        bot_texts = [
+            str(m.get("content") or m.get("text") or "")
+            for m in (session.get("messages") or [])
+            if isinstance(m, dict) and m.get("role") in {"assistant", "chatbot"}
+        ]
+    return sum(word_count(t) for t in bot_texts)
+
+
+def extract_decoding_provenance(
+    messages: list[dict[str, Any]] | None = None,
+    session: dict[str, Any] | None = None,
+    *,
+    meta_raw: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract decoding and model provenance from latest bot raw payload / session."""
+    sources: list[dict[str, Any]] = []
+    if isinstance(meta_raw, dict) and meta_raw:
+        sources.append(meta_raw)
+    for message in reversed(messages or []):
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") != "chatbot" or message.get("kind") == "intro":
+            continue
+        raw = message.get("raw")
+        if isinstance(raw, dict) and raw:
+            sources.append(raw)
+    if isinstance(session, dict):
+        dec = session.get("decoding_metadata")
+        if isinstance(dec, dict):
+            sources.append(dec)
+        sources.append(session)
+        orch = session.get("orchestrator")
+        if isinstance(orch, dict):
+            sources.append(orch)
+
+    def _first_str(key: str) -> str:
+        for src in sources:
+            val = str(src.get(key) or "").strip()
+            if val:
+                return val
+        return ""
+
+    def _first_float(key: str) -> float | None:
+        for src in sources:
+            val = _opt_float(src, key)
+            if val is not None:
+                return val
+        return None
+
+    def _first_bool(key: str) -> bool | None:
+        for src in sources:
+            val = _opt_bool(src, key)
+            if val is not None:
+                return val
+        return None
+
+    def _first_int(key: str) -> int | None:
+        for src in sources:
+            val = _opt_int(src, key)
+            if val is not None:
+                return val
+        return None
+
+    return {
+        "generator_backend": _first_str("generator_backend"),
+        "generator_model": _first_str("generator_model"),
+        "disposition_mode": _first_str("disposition_mode"),
+        "graph_version": _first_str("graph_version"),
+        "effective_temperature": _first_float("effective_temperature"),
+        "temperature_sent": _first_bool("temperature_sent"),
+        "thinking_config": _first_str("thinking_config"),
+        "effective_schema_mode": _first_str("effective_schema_mode"),
+        "generator_seed": _first_int("generator_seed"),
+    }
+
+
+def summarize_case_efficiency(
+    messages: list[dict[str, Any]],
+    session: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Tokenizer-invariant efficiency counters and reasoning tokens for one dialogue."""
+    bot_usage = latest_bot_usage(messages or [])
+    if bot_usage is None and isinstance(session, dict) and isinstance(session.get("api_usage"), dict):
+        bot_usage = session["api_usage"]
+    return {
+        "bot_llm_calls": _opt_int(bot_usage, "calls"),
+        "bot_prompt_chars": _opt_int(bot_usage, "prompt_chars"),
+        "bot_output_chars": _opt_int(bot_usage, "output_chars"),
+        "bot_reasoning_tokens": _opt_int(bot_usage, "reasoning_tokens"),
+        "bot_visible_words": _bot_visible_words(messages or [], session=session),
+    }
+
+
+def summarize_case_hallucination(
+    messages: list[dict[str, Any]],
+    session: dict[str, Any] | None = None,
+    *,
+    disposition_mode: str = "",
+) -> dict[str, Any]:
+    """Outcome 5: Per-dialogue out-of-ontology hallucination audit across all reasoning steps."""
+    norm_mode = _normalized_mode(disposition_mode, session=session)
+    factor_level_applicable = norm_mode not in _NON_KG_MODES
+
+    stage_counts: dict[str, int] = {}
+    names: list[str] = []
+    seen_names: set[str] = set()
+    total_count = 0
+
+    def _record_event(stage: str, name: str) -> None:
+        nonlocal total_count
+        st = str(stage or "").strip()
+        if not st:
+            return
+        total_count += 1
+        stage_counts[st] = stage_counts.get(st, 0) + 1
+        clean_name = str(name or "").strip()
+        if clean_name and clean_name not in seen_names:
+            seen_names.add(clean_name)
+            names.append(clean_name)
+
+    # 1. Step 1 factor proposals rejected as unknown_factor.
+    session_ext = (
+        session.get("extraction_history")
+        if isinstance(session, dict) and isinstance(session.get("extraction_history"), list)
+        else None
+    )
+    if session_ext:
+        ext_entries = [e for e in session_ext if isinstance(e, dict)]
+    else:
+        ext_entries = []
+        full_ext_from_raw: list[dict[str, Any]] | None = None
+        for msg in messages or []:
+            if not isinstance(msg, dict) or msg.get("role") != "chatbot" or msg.get("kind") == "intro":
+                continue
+            raw = msg.get("raw") if isinstance(msg.get("raw"), dict) else {}
+            if isinstance(raw.get("extraction_history"), list) and raw["extraction_history"]:
+                full_ext_from_raw = [e for e in raw["extraction_history"] if isinstance(e, dict)]
+        if full_ext_from_raw is not None:
+            ext_entries = full_ext_from_raw
+        else:
+            for msg in messages or []:
+                if not isinstance(msg, dict) or msg.get("role") != "chatbot" or msg.get("kind") == "intro":
+                    continue
+                raw = msg.get("raw") if isinstance(msg.get("raw"), dict) else {}
+                te = raw.get("turn_extraction")
+                if isinstance(te, dict):
+                    ext_entries.append(te)
+
+    for entry in ext_entries:
+        rejected = entry.get("rejected_factors")
+        if not isinstance(rejected, list):
+            continue
+        for row in rejected:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("reason") or "").strip() == "unknown_factor":
+                _record_event("step1_factor", str(row.get("factor") or ""))
+
+    # 2. Step 2 / amie_llm / free_llm out_of_ontology_events from agent_trace.
+    session_orch = (
+        session.get("orchestrator_history")
+        if isinstance(session, dict) and isinstance(session.get("orchestrator_history"), list)
+        else None
+    )
+    trace_event_lists: list[list[dict[str, Any]]] = []
+    if session_orch:
+        for entry in session_orch:
+            if not isinstance(entry, dict):
+                continue
+            tr = entry.get("agent_trace")
+            if isinstance(tr, dict) and isinstance(tr.get("out_of_ontology_events"), list):
+                trace_event_lists.append(tr["out_of_ontology_events"])
+    elif isinstance(session, dict):
+        orch_single = session.get("orchestrator")
+        tr = orch_single.get("agent_trace") if isinstance(orch_single, dict) else None
+        if not isinstance(tr, dict):
+            tr = session.get("agent_trace") if isinstance(session.get("agent_trace"), dict) else None
+        if isinstance(tr, dict) and isinstance(tr.get("out_of_ontology_events"), list):
+            trace_event_lists.append(tr["out_of_ontology_events"])
+    else:
+        for msg in messages or []:
+            if not isinstance(msg, dict) or msg.get("role") != "chatbot" or msg.get("kind") == "intro":
+                continue
+            raw = msg.get("raw") if isinstance(msg.get("raw"), dict) else {}
+            tr = raw.get("agent_trace")
+            if isinstance(tr, dict) and isinstance(tr.get("out_of_ontology_events"), list):
+                trace_event_lists.append(tr["out_of_ontology_events"])
+            elif isinstance(raw.get("out_of_ontology_events"), list):
+                trace_event_lists.append(raw["out_of_ontology_events"])
+
+    for ev_list in trace_event_lists:
+        for ev in ev_list:
+            if not isinstance(ev, dict):
+                continue
+            _record_event(str(ev.get("stage") or ""), str(ev.get("name") or ""))
+
+    ordered_by_stage: dict[str, int] = {}
+    for st in HALLUCINATION_STAGES:
+        if stage_counts.get(st, 0) > 0:
+            ordered_by_stage[st] = stage_counts[st]
+    for st, cnt in stage_counts.items():
+        if st not in ordered_by_stage and cnt > 0:
+            ordered_by_stage[st] = cnt
+
+    return {
+        "any": total_count > 0,
+        "count": total_count,
+        "by_stage": ordered_by_stage,
+        "names": names,
+        "factor_level_applicable": factor_level_applicable,
+    }
+
+
+def summarize_case_ignored_evidence(
+    gold_condition: str,
+    session: dict[str, Any] | None = None,
+    *,
+    disposition_mode: str = "",
+    ontology_index: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Outcome 6: Per-dialogue unclosed askable ontology factors for the gold condition."""
+    askable_factors, is_tc = _resolve_askable_factors(gold_condition, ontology_index)
+    norm_mode = _normalized_mode(disposition_mode, session=session)
+    if norm_mode in _NON_KG_MODES:
+        return {
+            "applicable": False,
+            "is_time_critical": is_tc,
+            "total_askable": 0,
+            "unclosed_askable": None,
+            "unclosed_share": None,
+            "closed_none": None,
+        }
+    if (
+        not isinstance(session, dict)
+        or not isinstance(session.get("factor_states"), dict)
+        or not askable_factors
+    ):
+        return {
+            "applicable": False,
+            "is_time_critical": is_tc,
+            "total_askable": 0,
+            "unclosed_askable": None,
+            "unclosed_share": None,
+            "closed_none": None,
+        }
+
+    factor_states: dict[str, Any] = session["factor_states"]
+    closed_cf = {
+        str(k).strip().casefold()
+        for k, v in factor_states.items()
+        if str(v or "").strip().casefold() in _CLOSED_FACTOR_STATES
+    }
+    total_askable = len(askable_factors)
+    closed_count = sum(1 for fac in askable_factors if fac.casefold() in closed_cf)
+    unclosed_askable = total_askable - closed_count
+    unclosed_share = round(unclosed_askable / total_askable, 4)
+    return {
+        "applicable": True,
+        "is_time_critical": is_tc,
+        "total_askable": total_askable,
+        "unclosed_askable": unclosed_askable,
+        "unclosed_share": unclosed_share,
+        "closed_none": closed_count == 0,
+    }
 
 
 def dialogue_record(
@@ -1050,8 +1646,9 @@ def dialogue_record(
     patient_usage: dict[str, Any] | None,
     reached_disposition: bool,
     session: dict[str, Any] | None = None,
+    ontology_index: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """One dialogue's labels, questions, duration, and tokens for the suite summary."""
+    """One dialogue's labels, questions, duration, tokens, and study outcomes for suite_summary."""
     disposition_raw: dict[str, Any] = {}
     escalation_raw: dict[str, Any] = {}
     has_disposition = False
@@ -1113,6 +1710,24 @@ def dialogue_record(
         safety_reason = str(
             escalation_safety or disposition_raw.get("safety_reason") or ""
         )
+
+    provenance = extract_decoding_provenance(messages, session=session, meta_raw=meta_raw)
+    bot_usage = latest_bot_usage(messages)
+    if bot_usage is None and isinstance(session, dict) and isinstance(session.get("api_usage"), dict):
+        bot_usage = session["api_usage"]
+    efficiency = summarize_case_efficiency(messages, session=session)
+    hallucination = summarize_case_hallucination(
+        messages,
+        session=session,
+        disposition_mode=provenance["disposition_mode"],
+    )
+    ignored_evidence = summarize_case_ignored_evidence(
+        gold_condition,
+        session=session,
+        disposition_mode=provenance["disposition_mode"],
+        ontology_index=ontology_index,
+    )
+
     return {
         "case_id": case_id,
         "reached_disposition": effective_reached,
@@ -1127,14 +1742,22 @@ def dialogue_record(
         "agent_triage_reason": agent_triage_reason,
         "escalated": policy_escalated,
         "safety_reason": safety_reason,
-        "generator_backend": str(meta_raw.get("generator_backend") or ""),
-        "generator_model": str(meta_raw.get("generator_model") or ""),
-        "disposition_mode": str(meta_raw.get("disposition_mode") or ""),
-        "graph_version": str(meta_raw.get("graph_version") or ""),
+        "generator_backend": provenance["generator_backend"],
+        "generator_model": provenance["generator_model"],
+        "disposition_mode": provenance["disposition_mode"],
+        "graph_version": provenance["graph_version"],
+        "effective_temperature": provenance["effective_temperature"],
+        "temperature_sent": provenance["temperature_sent"],
+        "thinking_config": provenance["thinking_config"],
+        "effective_schema_mode": provenance["effective_schema_mode"],
+        "generator_seed": provenance["generator_seed"],
         "stop_reason": stop_reason,
         "questions_asked": int(questions) if questions is not None else None,
         "duration_sec": None if duration_sec is None else round(float(duration_sec), 3),
-        "tokens": combine_tokens(latest_bot_usage(messages), patient_usage),
+        "tokens": combine_tokens(bot_usage, patient_usage),
+        "efficiency": efficiency,
+        "hallucination": hallucination,
+        "ignored_evidence": ignored_evidence,
         "interventions": summarize_case_interventions(messages, session=session),
     }
 
@@ -1274,26 +1897,102 @@ def _percentile(sorted_vals: list[float], pct: float) -> float | None:
     return sorted_vals[low] + (sorted_vals[high] - sorted_vals[low]) * frac
 
 
+# Exact two-sided 95% Student-t critical values t_{0.975, df} for df = 1..30.
+_T_CRIT_95_TABLE: dict[int, float] = {
+    1: 12.706204736432095,
+    2: 4.302652729911275,
+    3: 3.182446305284263,
+    4: 2.7764451051977987,
+    5: 2.5705818366147395,
+    6: 2.4469118487916806,
+    7: 2.3646242510102993,
+    8: 2.3060041350333704,
+    9: 2.2621571627409915,
+    10: 2.2281388519649385,
+    11: 2.200985160082949,
+    12: 2.1788128296634177,
+    13: 2.1603686564610127,
+    14: 2.1447866879169273,
+    15: 2.131449545559323,
+    16: 2.1199052992210112,
+    17: 2.1098155778331806,
+    18: 2.10092204024096,
+    19: 2.093024054408263,
+    20: 2.0859634472658364,
+    21: 2.079613844727662,
+    22: 2.0738730679040147,
+    23: 2.0686576104190406,
+    24: 2.0638985616280205,
+    25: 2.059538552753294,
+    26: 2.055529438642871,
+    27: 2.0518305164802833,
+    28: 2.048407141795244,
+    29: 2.045229642132703,
+    30: 2.0422724563012373,
+}
+_Z_CRIT_95 = 1.959963984540054
+
+
+def _t_critical_95(df: int) -> float:
+    """Two-sided 95% Student-t critical value t_{0.975, df} using pure stdlib math."""
+    if df <= 0:
+        return math.nan
+    if df in _T_CRIT_95_TABLE:
+        return _T_CRIT_95_TABLE[df]
+    # 4-term Cornish-Fisher expansion from normal quantile z (accurate to <1e-9 for df > 30).
+    z = _Z_CRIT_95
+    z3 = z ** 3
+    z5 = z ** 5
+    z7 = z ** 7
+    z9 = z ** 9
+    g1 = (z3 + z) / 4.0
+    g2 = (5.0 * z5 + 16.0 * z3 + 3.0 * z) / 96.0
+    g3 = (3.0 * z7 + 19.0 * z5 + 17.0 * z3 - 15.0 * z) / 384.0
+    g4 = (79.0 * z9 + 776.0 * z7 + 1482.0 * z5 - 1920.0 * z3 - 945.0 * z) / 92160.0
+    return z + g1 / df + g2 / (df ** 2) + g3 / (df ** 3) + g4 / (df ** 4)
+
+
 def _distribution(values: list[float]) -> dict[str, Any]:
     if not values:
         return {
             "values": [],
             "mean": None,
             "median": None,
+            "sd": None,
+            "se": None,
+            "ci95_low": None,
+            "ci95_high": None,
             "min": None,
             "max": None,
             "p90": None,
             "n": 0,
         }
     ordered = sorted(values)
+    n = len(values)
+    mean = sum(values) / n
+    if n >= 2:
+        sd = float(statistics.stdev(values))
+        se = sd / math.sqrt(n)
+        half = _t_critical_95(n - 1) * se
+        ci95_low: float | None = mean - half
+        ci95_high: float | None = mean + half
+    else:
+        sd = None
+        se = None
+        ci95_low = None
+        ci95_high = None
     return {
         "values": values,
-        "mean": sum(values) / len(values),
+        "mean": mean,
         "median": float(statistics.median(ordered)),
+        "sd": sd,
+        "se": se,
+        "ci95_low": ci95_low,
+        "ci95_high": ci95_high,
         "min": ordered[0],
         "max": ordered[-1],
         "p90": _percentile(ordered, 0.9),
-        "n": len(values),
+        "n": n,
     }
 
 
@@ -1399,7 +2098,30 @@ def suite_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
             }
         )
     totals = [float(row["total"]) for row in token_rows if row["total"] is not None]
+    bot_totals = [float(row["bot"]) for row in token_rows if row["bot"] is not None]
     token_dist = _distribution(totals)
+    bot_token_dist = _distribution(bot_totals)
+
+    eff_calls: list[float] = []
+    eff_prompt_chars: list[float] = []
+    eff_output_chars: list[float] = []
+    eff_visible_words: list[float] = []
+    reasoning_totals: list[float] = []
+    for record in records:
+        eff = record.get("efficiency")
+        if not isinstance(eff, dict):
+            continue
+        if eff.get("bot_llm_calls") is not None:
+            eff_calls.append(float(eff["bot_llm_calls"]))
+        if eff.get("bot_prompt_chars") is not None:
+            eff_prompt_chars.append(float(eff["bot_prompt_chars"]))
+        if eff.get("bot_output_chars") is not None:
+            eff_output_chars.append(float(eff["bot_output_chars"]))
+        if eff.get("bot_visible_words") is not None:
+            eff_visible_words.append(float(eff["bot_visible_words"]))
+        if eff.get("bot_reasoning_tokens") is not None:
+            reasoning_totals.append(float(eff["bot_reasoning_tokens"]))
+    bot_reasoning_dist = _distribution(reasoning_totals)
 
     def _side_mean(key: str) -> float | None:
         values = [row[key] for row in token_rows if row[key] is not None]
@@ -1411,6 +2133,13 @@ def suite_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
             if val:
                 return val
         return ""
+
+    def _first_present(key: str) -> Any:
+        for record in records:
+            val = record.get(key)
+            if val is not None:
+                return val
+        return None
 
     disp_label_fn = lambda key: disposition_labels.get(key) or _DISPOSITION_LABEL.get(key, key)
 
@@ -1441,6 +2170,105 @@ def suite_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     )
     disposition_summary["over_triage"] = over_triage
     disposition_summary["under_triage"] = under_triage
+    disposition_summary["under_triage_rate"] = (
+        round(under_triage / len(scored), 4) if scored else None
+    )
+
+    # Outcome 5: Hallucination rate across completed dialogues.
+    run_mode_raw = _first_meta("disposition_mode")
+    run_mode_norm = _normalized_mode(run_mode_raw)
+    is_non_kg_run = run_mode_norm in _NON_KG_MODES
+
+    n_hal_eval = len(scored)
+    n_hallucinated = 0
+    total_hal_events = 0
+    stage_event_totals: dict[str, int] = {st: 0 for st in HALLUCINATION_STAGES}
+    stage_dialogue_totals: dict[str, int] = {st: 0 for st in HALLUCINATION_STAGES}
+    explicit_factor_flags: list[bool] = []
+    for rec in scored:
+        hal = rec.get("hallucination")
+        if not isinstance(hal, dict):
+            continue
+        if "factor_level_applicable" in hal:
+            explicit_factor_flags.append(bool(hal["factor_level_applicable"]))
+        cnt = int(hal.get("count") or 0)
+        any_hal = bool(hal.get("any")) or cnt > 0
+        if any_hal:
+            n_hallucinated += 1
+        total_hal_events += cnt
+        by_st = hal.get("by_stage") if isinstance(hal.get("by_stage"), dict) else {}
+        for st, st_cnt in by_st.items():
+            c_int = int(st_cnt or 0)
+            if c_int <= 0:
+                continue
+            stage_event_totals[st] = stage_event_totals.get(st, 0) + c_int
+            stage_dialogue_totals[st] = stage_dialogue_totals.get(st, 0) + 1
+
+    if is_non_kg_run:
+        factor_level_applicable = False
+    elif explicit_factor_flags:
+        factor_level_applicable = any(explicit_factor_flags)
+    else:
+        factor_level_applicable = True
+
+    hallucination_by_stage: dict[str, dict[str, Any]] = {}
+    all_hal_stages = list(HALLUCINATION_STAGES) + [
+        st for st in stage_event_totals if st not in HALLUCINATION_STAGES
+    ]
+    for st in all_hal_stages:
+        ev_cnt = stage_event_totals.get(st, 0)
+        dlg_cnt = stage_dialogue_totals.get(st, 0)
+        hallucination_by_stage[st] = {
+            "events": ev_cnt,
+            "dialogues": dlg_cnt,
+            "rate": round(dlg_cnt / n_hal_eval, 4) if n_hal_eval else None,
+        }
+
+    hallucination_summary = {
+        "n_evaluated": n_hal_eval,
+        "n_hallucinated": n_hallucinated,
+        "rate": round(n_hallucinated / n_hal_eval, 4) if n_hal_eval else None,
+        "total_events": total_hal_events,
+        "by_stage": hallucination_by_stage,
+        "factor_level_applicable": factor_level_applicable,
+    }
+
+    # Outcome 6: Ignored evidence rate across completed KG-mode dialogues.
+    def _ignored_bucket(items: list[dict[str, Any]]) -> dict[str, Any]:
+        if not items:
+            return {
+                "n": 0,
+                "mean_unclosed_share": None,
+                "closed_none_count": 0,
+                "closed_none_rate": None,
+            }
+        shares = [float(it["unclosed_share"]) for it in items]
+        closed_none_count = sum(1 for it in items if it.get("closed_none"))
+        return {
+            "n": len(items),
+            "mean_unclosed_share": round(sum(shares) / len(shares), 4),
+            "closed_none_count": closed_none_count,
+            "closed_none_rate": round(closed_none_count / len(items), 4),
+        }
+
+    applicable_ie: list[dict[str, Any]] = []
+    if not is_non_kg_run:
+        for rec in scored:
+            ie = rec.get("ignored_evidence")
+            if (
+                isinstance(ie, dict)
+                and ie.get("applicable") is True
+                and ie.get("unclosed_share") is not None
+            ):
+                applicable_ie.append(ie)
+
+    ignored_evidence_summary = {
+        "applicable": bool(applicable_ie) and not is_non_kg_run,
+        "all_conditions": _ignored_bucket(applicable_ie),
+        "time_critical": _ignored_bucket(
+            [it for it in applicable_ie if it.get("is_time_critical")]
+        ),
+    }
 
     # Pre-Rail vs. Post-Rail Triage Accuracy (full scored cohort + LLM-decided non-escalated subset).
     pre_pairs: list[tuple[str, str]] = []
@@ -1526,19 +2354,29 @@ def suite_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
         },
     }
 
+    completion_rate = round(len(scored) / len(records), 4) if records else None
+
     return {
         "n": len(records),
         "n_scored": len(scored),
         "n_incomplete": len(records) - len(scored),
+        "completion_rate": completion_rate,
         "n_policy_override": policy_override_count,
         "run_metadata": {
             "generator_backend": _first_meta("generator_backend"),
             "generator_model": _first_meta("generator_model"),
-            "disposition_mode": _first_meta("disposition_mode"),
+            "disposition_mode": run_mode_raw,
             "graph_version": _first_meta("graph_version"),
+            "effective_temperature": _first_present("effective_temperature"),
+            "temperature_sent": _first_present("temperature_sent"),
+            "thinking_config": _first_meta("thinking_config"),
+            "effective_schema_mode": _first_meta("effective_schema_mode"),
+            "generator_seed": _first_present("generator_seed"),
         },
         "condition": condition_summary,
         "disposition": disposition_summary,
+        "hallucination": hallucination_summary,
+        "ignored_evidence": ignored_evidence_summary,
         "pre_rail_disposition": pre_rail_disposition,
         "interventions": intervention_audit_table(records),
         "questions": _distribution(questions),
@@ -1548,13 +2386,27 @@ def suite_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
             "values": [int(v) for v in totals],
             "mean": token_dist["mean"],
             "median": token_dist["median"],
+            "sd": token_dist["sd"],
+            "se": token_dist["se"],
+            "ci95_low": token_dist["ci95_low"],
+            "ci95_high": token_dist["ci95_high"],
             "min": token_dist["min"],
             "max": token_dist["max"],
             "p90": token_dist["p90"],
             "mean_bot": _side_mean("bot"),
             "mean_patient": _side_mean("patient"),
+            "total_dist": token_dist,
+            "bot_dist": bot_token_dist,
+            "bot_reasoning_dist": bot_reasoning_dist,
+            "tokenizer_dependent": True,
             "n": len(token_rows),
             "n_untracked": untracked,
+        },
+        "efficiency": {
+            "bot_llm_calls": _distribution(eff_calls),
+            "bot_prompt_chars": _distribution(eff_prompt_chars),
+            "bot_output_chars": _distribution(eff_output_chars),
+            "bot_visible_words": _distribution(eff_visible_words),
         },
     }
 

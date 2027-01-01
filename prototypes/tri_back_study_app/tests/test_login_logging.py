@@ -41,3 +41,48 @@ def test_login_records_event_and_increments_count(temp_db):
     result2 = login_participant("425", "secretpass12")
     assert result2.session_id == "425_2"
     assert result2.login_count == 2
+
+
+def test_login_participant_normalizes_whitespace_study_id(temp_db):
+    result = login_participant("  425  ", "secretpass12")
+    assert result.ok
+    assert result.study_id == "425"
+    assert result.session_id == "425_1"
+    assert result.login_count == 1
+    events = login_db.list_login_events()
+    assert len(events) == 1
+    assert events[0]["study_id"] == "425"
+
+
+def test_login_rate_limit_is_shared_module_level_sliding_window(monkeypatch):
+    from tri_back_study_app.config import LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW_SEC
+    from tri_back_study_app.state import auth_state
+    from tri_back_study_app.state.auth_state import (
+        AuthState,
+        _is_rate_limited,
+        _record_failed_attempt,
+        _reset_failed_attempts,
+    )
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(auth_state.time, "monotonic", lambda: clock["now"])
+    _reset_failed_attempts()
+    try:
+        for i in range(LOGIN_RATE_LIMIT):
+            clock["now"] = 1000.0 + i
+            assert not _is_rate_limited(" 425 ")
+            _record_failed_attempt("425")
+
+        clock["now"] = 1000.0 + LOGIN_RATE_LIMIT
+        # Shared across distinct AuthState instances and whitespace/case variants.
+        s1 = AuthState(_reflex_internal_init=True)
+        s2 = AuthState(_reflex_internal_init=True)
+        assert s1 is not s2
+        assert s1._rate_limited("  425  ") is True
+        assert s2._rate_limited("425") is True
+        assert s2._rate_limited("999") is False
+        # Window slides cleanly after LOGIN_RATE_WINDOW_SEC.
+        clock["now"] = 1000.0 + LOGIN_RATE_LIMIT + LOGIN_RATE_WINDOW_SEC + 1.0
+        assert s1._rate_limited("425") is False
+    finally:
+        _reset_failed_attempts()

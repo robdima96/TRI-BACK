@@ -1,4 +1,4 @@
-"""Pydantic models for GraphRAG traversal traces (Graphs/app compatible)."""
+"""Pydantic models for GraphRAG traversal traces and Cytoscape JSON serialization."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ TraversalAction = Literal[
 
 
 class GraphNode(BaseModel):
-    """Cytoscape-ready node (matches Graphs/app ``graphApi.nodeToJson``)."""
+    """Cytoscape-ready node payload."""
 
     id: str
     elementId: str
@@ -33,7 +33,7 @@ class GraphNode(BaseModel):
 
 
 class GraphEdge(BaseModel):
-    """Cytoscape-ready edge (matches Graphs/app ``graphApi.relToJson``)."""
+    """Cytoscape-ready edge payload."""
 
     id: str
     elementId: str
@@ -46,7 +46,7 @@ class GraphEdge(BaseModel):
 
 
 class GraphHighlight(BaseModel):
-    """Ordered highlight sets for Graphs/app traversal visualization."""
+    """Ordered highlight sets for traversal graph visualization."""
 
     node_ids: list[str] = Field(default_factory=list)
     edge_ids: list[str] = Field(default_factory=list)
@@ -111,7 +111,7 @@ class ConditionRisk(BaseModel):
     condition: str
     risk_score: float = Field(ge=0.0)
     path_count: int = Field(ge=0, default=0)
-    # Bayesian posterior in [0, 1]. Heuristic and agentic traces leave this null.
+    # Bayesian posterior in [0, 1]. Heuristic and non-Bayesian AMIE traces leave this null.
     posterior: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
@@ -133,12 +133,12 @@ class ConditionTraversal(BaseModel):
 
 
 class GraphTraversalTrace(BaseModel):
-    """Full traversal artifact for Graphs/app UI consumption."""
+    """Full traversal artifact for Arm 3 and Session Lab UI consumption."""
 
     trace_id: str
     mode: str = "traversal"
     title: str = ""
-    # ``agentic`` means visit order, not a heuristic rank. Empty on older traces.
+    # Disposition/inference mode label (e.g. ``amie_kg`` or ``bayesian``). Empty on older traces.
     inference: str = ""
     graph_version: str = ""
     checklist_items: list[ChecklistItemDump] = Field(default_factory=list)

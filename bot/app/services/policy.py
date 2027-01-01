@@ -4,7 +4,7 @@ Architectural invariants:
 - ``RISK_CATALOG`` is intentionally restricted to immediately life-threatening general
   emergencies (``suicide_self_harm``, ``chest_pain``, ``respiratory_distress``).
   Musculoskeletal red-flag syndromes (``CES``, ``AAA``, ``DVT``, fracture, infection,
-  malignancy) are reasoned over by the ``route`` clinical graph/Bayesian pipeline.
+  malignancy) are reasoned over by the AMIE clinical knowledge-graph/Bayesian pipeline.
 - Every catalog term is precompiled with word boundaries and gated by span polarity
   (:func:`polarity_for_span` ``!= "denied"``) so routine screening denials such as
   ``"lower back pain, no chest pain or shortness of breath"`` never trigger false

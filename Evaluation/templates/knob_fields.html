@@ -6,14 +6,14 @@
       {% endfor %}
     </select>
   </label>
-  <label>Patient model <input name="model" value="{{ cfg.model }}" placeholder="default from env" /></label>
+  <label>Patient model <input name="model" value="{{ cfg.model }}" placeholder="gemini-3.5-flash-lite (default)" /></label>
   <label>Patient seed <input name="seed" value="{{ cfg.seed or '' }}" /></label>
   <label>Patient thinking level <input name="thinking_level" value="{{ cfg.thinking_level }}" /></label>
   <label>Patient max output tokens <input name="max_output_tokens" value="{{ cfg.max_output_tokens }}" /></label>
   <label>Max dialogue turns <input name="max_turns" value="{{ cfg.max_turns }}" /></label>
   <label>Bot disposition mode
     <select name="disposition_mode">
-      {% for option, label in [("llm", "LLM (AMIE-KG)"), ("bayesian", "Bayesian"), ("free_llm", "Free LLM (KG-free baseline)")] %}
+      {% for option, label in [("amie_kg", "AMIE-KG"), ("amie_llm", "AMIE LLM (No KG)"), ("free_llm", "Free LLM (Control)"), ("bayesian", "Bayesian")] %}
         <option value="{{ option }}" {{ "selected" if cfg.disposition_mode == option else "" }}>{{ label }}</option>
       {% endfor %}
     </select>

@@ -21,8 +21,7 @@ from app.orchestrator.session_resume import resume_values_from_session
 from app.services.amie_kg.kg_board import build_kg_board
 from app.services.amie_kg.prompts import (
     build_decide_messages,
-    build_draft_advise_messages,
-    build_draft_ask_messages,
+    build_kg_critique_messages,
     format_kg_board_for_prompt,
 )
 from app.services.amie_kg.reasoner import decide_next_action, reason_and_reply
@@ -41,7 +40,13 @@ from app.services.graphrag.inference import (
     get_condition_scorer,
 )
 from app.services.graphrag.orchestrator import attach_structural_trace
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.session_enrichment import build_orchestrator_snapshot
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _STUDY_ROOT = REPO_ROOT / "prototypes" / "tri_back_study_app"
@@ -125,8 +130,11 @@ def _install(monkeypatch, route: _Route) -> None:
 
 
 def test_normalize_accepts_only_canonical_modes_and_rejects_legacy_aliases():
-    assert _normalize_disposition_mode("llm") == "llm"
+    assert _normalize_disposition_mode("amie_kg") == "amie_kg"
+    assert _normalize_disposition_mode("llm") == "amie_kg"
     assert _normalize_disposition_mode("bayesian") == "bayesian"
+    assert _normalize_disposition_mode("amie_llm") == "amie_llm"
+    assert _normalize_disposition_mode("free_llm") == "free_llm"
     for legacy in ("deterministic", "det", "agentic", "agent", "bn", "probabilistic", "heuristic"):
         with pytest.raises(ValueError):
             _normalize_disposition_mode(legacy)
@@ -140,7 +148,7 @@ def test_normalize_accepts_only_canonical_modes_and_rejects_legacy_aliases():
 
 
 def test_default_llm_brief_stays_unranked(monkeypatch):
-    monkeypatch.setattr(settings, "disposition_mode", "llm")
+    monkeypatch.setattr(settings, "disposition_mode", "amie_kg")
     brief = build_disposition_brief(
         graph_traversal={
             "condition_risks": [
@@ -150,13 +158,13 @@ def test_default_llm_brief_stays_unranked(monkeypatch):
         factor_matching_audit={"matched": [], "unmatched": []},
         matched_factors=["Recent trauma"],
     )
-    assert brief["inference_mode"] == "llm"
+    assert brief["inference_mode"] == "amie_kg"
     assert brief["minimum_triage_level"] == ""
     assert brief["primary_condition"] == ""
 
 
 def test_disposition_mode_stamp_is_sticky(monkeypatch):
-    monkeypatch.setattr(settings, "disposition_mode", "llm")
+    monkeypatch.setattr(settings, "disposition_mode", "amie_kg")
     state: dict = {"requested_disposition_mode": "bayesian"}
     bind_disposition_mode(state)
     assert state["disposition_mode"] == "bayesian"
@@ -179,7 +187,18 @@ def test_disposition_mode_stamp_is_sticky(monkeypatch):
     )
     assert resumed["disposition_mode"] == "bayesian"
 
-    # Unrecognized/archived legacy mode falls back cleanly to settings.disposition_mode ("llm").
+    # Legacy archived "llm" session normalizes cleanly to canonical "amie_kg".
+    archived_llm = resume_values_from_session(
+        {
+            "session_id": "stamp-legacy-llm",
+            "clinical_checklist": [],
+            "session_phase": "intake",
+            "orchestrator": {"questions_asked": 1, "disposition_mode": "llm"},
+        }
+    )
+    assert archived_llm["disposition_mode"] == "amie_kg"
+
+    # Unrecognized/archived legacy mode falls back cleanly to settings.disposition_mode ("amie_kg").
     archived_agentic = resume_values_from_session(
         {
             "session_id": "stamp-2",
@@ -188,7 +207,7 @@ def test_disposition_mode_stamp_is_sticky(monkeypatch):
             "orchestrator": {"questions_asked": 1, "disposition_mode": "agentic"},
         }
     )
-    assert archived_agentic["disposition_mode"] == "llm"
+    assert archived_agentic["disposition_mode"] == "amie_kg"
 
 
 def test_default_llm_mode_has_null_bayesian_context_and_zero_extra_prompt_text():
@@ -281,20 +300,24 @@ def test_bayesian_context_surfaces_in_step2_only_and_never_in_step3(monkeypatch)
     assert "Optional suggested factors (hint only" in step2_user
 
     # Step 3 prompts (ask and advise) MUST NEVER contain posterior floats/percentages or bayesian_context.
-    ask_msgs = build_draft_ask_messages(
+    ask_msgs = build_kg_critique_messages(
         {**base_state, "disposition_mode": "bayesian"},
         kg_board=bayes_board,
+        decision="ask",
         target_factors=[llm_gap_order[0]],
         target_slots=[],
         ontology=ontology,
+        draft_response="Have you noticed any related symptoms?",
     )
-    advise_msgs = build_draft_advise_messages(
+    advise_msgs = build_kg_critique_messages(
         {**base_state, "disposition_mode": "bayesian"},
         kg_board=bayes_board,
+        decision="advise",
         concluded_condition="Fracture",
         triage_level="urgent_care",
         cited_factors=["Neuro sensory deficit"],
         rationale="Clinical features support urgent evaluation.",
+        draft_response="Please visit an urgent care clinic today.",
     )
     for msgs in (ask_msgs, advise_msgs):
         for m in msgs:
@@ -335,6 +358,7 @@ def test_bayesian_mode_is_advisory_not_forced_ranker_or_threshold_override(monke
             "triage_level": "none",
             "cited_factors": ["Neuro sensory deficit"],
             "rationale": "Clarify red flags first.",
+            "draft_response": "Could you share whether you have noticed this symptom?",
         }
     )
     ask_outcome = decide_next_action(
@@ -475,17 +499,16 @@ def test_fake_route_logs_posteriors_drivers_keeps_step3_clean_and_validates_stud
                 "triage_level": "urgent_care",
                 "cited_factors": ["Neuro sensory deficit"],
                 "rationale": "Neurological sensory findings warrant same-day urgent care evaluation.",
+                "draft_response": "Please visit an urgent care clinic today for evaluation.",
             }
         ),
         json.dumps(
             {
+                "critique": "Clear urgent care recommendation with safety net.",
                 "patient_response": (
                     "Please go to an urgent care clinic today for an in-person assessment. "
                     "If you develop leg weakness or bladder changes, go to the emergency department."
                 ),
-                "named_factors": [],
-                "named_conditions": [],
-                "cited_chunk_ids": [],
             }
         ),
     ]

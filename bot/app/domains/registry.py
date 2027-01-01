@@ -80,7 +80,7 @@ def _has_profile_symptom_seed(checklist: list[Mapping[str, Any]]) -> bool:
 
 
 def profile_symptom_seed_row(pack: DomainPack) -> dict[str, Any]:
-    """Checklist row that satisfies ``symptom_anchor`` from the domain pack."""
+    """Checklist row seeding the domain pack's assumed chief-complaint symptom."""
     return {
         "text": pack.symptom_text,
         "kind": "ner_entity",

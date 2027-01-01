@@ -30,13 +30,25 @@ bot/Knowledge Base/
 bot/docs/
 bot/scripts/
 bot/tests/
+bot/app/services/public_host/.env.public
+bot/app/services/public_host/.run/
+bot/app/services/public_host/cloud_run/.env.cloud
+bot/app/services/public_host/cloud_run/.env.cloud.example
+bot/app/services/public_host/cloud_run/*.md
+bot/app/services/public_host/cloud_run/*.local.ps1
 
 # Keep bot/pyproject.toml, README.md, and bot/app for Dockerfile.bot
 # Keep prototypes/tri_back_study_app for Dockerfile.study
 prototypes/sessions/
 prototypes/*.txt
 prototypes/*.py
+prototypes/tri_back_study_app/archive/
+prototypes/tri_back_study_app/tests/
+prototypes/tri_back_study_app/reflex.lock/
 
 **/.env
+**/*.db
+**/*.db-*
+**/*.sqlite*
 prototypes/tri_back_study_app/data/participant_credentials.csv
 prototypes/tri_back_study_app/data/study_roster.csv

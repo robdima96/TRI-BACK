@@ -28,7 +28,7 @@ __all__ = [
 
 
 def graphrag_configured(env_path: Path | None = None) -> bool:
-    """True when local CSV graph is available (always for default pack path)."""
+    """True when the configured local graph CSV exists on disk."""
     del env_path
     return DEFAULT_CSV_PATH.is_file()
 

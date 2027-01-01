@@ -64,7 +64,7 @@ class ChatRequest(BaseModel):
     # Future body-area UI can pass a registered id (default: low_back).
     triage_profile_id: str = DEFAULT_DOMAIN_ID
     # First turn stamps this on ChatState; later turns are ignored.
-    # None uses TRI_BACK_DISPOSITION_MODE (llm, bayesian, or free_llm).
+    # None uses TRI_BACK_DISPOSITION_MODE (amie_kg, bayesian, amie_llm, or free_llm; legacy alias: llm -> amie_kg).
     disposition_mode: str | None = None
     # First turn stamps this on ChatState; later turns are ignored.
     # None uses TRI_BACK_BUNDLE_RED_FLAG_NEIGHBOURHOODS.
@@ -72,11 +72,15 @@ class ChatRequest(BaseModel):
 
 
 class UsageTotals(BaseModel):
-    """Vertex tokens accumulated for one session. Absent when the backend is local."""
+    """Generator tokens and tokenizer-invariant counters accumulated for one session."""
 
     prompt_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    reasoning_tokens: int = 0
+    calls: int = 0
+    prompt_chars: int = 0
+    output_chars: int = 0
 
 
 class ChatResponse(BaseModel):
@@ -118,6 +122,11 @@ class ChatResponse(BaseModel):
     generator_model: str = ""
     disposition_mode: str = ""
     graph_version: str = ""
+    effective_temperature: float | None = None
+    temperature_sent: bool = False
+    thinking_config: str = ""
+    effective_schema_mode: str = ""
+    generator_seed: int | None = None
     # Running API token total for this session. Null when no API usage was recorded.
     usage: UsageTotals | None = None
 

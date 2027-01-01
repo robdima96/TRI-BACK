@@ -5,6 +5,12 @@ from langchain_core.messages import HumanMessage
 
 from app.config import settings
 from app.orchestrator.graph import build_chat_graph
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def test_graph_generates_citations(monkeypatch: pytest.MonkeyPatch):
@@ -62,13 +68,13 @@ def test_graph_generates_citations(monkeypatch: pytest.MonkeyPatch):
                 "triage_level": "routine_care",
                 "cited_factors": [],
                 "rationale": "No red-flag pattern.",
+                "draft_response": "This fits routine care.",
             }
         ),
         json.dumps(
             {
+                "critique": "Matches routine care with verified chunk citation.",
                 "patient_response": "This fits routine care.",
-                "named_factors": [],
-                "named_conditions": [],
                 "cited_chunk_ids": ["pytest-1"],
             }
         ),

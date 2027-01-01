@@ -3,7 +3,7 @@
 Used by the shared presentation layer (``cytoscape_builder.py`` and
 ``reasoning_formatter.py``) to hydrate v6 DOI citations, plain-English clinical
 rationales, and 1-hop context edges—including for older saved sessions that
-predate Phase 1 bot metadata. Fails gracefully to empty results when the CSV
+predate embedded bot citation metadata. Fails gracefully to empty results when the CSV
 is absent (for example in a standalone Study App container).
 """
 
@@ -69,8 +69,8 @@ def parse_evidence_citation(
 
     Matches ``bot/app/services/graphrag/csv_rows.py``:
     - Pipe-delimited ``title: ... | author: ... | year: ... | authority: ... | doi: https://...``
-    - Bare URLs without a ``doi:`` prefix (e.g. rows ``r_79`` and ``r_85``).
-    - ``tbd`` / placeholder values (e.g. rows ``r_52`` and ``r_61``) -> ``""``.
+    - Bare URLs without a ``doi:`` prefix (e.g. ``| https://doi.org/...``).
+    - ``tbd`` / placeholder values -> ``""``.
     """
     result: dict[str, str] = {
         "title": "",

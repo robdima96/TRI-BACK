@@ -86,3 +86,83 @@ def test_port_is_busy_detects_bound_socket():
         port = sock.getsockname()[1]
         sock.listen(1)
         assert run_local.port_is_busy(port) is True
+
+
+def test_ensure_local_ports_polls_and_escalates_sigkill_on_unix(monkeypatch):
+    clock = {"t": 0.0}
+    kills: list[tuple[list[int], bool]] = []
+    busy_calls = {"n": 0}
+
+    def fake_port_is_busy(port: int) -> bool:
+        if port != run_local.FRONTEND_PORT:
+            return False
+        busy_calls["n"] += 1
+        # Busy initially and until after SIGKILL escalation (> 2.0s).
+        return clock["t"] < 2.2
+
+    def fake_sleep(sec: float) -> None:
+        clock["t"] += sec
+
+    def fake_kill(pids: list[int], *, force: bool = False) -> None:
+        kills.append((list(pids), force))
+
+    monkeypatch.setattr(run_local.sys, "platform", "darwin")
+    monkeypatch.setattr(run_local.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(run_local.time, "sleep", fake_sleep)
+    monkeypatch.setattr(run_local, "port_is_busy", fake_port_is_busy)
+    monkeypatch.setattr(run_local, "pids_listening_on", lambda _p: [4242])
+    monkeypatch.setattr(run_local, "kill_pids", fake_kill)
+
+    rc = run_local.ensure_local_ports(kill_stale=True)
+    assert rc == 0
+    assert ([4242], False) in kills
+    assert ([4242], True) in kills
+
+
+def test_ensure_web_template_falls_back_to_venv_python(tmp_path: Path, monkeypatch):
+    template = tmp_path / "venv_tpl"
+    (template / "app").mkdir(parents=True)
+    (template / "app" / "routes.js").write_text("from-venv\n", encoding="utf-8")
+
+    web = tmp_path / ".web"
+    (web / "app").mkdir(parents=True)
+    (web / "app" / "root.jsx").write_text("keep-me\n", encoding="utf-8")
+
+    fake_python = tmp_path / ".venv" / "bin" / "python"
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text("", encoding="utf-8")
+
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "reflex_base":
+            raise ImportError("no reflex_base in outer python")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr(
+        run_local.subprocess,
+        "check_output",
+        lambda cmd, **_kw: str(template) + "\n",
+    )
+
+    action = run_local.ensure_web_template(tmp_path, python=fake_python)
+    assert action == "restored"
+    assert (web / "app" / "root.jsx").read_text(encoding="utf-8") == "keep-me\n"
+    assert (web / "app" / "routes.js").read_text(encoding="utf-8") == "from-venv\n"
+
+
+def test_vendored_cytoscape_is_loaded_locally():
+    app_py = (
+        Path(__file__).resolve().parents[1]
+        / "tri_back_study_app"
+        / "tri_back_study_app.py"
+    )
+    src = app_py.read_text(encoding="utf-8")
+    assert 'src="/cytoscape-3.30.4.min.js"' in src
+    assert "unpkg.com" not in src
+    vendored = Path(__file__).resolve().parents[1] / "assets" / "cytoscape-3.30.4.min.js"
+    assert vendored.is_file()
+    assert vendored.stat().st_size > 100_000

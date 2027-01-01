@@ -21,6 +21,12 @@ from fastapi.testclient import TestClient
 
 from app.config import settings
 from app.main import app
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 from app.orchestrator.closing_prompt import (
     CLOSING_PROMPT_TEXT,
     CLOSING_SYMPTOM_PROMPT,
@@ -40,8 +46,7 @@ from app.services.amie_kg.kg_board import (
 )
 from app.services.amie_kg.prompts import (
     build_decide_messages,
-    build_draft_advise_messages,
-    build_draft_ask_messages,
+    build_kg_critique_messages,
     render_question_budget_banner,
 )
 from app.services.amie_kg.reasoner import (
@@ -113,7 +118,14 @@ def _decide_payload(
     triage_level: str = "",
     cited_factors: list[str] | None = None,
     rationale: str = "Grounded in KG paths.",
+    draft_response: str | None = None,
 ) -> str:
+    if draft_response is None:
+        draft_response = (
+            "Could you share a bit more about these symptoms?"
+            if decision == "ask"
+            else "Based on your symptoms, please follow the recommended care plan."
+        )
     return json.dumps(
         {
             "thought": thought,
@@ -125,6 +137,7 @@ def _decide_payload(
             "triage_level": triage_level,
             "cited_factors": cited_factors or [],
             "rationale": rationale,
+            "draft_response": draft_response,
         }
     )
 
@@ -132,14 +145,15 @@ def _decide_payload(
 def _draft_ask_payload(
     text: str,
     *,
+    critique: str = "Draft is clear, concise, and asks only about the targeted items.",
     named_factors: list[str] | None = None,
     named_conditions: list[str] | None = None,
 ) -> str:
+    _ = (named_factors, named_conditions)
     return json.dumps(
         {
+            "critique": critique,
             "patient_response": text,
-            "named_factors": named_factors or [],
-            "named_conditions": named_conditions or [],
         }
     )
 
@@ -147,16 +161,18 @@ def _draft_ask_payload(
 def _draft_advise_payload(
     text: str,
     *,
+    critique: str = "Draft aligns with triage acuity and plain-language rules.",
     named_factors: list[str] | None = None,
     named_conditions: list[str] | None = None,
     cited_chunk_ids: list[str] | None = None,
 ) -> str:
+    _ = (named_factors, named_conditions)
     payload: dict[str, Any] = {
+        "critique": critique,
         "patient_response": text,
-        "named_factors": named_factors or [],
-        "named_conditions": named_conditions or [],
-        "cited_chunk_ids": cited_chunk_ids or [],
     }
+    if cited_chunk_ids is not None:
+        payload["cited_chunk_ids"] = list(cited_chunk_ids)
     return json.dumps(payload)
 
 
@@ -664,13 +680,15 @@ def test_step2_prompt_injects_question_budget_banner_and_excludes_posteriors():
     assert "QUESTION BUDGET: 3 asked of 10 max (7 remaining)." in decide_msgs[1]["content"]
     assert all("0.8765" not in m["content"] for m in decide_msgs)
 
-    advise_msgs = build_draft_advise_messages(
+    advise_msgs = build_kg_critique_messages(
         {"clinical_checklist": [], "messages": []},
         kg_board=board,
+        decision="advise",
         concluded_condition="Fracture",
         triage_level="urgent_care",
         cited_factors=["Recent trauma"],
         rationale="Trauma.",
+        draft_response="Please visit an urgent care clinic today.",
     )
     assert all("0.8765" not in m["content"] for m in advise_msgs)
 
@@ -793,7 +811,7 @@ def test_reasoner_enforces_max_questions_cap_time_critical_vs_forced_advise():
     assert calls["n"] == 1
     assert "FORCE ADVISE MODE (QUESTION BUDGET EXHAUSTED)" in seen_user_prompts[0]
     assert "If several findings, including weak or background factors, point to the same serious condition" in seen_user_prompts[0]
-    assert "KG STATE BOARD, RECORDED HPI CHECKLIST, and RECENT CONVERSATION" in seen_user_prompts[0]
+    assert "KG STATE BOARD, RECORDED HPI CHECKLIST, and CONVERSATION HISTORY" in seen_user_prompts[0]
     assert "confirmed and denied KG factors" not in seen_user_prompts[0]
     assert first.decision == "closing_prompt"
     assert first.question_reason == CLOSING_SYMPTOM_PROMPT
@@ -908,7 +926,7 @@ def test_reasoner_forces_advise_after_confirmed_closing_prompt_with_remaining_bu
     assert captured[0][1]["role"] == "user"
     assert "FORCE ADVISE MODE (CLOSING PROMPT CONFIRMED)" in captured[0][1]["content"]
     assert "If several findings, including weak or background factors, point to the" in captured[0][1]["content"]
-    assert "KG STATE BOARD, RECORDED HPI CHECKLIST, and RECENT CONVERSATION" in captured[0][1]["content"]
+    assert "KG STATE BOARD, RECORDED HPI CHECKLIST, and CONVERSATION HISTORY" in captured[0][1]["content"]
     assert "confirmed and denied KG factors" not in captured[0][1]["content"]
     assert outcome.decision == "advise"
     assert "rail_override:force_advise" in outcome.notes
@@ -1108,13 +1126,15 @@ def test_step3_answers_patient_question_from_kg_clarification_packet():
         "messages": [{"role": "user", "content": "What do you mean by saddle numbness?"}],
     }
     board = build_kg_board(state, pack=profile, ontology=ontology, max_questions=10)
-    ask_msgs = build_draft_ask_messages(
+    ask_msgs = build_kg_critique_messages(
         state,
         kg_board=board,
+        decision="ask",
         target_factors=["Saddle anaesthesia"],
         target_slots=[],
         ontology=ontology,
         patient_question=state["patient_question"],
+        draft_response="Have you noticed any numbness in your groin or buttocks?",
     )
     prompt_text = ask_msgs[0]["content"]
     assert "KG CLARIFICATION PACKET" in prompt_text
@@ -1154,12 +1174,14 @@ def test_step3_ask_prompt_uses_conversational_prose_and_varies_openers():
         ],
     }
     board = build_kg_board(state, pack=profile, ontology=ontology, max_questions=10)
-    bundled = build_draft_ask_messages(
+    bundled = build_kg_critique_messages(
         state,
         kg_board=board,
+        decision="ask",
         target_factors=["Fever", "Chills"],
         target_slots=["age"],
         ontology=ontology,
+        draft_response="Have you had any fever or chills, and how old are you?",
     )[0]["content"]
     assert "MULTI-FACTOR BUNDLE FORMAT" not in bundled
     assert "example wording:" not in bundled
@@ -1490,26 +1512,59 @@ def test_e2e_ask_rephrase_closing_advise_dormant_reopen_and_fail_closed(
 
 
 def test_all_amie_response_schemas_forbid_empty_enum_values():
-    """Vertex AI rejects empty strings inside JSON schema enum lists (400 INVALID_ARGUMENT)."""
+    """Vertex AI rejects empty enum arrays or empty strings inside enum lists (400 INVALID_ARGUMENT)."""
+    from app.services.amie_critique import AMIE_CRITIQUE_SCHEMA, build_critique_schema
     from app.services.amie_kg.analyzer import ANALYZE_SCHEMA
-    from app.services.amie_kg.reasoner import (
-        DECIDE_SCHEMA,
-        DRAFT_ADVISE_SCHEMA,
-        DRAFT_ASK_SCHEMA,
+    from app.services.amie_kg.reasoner import DECIDE_SCHEMA
+    from app.services.amie_llm import (
+        AMIE_ANALYZE_SCHEMA,
+        build_amie_decide_schema,
     )
+    from app.services.clinical_rails import (
+        WORDING_REPAIR_SCHEMA,
+        WORDING_REPAIR_WITH_CHUNKS_SCHEMA,
+    )
+    from app.services.free_llm import build_free_llm_schema
+    from app.services.generator_backends import _to_openai_strict_schema
+    from app.services.intake_llm import _REPHRASE_SCHEMA
+
+    assert "draft_response" in DECIDE_SCHEMA["required"]
+    assert "draft_response" in DECIDE_SCHEMA["properties"]
 
     def _walk(node: Any) -> None:
         if isinstance(node, dict):
             if "enum" in node:
-                assert all(isinstance(v, str) and v != "" for v in node["enum"]), node["enum"]
+                enum_vals = node["enum"]
+                assert isinstance(enum_vals, list) and len(enum_vals) > 0, enum_vals
+                assert all(isinstance(v, str) and v != "" for v in enum_vals), enum_vals
+            props = node.get("properties")
+            req = node.get("required")
+            if isinstance(req, list):
+                assert isinstance(props, dict), node
+                assert set(req).issubset(props.keys()), (req, list(props.keys()))
             for v in node.values():
                 _walk(v)
         elif isinstance(node, list):
             for item in node:
                 _walk(item)
 
-    for schema in (ANALYZE_SCHEMA, DECIDE_SCHEMA, DRAFT_ASK_SCHEMA, DRAFT_ADVISE_SCHEMA):
+    all_schemas = (
+        ANALYZE_SCHEMA,
+        DECIDE_SCHEMA,
+        build_critique_schema(include_chunk_ids=False),
+        build_critique_schema(include_chunk_ids=True),
+        AMIE_ANALYZE_SCHEMA,
+        build_amie_decide_schema(["CES", "Fracture"]),
+        AMIE_CRITIQUE_SCHEMA,
+        build_free_llm_schema(["CES", "Fracture"]),
+        WORDING_REPAIR_SCHEMA,
+        WORDING_REPAIR_WITH_CHUNKS_SCHEMA,
+        _REPHRASE_SCHEMA,
+    )
+    for schema in all_schemas:
         _walk(schema)
+        strict = _to_openai_strict_schema(schema)
+        _walk(strict)
 
 
 def test_analyzer_retries_empty_extraction_on_active_ask_targets():
@@ -2074,14 +2129,19 @@ def test_safety_rails_support_multi_neighborhood_asks_and_reject_non_askable_fac
     assert rejected.newly_opened_conditions == ["Non-specific Mechanical Cause"]
 
 
-def test_verify_ask_draft_catches_asserted_mechanical_target_factor():
+def test_verify_ask_draft_catches_asserted_mechanical_target_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(settings, "route_max_repair_calls", 0)
     profile, ontology = _profile_and_ontology()
+    state: dict[str, Any] = {
+        "questions_asked": 5,
+        "factor_states": {"Previous cancer": "affirmed"},
+        "clinical_checklist": [],
+        "messages": [{"role": "user", "content": "My back has been sore."}],
+    }
     board = build_kg_board(
-        {
-            "questions_asked": 5,
-            "factor_states": {"Previous cancer": "affirmed"},
-            "clinical_checklist": [],
-        },
+        state,
         pack=profile,
         ontology=ontology,
         max_questions=10,
@@ -2096,18 +2156,24 @@ def test_verify_ask_draft_catches_asserted_mechanical_target_factor():
             "triage_level": "none",
             "cited_factors": [],
             "rationale": "Confirm mechanical pattern.",
+            "draft_response": "Does movement affect your pain?",
         },
         kg_board=board,
         pack=profile,
         ontology=ontology,
     )
-    failures = reasoner_mod._verify_ask_draft(
-        "You have Movement-related pain. Does resting help?",
-        outcome=outcome,
+    draft = draft_and_verify_reply(
+        state,
         kg_board=board,
-        grounding_notes="affirmed: Previous cancer",
+        outcome=outcome,
+        pack=profile,
+        ontology=ontology,
+        model=lambda _m: _draft_ask_payload(
+            "You have Movement-related pain. Does resting help?"
+        ),
     )
-    assert "explored_as_present:Movement-related pain" in failures
+    assert draft.ok is False
+    assert "explored_as_present:Movement-related pain" in draft.initial_failures
 
 
 def test_session_resume_preserves_opened_neighborhoods():
@@ -2291,17 +2357,19 @@ def test_step3_advise_prompt_omits_reasoning_steps_paraphrase():
         "messages": [],
     }
     board = build_kg_board(state, pack=profile, ontology=ontology, max_questions=10)
-    msgs = build_draft_advise_messages(
+    msgs = build_kg_critique_messages(
         state,
         kg_board=board,
+        decision="advise",
         concluded_condition="Fracture",
         triage_level="urgent_care",
         cited_factors=["Recent trauma"],
         rationale="Fall history merits same-day imaging.",
+        draft_response="Please visit an urgent care clinic today.",
     )
     prompt = msgs[0]["content"]
     assert '"reasoning_steps"' not in prompt
-    assert "reasoning_steps" not in reasoner_mod.DRAFT_ADVISE_SCHEMA["properties"]
+    assert "reasoning_steps" not in reasoner_mod.build_critique_schema(include_chunk_ids=True)["properties"]
 
 
 def test_build_decide_reasoning_steps_uses_verbatim_step2_thoughts():
@@ -2866,10 +2934,8 @@ def test_ask_after_new_symptoms_keeps_pending_disposition(monkeypatch: pytest.Mo
         ),
         json.dumps(
             {
+                "critique": "Focused follow-up on leg weakness.",
                 "patient_response": "Have you noticed any weakness in your legs?",
-                "named_factors": ["Neuro motor deficit"],
-                "named_conditions": [],
-                "cited_chunk_ids": [],
             }
         ),
     ]
@@ -2929,6 +2995,717 @@ def test_ablation_kg_board_sort_alphabetical_orders_board_and_ontology_card(
             p.replace(" (derived/non-askable)", "") for p in rhs.split(", ")
         ]
         assert factors_rendered == sorted(factors_rendered, key=str.casefold)
+
+
+# ===========================================================================
+# 7. Symmetric 3-Step AMIE-KG Pipeline (Draft, Stale-Draft Discard, Critique)
+# ===========================================================================
+
+
+def test_step3_uses_temperature_0_2_for_both_ask_and_advise_and_emits_critique_step(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(settings, "rag_load", False)
+    monkeypatch.setattr(settings, "graphrag_load", False)
+    monkeypatch.setattr(settings, "closing_prompt", False)
+    pack, ontology = _profile_and_ontology()
+
+    recorded_calls: list[dict[str, Any]] = []
+    ask_queue = [
+        _decide_payload(
+            decision="ask",
+            target_conditions=["Infection"],
+            target_factors=["Fever"],
+            draft_response="Have you had any fever or chills recently?",
+        ),
+        _draft_ask_payload(
+            "Have you noticed any fever since your back pain started?",
+            critique="Trimmed chills so we only ask about the listed target factor.",
+        ),
+    ]
+
+    def _capture_ask(messages, **kwargs):
+        recorded_calls.append({"messages": messages, **kwargs})
+        return ask_queue.pop(0)
+
+    monkeypatch.setattr(reasoner_mod, "generate_from_messages", _capture_ask)
+
+    ask_state: dict[str, Any] = {
+        "session_id": "sym-temp-ask",
+        "questions_asked": 0,
+        "clinical_checklist": [],
+        "factor_states": {},
+        "messages": [{"role": "user", "content": "My lower back has been aching."}],
+        "message": "My lower back has been aching.",
+        "message_normalized": "My lower back has been aching.",
+        "disposition_mode": "amie_kg",
+        "risk_hits": [],
+    }
+    ask_out = reason_and_reply(ask_state, pack=pack, ontology=ontology)
+    assert ask_out["generator_failed"] is False
+    assert ask_out["question_mode"] is True
+    assert len(recorded_calls) == 2
+    assert recorded_calls[0]["temperature"] == 0.1
+    assert recorded_calls[1]["temperature"] == 0.2
+    assert "DRAFT RESPONSE TO CRITIQUE:" in recorded_calls[1]["messages"][0]["content"]
+    assert "Have you had any fever or chills recently?" in recorded_calls[1]["messages"][0]["content"]
+
+    ask_trace = ask_out["agent_trace"]
+    assert ask_trace["named_factors"] == []
+    assert ask_trace["named_conditions"] == []
+    critique_steps = [s for s in ask_trace["steps"] if s.get("status") == "critique"]
+    assert len(critique_steps) == 1
+    assert critique_steps[0]["action"]["name"] == "critique_and_refine"
+    assert critique_steps[0]["thought"] == (
+        "Trimmed chills so we only ask about the listed target factor."
+    )
+    assert ask_out["wording_check"] == {
+        "passed": True,
+        "failures": [],
+        "fallback": False,
+        "status": "ok",
+        "initial_failures": [],
+        "final_failures": [],
+        "repair_attempts": 0,
+    }
+
+    # Advise turn also runs Step 3 at temperature=0.2 and preserves Arm 2 reasoning_steps.
+    recorded_calls.clear()
+    advise_queue = [
+        _decide_payload(
+            decision="advise",
+            thought="Confirmed saddle numbness points to emergency evaluation.",
+            concluded_condition="CES",
+            triage_level="emergency_care",
+            cited_factors=["Saddle anaesthesia"],
+            rationale="Saddle numbness requires immediate emergency evaluation.",
+            draft_response="Because of your saddle numbness, please go to the emergency department right away.",
+        ),
+        _draft_advise_payload(
+            "Because you have numbness in the saddle area, please go to the emergency department right away.",
+            critique="Clear immediate emergency guidance with no jargon.",
+        ),
+    ]
+    monkeypatch.setattr(
+        reasoner_mod,
+        "generate_from_messages",
+        lambda messages, **kwargs: (recorded_calls.append({"messages": messages, **kwargs}) or advise_queue.pop(0)),
+    )
+
+    advise_state: dict[str, Any] = {
+        "session_id": "sym-temp-advise",
+        "questions_asked": 3,
+        "clinical_checklist": [],
+        "factor_states": {"Saddle anaesthesia": "affirmed"},
+        "messages": [{"role": "user", "content": "I have numbness in my groin area."}],
+        "message": "I have numbness in my groin area.",
+        "message_normalized": "I have numbness in my groin area.",
+        "disposition_mode": "amie_kg",
+        "risk_hits": [],
+    }
+    advise_out = reason_and_reply(advise_state, pack=pack, ontology=ontology)
+    assert advise_out["generator_failed"] is False
+    assert advise_out["session_phase"] == DORMANT_PHASE
+    assert len(recorded_calls) == 2
+    assert recorded_calls[0]["temperature"] == 0.1
+    assert recorded_calls[1]["temperature"] == 0.2
+    assert advise_out["reasoning_steps"] == [
+        {
+            "title": "Final assessment",
+            "summary": "Confirmed saddle numbness points to emergency evaluation.",
+        }
+    ]
+    assert advise_out["wording_check"]["passed"] is True
+    assert advise_out["wording_check"]["status"] == "ok"
+
+
+def test_stale_draft_discard_on_every_rail_mutation_and_step3_write_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(settings, "rag_load", False)
+    monkeypatch.setattr(settings, "graphrag_load", False)
+    monkeypatch.setattr(settings, "closing_prompt", False)
+    pack, ontology = _profile_and_ontology()
+
+    # 1. Clean ask (no mutation) preserves draft_response.
+    board_bundle = build_kg_board(
+        {
+            "questions_asked": 1,
+            "factor_states": {"Recent trauma": "affirmed"},
+            "clinical_checklist": [],
+            "bundle_red_flag_neighbourhoods": True,
+        },
+        pack=pack,
+        ontology=ontology,
+        max_questions=10,
+    )
+    clean_ask = enforce_safety_rails(
+        {
+            "decision": "ask",
+            "target_factors": ["fever"],
+            "target_slots": [],
+            "draft_response": "Have you had a fever?",
+        },
+        kg_board=board_bundle,
+        pack=pack,
+        ontology=ontology,
+    )
+    assert clean_ask.rail_draft_stale is False
+    assert clean_ask.draft_response == "Have you had a fever?"
+    assert clean_ask.rail_override_note == ""
+
+    # 2. Bundling clamp (bundling_allowed=False with 2 factors -> 1) discards stale draft.
+    board_single = build_kg_board(
+        {
+            "questions_asked": 1,
+            "factor_states": {"Recent trauma": "affirmed"},
+            "clinical_checklist": [],
+            "bundle_red_flag_neighbourhoods": False,
+        },
+        pack=pack,
+        ontology=ontology,
+        max_questions=10,
+    )
+    clamped_bundle = enforce_safety_rails(
+        {
+            "decision": "ask",
+            "target_factors": ["Fever", "Unexplained weight loss"],
+            "target_slots": [],
+            "draft_response": "STALE_BUNDLE_DRAFT about fever and weight loss?",
+        },
+        kg_board=board_single,
+        pack=pack,
+        ontology=ontology,
+    )
+    assert clamped_bundle.target_factors == ["Fever"]
+    assert clamped_bundle.rail_draft_stale is True
+    assert clamped_bundle.draft_response == ""
+    assert "Fever" in clamped_bundle.rail_override_note
+
+    # 3. Fallback target substitution discards stale draft.
+    fallback_ask = enforce_safety_rails(
+        {
+            "decision": "ask",
+            "target_factors": ["Recent trauma"],  # already recorded -> dropped -> fallback
+            "target_slots": [],
+            "draft_response": "STALE_FALLBACK_DRAFT about recent trauma?",
+        },
+        kg_board=board_bundle,
+        pack=pack,
+        ontology=ontology,
+    )
+    assert "rail_fallback:top_kg_gap" in fallback_ask.notes
+    assert fallback_ask.rail_draft_stale is True
+    assert fallback_ask.draft_response == ""
+    assert fallback_ask.rail_override_note
+
+    # 4. Ask -> advise flip via force_advise discards stale draft.
+    flipped_force = enforce_safety_rails(
+        {
+            "decision": "ask",
+            "target_factors": ["Fever"],
+            "concluded_condition": "Fracture",
+            "triage_level": "urgent_care",
+            "cited_factors": ["Recent trauma"],
+            "draft_response": "STALE_ASK_DRAFT asking about fever?",
+        },
+        kg_board=board_bundle,
+        pack=pack,
+        ontology=ontology,
+        force_advise=True,
+    )
+    assert flipped_force.decision == "advise"
+    assert flipped_force.rail_draft_stale is True
+    assert flipped_force.draft_response == ""
+    assert "ask to advise" in flipped_force.rail_override_note.lower()
+
+    # 5. Ask -> advise flip via no_remaining_targets auto-fills condition/level and discards stale draft.
+    all_recorded = {fac: "denied" for fac in ontology.all_factors}
+    all_recorded["Recent trauma"] = "affirmed"
+    filled_checklist = [
+        {"kind": s, "label": s, "text": "recorded"} for s in pack.hpi_slot_names
+    ]
+    exhausted_board = build_kg_board(
+        {
+            "questions_asked": 2,
+            "factor_states": all_recorded,
+            "clinical_checklist": filled_checklist,
+        },
+        pack=pack,
+        ontology=ontology,
+        max_questions=10,
+    )
+    flipped_empty = enforce_safety_rails(
+        {
+            "decision": "ask",
+            "target_factors": ["Fever"],
+            "target_slots": [],
+            "draft_response": "STALE_EXHAUSTED_ASK_DRAFT?",
+        },
+        kg_board=exhausted_board,
+        pack=pack,
+        ontology=ontology,
+    )
+    assert flipped_empty.decision == "advise"
+    assert "rail_override:no_remaining_targets" in flipped_empty.notes
+    assert flipped_empty.rail_draft_stale is True
+    assert flipped_empty.draft_response == ""
+    assert flipped_empty.concluded_condition
+    assert flipped_empty.rail_override_note
+
+    # 6. Triage floor clamp discards stale draft and Step 3 receives RAIL OVERRIDE — WRITE FRESH.
+    ces_board = build_kg_board(
+        {
+            "questions_asked": 3,
+            "factor_states": {"Saddle anaesthesia": "affirmed"},
+            "clinical_checklist": [],
+        },
+        pack=pack,
+        ontology=ontology,
+        max_questions=10,
+    )
+    seen_step3_prompts: list[str] = []
+    replies = [
+        _decide_payload(
+            decision="advise",
+            concluded_condition="CES",
+            triage_level="urgent_care",
+            cited_factors=["Saddle anaesthesia"],
+            rationale="Saddle numbness noted.",
+            draft_response="STALE_URGENT_CARE_DRAFT please visit urgent care today.",
+        ),
+        _draft_advise_payload(
+            "Because of your saddle numbness, please go to the emergency department right away.",
+            critique="Wrote fresh emergency department guidance following the safety rail override.",
+        ),
+    ]
+
+    def _model(msgs):
+        if len(replies) == 1:
+            seen_step3_prompts.append(msgs[0]["content"])
+        return replies.pop(0)
+
+    out = reason_and_reply(
+        {
+            "session_id": "stale-floor-clamp",
+            "questions_asked": 3,
+            "clinical_checklist": [],
+            "factor_states": {"Saddle anaesthesia": "affirmed"},
+            "kg_board": ces_board,
+            "messages": [{"role": "user", "content": "I have saddle numbness."}],
+            "message": "I have saddle numbness.",
+            "message_normalized": "I have saddle numbness.",
+            "disposition_mode": "amie_kg",
+            "risk_hits": [],
+        },
+        pack=pack,
+        ontology=ontology,
+        model=_model,
+    )
+    assert out["generator_failed"] is False
+    assert len(seen_step3_prompts) == 1
+    assert "RAIL OVERRIDE — WRITE FRESH:" in seen_step3_prompts[0]
+    assert "STALE_URGENT_CARE_DRAFT" not in seen_step3_prompts[0]
+    assert "emergency_care" in seen_step3_prompts[0]
+    critique_steps = [
+        s for s in out["agent_trace"]["steps"] if s.get("status") == "critique"
+    ]
+    assert len(critique_steps) == 1
+    assert critique_steps[0]["action"]["arguments"].get("rail_draft_stale") is True
+
+
+def test_pending_disposition_preserves_flags_draft_and_rail_override_across_closing_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(settings, "rag_load", False)
+    monkeypatch.setattr(settings, "graphrag_load", False)
+    monkeypatch.setattr(settings, "closing_prompt", True)
+    pack, ontology = _profile_and_ontology()
+
+    # Case A: Floor-clamped advise -> closing prompt -> confirmed "no" keeps clamp flag + rail_override_note and clears draft.
+    state_clamped: dict[str, Any] = {
+        "session_id": "pending-clamp",
+        "questions_asked": 2,
+        "clinical_checklist": [],
+        "factor_states": {"Saddle anaesthesia": "affirmed"},
+        "messages": [{"role": "user", "content": "I have groin numbness."}],
+        "message": "I have groin numbness.",
+        "message_normalized": "I have groin numbness.",
+        "disposition_mode": "amie_kg",
+        "risk_hits": [],
+    }
+    board_clamped = build_kg_board(state_clamped, pack=pack, ontology=ontology, max_questions=10)
+    first = decide_next_action(
+        state_clamped,
+        kg_board=board_clamped,
+        pack=pack,
+        ontology=ontology,
+        model=lambda _m: _decide_payload(
+            decision="advise",
+            concluded_condition="CES",
+            triage_level="urgent_care",
+            cited_factors=["Saddle anaesthesia"],
+            draft_response="STALE_CLAMPED_DRAFT",
+        ),
+    )
+    assert first.decision == "closing_prompt"
+    assert first.agent_below_floor_clamped is True
+    assert state_clamped["pending_disposition"]["agent_below_floor_clamped"] is True
+    assert state_clamped["pending_disposition"]["triage_escalated_by_agent"] is False
+    assert state_clamped["pending_disposition"]["draft_response"] == ""
+    assert state_clamped["pending_disposition"]["rail_override_note"]
+
+    # Even if a stored pending_disposition had a stale draft alongside agent_below_floor_clamped=True,
+    # decide_next_action clears draft_response on the locked fast-path.
+    state_clamped["pending_disposition"]["draft_response"] = "INJECTED_STALE_DRAFT"
+    state_clamped["awaiting_closing_symptoms"] = True
+    state_clamped["symptoms_changed"] = False
+    locked_clamped = decide_next_action(
+        state_clamped,
+        kg_board=board_clamped,
+        pack=pack,
+        ontology=ontology,
+        model=lambda _m: (_ for _ in ()).throw(AssertionError("Step 2 must not run on locked pending")),
+    )
+    assert locked_clamped.decision == "advise"
+    assert locked_clamped.llm_calls == 0
+    assert locked_clamped.agent_below_floor_clamped is True
+    assert locked_clamped.triage_escalated_by_agent is False
+    assert locked_clamped.draft_response == ""
+    assert locked_clamped.rail_draft_stale is True
+    assert locked_clamped.rail_override_note
+
+    # Case B: Agent-escalated advise (Fracture urgent_care floor -> emergency_care) preserves escalated flag & draft.
+    state_esc: dict[str, Any] = {
+        "session_id": "pending-escalated",
+        "questions_asked": 2,
+        "clinical_checklist": [],
+        "factor_states": {"Recent trauma": "affirmed", "Neuro motor deficit": "affirmed"},
+        "messages": [{"role": "user", "content": "I fell and my legs are weak."}],
+        "message": "I fell and my legs are weak.",
+        "message_normalized": "I fell and my legs are weak.",
+        "disposition_mode": "amie_kg",
+        "risk_hits": [],
+    }
+    board_esc = build_kg_board(state_esc, pack=pack, ontology=ontology, max_questions=10)
+    first_esc = decide_next_action(
+        state_esc,
+        kg_board=board_esc,
+        pack=pack,
+        ontology=ontology,
+        model=lambda _m: _decide_payload(
+            decision="advise",
+            concluded_condition="Fracture",
+            triage_level="emergency_care",
+            cited_factors=["Recent trauma", "Neuro motor deficit"],
+            draft_response="Please go to the emergency department right away for your fall and leg weakness.",
+        ),
+    )
+    assert first_esc.decision == "closing_prompt"
+    assert first_esc.triage_escalated_by_agent is True
+    assert state_esc["pending_disposition"]["triage_escalated_by_agent"] is True
+    assert state_esc["pending_disposition"]["agent_below_floor_clamped"] is False
+    assert "emergency department right away" in state_esc["pending_disposition"]["draft_response"]
+
+    state_esc["awaiting_closing_symptoms"] = True
+    state_esc["symptoms_changed"] = False
+    locked_esc = decide_next_action(
+        state_esc,
+        kg_board=board_esc,
+        pack=pack,
+        ontology=ontology,
+        model=lambda _m: (_ for _ in ()).throw(AssertionError("Step 2 must not run on locked pending")),
+    )
+    assert locked_esc.decision == "advise"
+    assert locked_esc.triage_escalated_by_agent is True
+    assert locked_esc.agent_below_floor_clamped is False
+    assert locked_esc.rail_draft_stale is False
+    assert locked_esc.rail_override_note == ""
+    assert "emergency department right away" in locked_esc.draft_response
+
+
+def test_step3_kg_critique_messages_preserve_verbatim_ask_and_advise_rules():
+    from app.schemas import ChunkMatch
+
+    pack, ontology = _profile_and_ontology()
+    state: dict[str, Any] = {
+        "clinical_checklist": [
+            {"kind": "symptom", "label": "symptom", "text": "severe low back pain after fall"}
+        ],
+        "factor_states": {"Recent trauma": "affirmed", "Fever": "denied"},
+        "asked_factors": ["Saddle anaesthesia"],
+        "patient_question": "What do you mean by saddle numbness?",
+        "messages": [
+            {"role": "user", "content": "I fell off a ladder yesterday."},
+            {"role": "assistant", "content": "Have you noticed any numbness around your groin?"},
+            {"role": "user", "content": "What do you mean by saddle numbness?"},
+        ],
+    }
+    board = build_kg_board(state, pack=pack, ontology=ontology, max_questions=10)
+
+    # Ask prompt checks
+    ask_prompt = build_kg_critique_messages(
+        state,
+        kg_board=board,
+        decision="ask",
+        draft_response="Saddle numbness means numbness in the groin area. Do you have that, and how old are you?",
+        target_factors=["Saddle anaesthesia"],
+        target_slots=["age"],
+        ontology=ontology,
+        pack=pack,
+        patient_question=state["patient_question"],
+    )[0]["content"]
+    assert "TARGETS TO ASK:" in ask_prompt
+    assert "KG factor: Saddle anaesthesia | intent:" in ask_prompt
+    assert "HPI slot: age | ask about:" in ask_prompt
+    assert "KNOWN CHART CONTEXT (do not re-ask known facts):" in ask_prompt
+    assert "Ask ONLY about the target KG factor(s) and/or HPI slot(s) listed below." in ask_prompt
+    assert "do NOT use bullet lists, questionnaire formatting, or a \"say 'none'\" footer." in ask_prompt
+    assert "Check your prior clinician turns in CONVERSATION HISTORY and vary your phrasing:" in ask_prompt
+    assert "'knowledge graph' or 'ontology'" in ask_prompt
+    assert "Never state any denied or unconfirmed factor as present." in ask_prompt
+    assert "KG CLARIFICATION PACKET" in ask_prompt
+    assert "CLARIFICATION INSTRUCTION:" in ask_prompt
+    assert "DRAFT RESPONSE TO CRITIQUE:" in ask_prompt
+    assert "CONVERSATION HISTORY:" in ask_prompt
+
+    # Advise prompt checks (with RAG chunk)
+    chunk = ChunkMatch(
+        chunk_id="rag-frac-1",
+        source="red_flags_guideline",
+        snippet="Patients with recent trauma and severe pain warrant same-day evaluation.",
+        score=0.92,
+        sub_collection="red_flags",
+    )
+    advise_prompt = build_kg_critique_messages(
+        state,
+        kg_board=board,
+        decision="advise",
+        draft_response="Please visit an urgent care clinic today.",
+        concluded_condition="Fracture",
+        triage_level="urgent_care",
+        cited_factors=["Recent trauma"],
+        rationale="Recent fall warrants urgent care evaluation.",
+        ontology=ontology,
+        pack=pack,
+        chunk_matches=[chunk],
+        max_chars=1200,
+    )[0]["content"]
+    assert "GROUNDED CLINICAL DECISION (follow strictly):" in advise_prompt
+    assert "Concluded condition: Fracture" in advise_prompt
+    assert "Triage level: urgent_care" in advise_prompt
+    assert "GROUNDED KG EVIDENCE:" in advise_prompt
+    assert "RETRIEVED CLINICAL EVIDENCE CHUNKS" in advise_prompt
+    assert "[rag-frac-1]" in advise_prompt
+    assert "Acuity wording (MANDATORY for urgent_care):" in advise_prompt
+    assert "do NOT print internal snake_case level names" in advise_prompt
+    assert "NEVER say 'knowledge graph' or 'ontology'." in advise_prompt
+    assert "NEVER state probabilities, percentages, posteriors, or likelihood numbers." in advise_prompt
+    assert "Do NOT name any clinical condition other than the concluded condition above" in advise_prompt
+    assert "under 1200 characters" in advise_prompt
+    assert "cited_chunk_ids" in advise_prompt
+
+
+def test_step3_multi_factor_max_chars_and_rag_invalid_chunk_id_repair_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.schemas import ChunkMatch
+
+    monkeypatch.setattr(settings, "route_max_repair_calls", 1)
+    monkeypatch.setattr(settings, "graphrag_load", False)
+    pack, ontology = _profile_and_ontology()
+
+    # 1. Multi-factor ask scales max_chars via clinical_rails.max_reply_chars (600 + 160*3 = 1080 > 100 base).
+    monkeypatch.setattr(settings, "route_max_reply_chars", 100)
+    ask_board = build_kg_board(
+        {
+            "questions_asked": 1,
+            "factor_states": {},
+            "clinical_checklist": [],
+            "bundle_red_flag_neighbourhoods": True,
+        },
+        pack=pack,
+        ontology=ontology,
+        max_questions=10,
+    )
+    multi_outcome = enforce_safety_rails(
+        {
+            "decision": "ask",
+            "target_factors": ["Fever", "Chills", "Night pain"],
+            "target_slots": [],
+            "draft_response": "Any fever, chills, or night pain?",
+        },
+        kg_board=ask_board,
+        pack=pack,
+        ontology=ontology,
+    )
+    long_but_allowed_question = (
+        "Thank you for sharing those details about your lower back discomfort so far. "
+        "Have you noticed any fever or chills recently, and does the pain tend to wake you up at night?"
+    )
+    assert len(long_but_allowed_question) > 100
+    ask_draft = draft_and_verify_reply(
+        {
+            "clinical_checklist": [],
+            "factor_states": {},
+            "messages": [{"role": "user", "content": "My lower back hurts."}],
+        },
+        kg_board=ask_board,
+        outcome=multi_outcome,
+        pack=pack,
+        ontology=ontology,
+        model=lambda _m: _draft_ask_payload(long_but_allowed_question),
+    )
+    assert ask_draft.ok is True
+    assert ask_draft.repair_attempts == 0
+
+    # 2. RAG invalid_chunk_id triggers repair round-trip and recovers with valid chunk_id.
+    monkeypatch.setattr(settings, "route_max_reply_chars", 1200)
+    monkeypatch.setattr(settings, "rag_load", True)
+    monkeypatch.setattr(settings, "closing_prompt", False)
+    stub_chunk = ChunkMatch(
+        chunk_id="chunk-valid-1",
+        source="red_flags_guideline",
+        snippet="Same-day urgent evaluation is advised after trauma.",
+        score=0.91,
+        sub_collection="red_flags",
+    )
+    monkeypatch.setattr(
+        "app.services.rag.chunk_retrieval.retrieve_rag_chunk_matches",
+        lambda *a, **kw: [stub_chunk],
+    )
+
+    repair_prompts_seen: list[str] = []
+    seq = [
+        _decide_payload(
+            decision="advise",
+            concluded_condition="Fracture",
+            triage_level="urgent_care",
+            cited_factors=["Recent trauma"],
+            rationale="Recent fall warrants urgent care evaluation.",
+            draft_response="Please visit an urgent care clinic today.",
+        ),
+        _draft_advise_payload(
+            "Because of your recent fall, please visit an urgent care clinic today. "
+            "If you develop leg weakness, go to the emergency department.",
+            cited_chunk_ids=["chunk-bogus-999"],
+        ),
+        json.dumps(
+            {
+                "patient_response": (
+                    "Because of your recent fall, please visit an urgent care clinic today. "
+                    "If you develop leg weakness, go to the emergency department."
+                ),
+                "cited_chunk_ids": ["chunk-valid-1"],
+            }
+        ),
+    ]
+
+    def _rag_model(msgs):
+        if len(seq) == 1:
+            repair_prompts_seen.append(msgs[-1]["content"])
+        return seq.pop(0)
+
+    out = reason_and_reply(
+        {
+            "session_id": "rag-chunk-repair",
+            "questions_asked": 3,
+            "clinical_checklist": [],
+            "factor_states": {"Recent trauma": "affirmed"},
+            "messages": [{"role": "user", "content": "I fell yesterday."}],
+            "message": "I fell yesterday.",
+            "message_normalized": "I fell yesterday.",
+            "disposition_mode": "amie_kg",
+            "risk_hits": [],
+        },
+        pack=pack,
+        ontology=ontology,
+        model=_rag_model,
+    )
+    assert out["generator_failed"] is False
+    assert out["agent_trace"]["status"] == "recovered_after_repair"
+    assert out["agent_trace"]["cited_chunk_ids"] == ["chunk-valid-1"]
+    assert "step3_wording_repair:1" in out["agent_trace"]["notes"]
+    assert out["wording_check"]["passed"] is True
+    assert out["wording_check"]["status"] == "recovered_after_repair"
+    assert out["wording_check"]["initial_failures"] == ["invalid_chunk_id:chunk-bogus-999"]
+    assert out["wording_check"]["final_failures"] == []
+    assert out["wording_check"]["repair_attempts"] == 1
+    assert repair_prompts_seen and "chunk-bogus-999" in repair_prompts_seen[0]
+    assert "chunk-valid-1" in repair_prompts_seen[0]
+
+
+def test_full_conversation_history_in_steps_2_and_3_while_step_1_stays_max_turns_2():
+    from app.services.amie_kg.analyzer import build_analyze_messages
+
+    pack, ontology = _profile_and_ontology()
+    messages: list[dict[str, str]] = [
+        {"role": "user", "content": "SENTINEL_TURN_ONE_INJURY lower back pain"},
+        {"role": "assistant", "content": "When did the pain begin?"},
+        {"role": "user", "content": "Turn 2 reply about onset."},
+        {"role": "assistant", "content": "Any fever?"},
+        {"role": "user", "content": "Turn 3 no fever."},
+        {"role": "assistant", "content": "Any numbness?"},
+        {"role": "user", "content": "Turn 4 no numbness."},
+        {"role": "assistant", "content": "Any weight loss?"},
+        {"role": "user", "content": "Turn 5 no weight loss."},
+        {"role": "assistant", "content": "Does rest help?"},
+        {"role": "user", "content": "Turn 6 yes rest helps."},
+    ]
+    state: dict[str, Any] = {
+        "messages": messages,
+        "message": "Turn 6 yes rest helps.",
+        "message_normalized": "Turn 6 yes rest helps.",
+        "clinical_checklist": [],
+        "factor_states": {"Fever": "denied"},
+        "questions_asked": 5,
+    }
+    board = build_kg_board(state, pack=pack, ontology=ontology, max_questions=10)
+
+    step1_prompt = build_analyze_messages(
+        state,
+        ontology=ontology,
+        message_normalized="Turn 6 yes rest helps.",
+        pack=pack,
+    )[0]["content"]
+    assert "SENTINEL_TURN_ONE_INJURY" not in step1_prompt
+    assert "Turn 5 no weight loss." in step1_prompt
+
+    step2_user = build_decide_messages(
+        state,
+        kg_board=board,
+        ontology=ontology,
+        pack=pack,
+    )[1]["content"]
+    assert "CONVERSATION HISTORY:" in step2_user
+    assert "SENTINEL_TURN_ONE_INJURY" in step2_user
+    assert "Turn 6 yes rest helps." in step2_user
+
+    step3_ask = build_kg_critique_messages(
+        state,
+        kg_board=board,
+        decision="ask",
+        target_factors=["Chills"],
+        ontology=ontology,
+        pack=pack,
+        draft_response="Have you had any chills?",
+    )[0]["content"]
+    assert "CONVERSATION HISTORY:" in step3_ask
+    assert "SENTINEL_TURN_ONE_INJURY" in step3_ask
+
+    step3_advise = build_kg_critique_messages(
+        state,
+        kg_board=board,
+        decision="advise",
+        concluded_condition="Non-specific Mechanical Cause",
+        triage_level="routine_care",
+        ontology=ontology,
+        pack=pack,
+        draft_response="Please arrange routine care.",
+    )[0]["content"]
+    assert "CONVERSATION HISTORY:" in step3_advise
+    assert "SENTINEL_TURN_ONE_INJURY" in step3_advise
+
 
 
 

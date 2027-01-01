@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import pytest
+
 from app.schemas import ChecklistItem
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 from app.services.graphrag.ontology import load_ontology
 from app.services.graphrag.condition_ranker import collect_conditions
 from app.services.graphrag.condition_traversals import build_concluded_condition_trace

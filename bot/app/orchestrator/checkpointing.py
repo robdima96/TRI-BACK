@@ -16,16 +16,24 @@ _saver: SqliteSaver | None = None
 def get_checkpointer() -> SqliteSaver:
     global _conn, _saver
     if _saver is None:
-        path = Path(settings.checkpoint_sqlite_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _conn = sqlite3.connect(
-            str(path.resolve()),
-            check_same_thread=False,
-            timeout=5.0,
-        )
-        _conn.execute("PRAGMA journal_mode=WAL;")
-        _conn.execute("PRAGMA synchronous=NORMAL;")
-        _conn.execute("PRAGMA busy_timeout=5000;")
+        raw_path = str(settings.checkpoint_sqlite_path or "").strip()
+        if raw_path == ":memory:":
+            _conn = sqlite3.connect(
+                ":memory:",
+                check_same_thread=False,
+                timeout=5.0,
+            )
+        else:
+            path = Path(raw_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _conn = sqlite3.connect(
+                str(path.resolve()),
+                check_same_thread=False,
+                timeout=5.0,
+            )
+            _conn.execute("PRAGMA journal_mode=WAL;")
+            _conn.execute("PRAGMA synchronous=NORMAL;")
+            _conn.execute("PRAGMA busy_timeout=5000;")
         _saver = SqliteSaver(_conn)
     return _saver
 

@@ -3,6 +3,8 @@
 import asyncio
 import json
 
+import pytest
+
 from tri_back_study_app.adapters.base import ChatTurnResult
 from tri_back_study_app.adapters.http_client import chat_turn_from_payload
 from tri_back_study_app.adapters.presentation import (
@@ -97,11 +99,12 @@ def test_agentic_reasoning_names_inspected_conditions_not_a_leader():
     assert "leading triage concern" not in text.casefold()
 
 
-def test_llm_reasoning_without_concluded_condition_stays_unranked():
+@pytest.mark.parametrize("inference_mode", ["llm", "amie_kg"])
+def test_llm_reasoning_without_concluded_condition_stays_unranked(inference_mode: str):
     trace = GraphTraversalTrace(
-        trace_id="llm",
+        trace_id=inference_mode,
         title="AMIE-KG trace",
-        inference="llm",
+        inference=inference_mode,
         condition_traversals=[
             ConditionTraversal(condition="AAA", risk_score=0.0, rank=1, path_count=1),
             ConditionTraversal(
@@ -593,6 +596,56 @@ def test_arm3_question_turn_hides_graph(monkeypatch):
         fake_chat,
     )
     result = asyncio.run(PresentationAdapter(3).send_message("s1", "hi"))
+    assert result.has_graph is False
+    assert result.graph_json is None
+
+
+def test_arm3_closing_prompt_hides_graph(monkeypatch):
+    async def fake_chat(_session_id: str, _message: str) -> ChatTurnResult:
+        return ChatTurnResult(
+            session_id="s1",
+            response="Anything else you haven't mentioned yet?",
+            question_mode=False,
+            closing_prompt=True,
+            graph_traversal={
+                "trace_id": "t-close",
+                "title": "Traversal",
+                "concluded_condition": "CES",
+                "matched_factors": ["Neuro sensory deficit"],
+                "candidate_conditions": ["CES"],
+                "condition_traversals": [
+                    {
+                        "condition": "CES",
+                        "risk_score": 1.0,
+                        "rank": 1,
+                        "path_count": 1,
+                        "supporting_factors": ["Neuro sensory deficit"],
+                        "steps": [],
+                        "nodes": [
+                            {
+                                "id": "n1",
+                                "elementId": "n1",
+                                "label": "Factor",
+                                "name": "Neuro sensory deficit",
+                                "properties": {"polarity": "affirmed"},
+                            }
+                        ],
+                        "edges": [],
+                        "highlight": {"node_ids": ["n1"], "edge_ids": []},
+                    }
+                ],
+                "steps": [],
+                "highlight": {"node_ids": ["n1"], "edge_ids": []},
+                "nodes": [],
+                "edges": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        "tri_back_study_app.adapters.presentation.call_chat_api",
+        fake_chat,
+    )
+    result = asyncio.run(PresentationAdapter(3).send_message("s1", "no"))
     assert result.has_graph is False
     assert result.graph_json is None
 

@@ -42,7 +42,7 @@ def public_reflex_settings(*, public: bool) -> dict:
         return {
             "frontend_port": 3000,
             "backend_port": 8000,
-            # OneDrive + disk state manager races (stale login_error, lost redirects).
+            # Cloud-synced folders + disk state manager can race (stale login_error, lost redirects).
             "state_manager_mode": StateManagerMode.MEMORY,
         }
     # Do not set api_url/deploy_url. An empty string makes `reflex export`

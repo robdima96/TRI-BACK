@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.schemas import ChecklistItem
 from app.services.amie_kg.kg_board import build_factor_matches_from_state
 from app.services.graphrag.orchestrator import traverse_from_turn
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.services.rag.fusion import build_disposition_seeds
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def test_palliative_exercise_leftover_does_not_become_onset():

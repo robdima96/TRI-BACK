@@ -1,4 +1,4 @@
-"""Phase 2A tests: v6 lookup, Arm 2 step reasoning, Arm 3 payload, and style config."""
+"""Tests for v6 lookup, Arm 2 step reasoning, Arm 3 payload, and style config."""
 
 from __future__ import annotations
 
@@ -37,9 +37,11 @@ STUDY_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_graph_style_config_normalization_and_presentation_overrides(monkeypatch):
-    assert study_config.VALID_GRAPH_STYLES == ("basic", "tree", "replay")
-    assert study_config.normalize_graph_style("TREE") == "tree"
-    assert study_config.normalize_graph_style("Replay") == "replay"
+    # Study app locks to the single radial graph view (Tree & Replay are archived).
+    assert study_config.VALID_GRAPH_STYLES == ("basic",)
+    assert study_config.GRAPH_STYLE_LOCK is True
+    assert study_config.normalize_graph_style("TREE") == "basic"
+    assert study_config.normalize_graph_style("Replay") == "basic"
     assert study_config.normalize_graph_style("invalid") == "basic"
     assert study_config.normalize_graph_style(None) == "basic"
 
@@ -74,6 +76,8 @@ def test_graph_style_config_normalization_and_presentation_overrides(monkeypatch
         ],
     }
 
+    # Default study presentation locks to basic radial view with switcher disabled,
+    # even if legacy style env values like "tree" are passed.
     monkeypatch.setattr(study_config, "GRAPH_DEFAULT_STYLE", "tree")
     monkeypatch.setattr(study_config, "GRAPH_STYLE_LOCK", True)
 
@@ -82,9 +86,9 @@ def test_graph_style_config_normalization_and_presentation_overrides(monkeypatch
         3,
     )
     payload_locked = json.loads(locked.graph_json or "{}")
-    assert payload_locked["styleConfig"] == {"defaultStyle": "tree", "allowSwitch": False}
+    assert payload_locked["styleConfig"] == {"defaultStyle": "basic", "allowSwitch": False}
 
-    # Explicit overrides (e.g. Evaluation always allowing switching) win over .env lock.
+    # Explicit overrides still pass through for compatibility with Evaluation tests.
     eval_turn = apply_arm_presentation(
         ChatTurnResult(session_id="s1", response="ok", graph_traversal=trace_dict),
         3,
@@ -123,7 +127,7 @@ def test_v6_lookup_reads_real_csv_and_handles_r52_r61_r79_r85():
     csv_path = resolve_v6_csv_path()
     assert csv_path is not None and csv_path.is_file()
 
-    # r_79 (Lumbar stiffness) and r_85 (Osteoarthritis -> Non-specific Mechanical Cause): bare URLs
+    # Bare URLs without a doi: prefix (Lumbar stiffness; Osteoarthritis -> Non-specific Mechanical Cause)
     stiff_cits = citations_for_factor("Lumbar stiffness", "Non-specific Mechanical Cause")
     assert stiff_cits
     assert stiff_cits[0]["doi_url"] == "https://doi.org/10.1186/s12891-017-1534-0"
@@ -132,7 +136,7 @@ def test_v6_lookup_reads_real_csv_and_handles_r52_r61_r79_r85():
     assert oa_cits
     assert oa_cits[0]["doi_url"] == "https://doi.org/10.1007/s13244-018-0638-x"
 
-    # r_52 (Severe pain -> AAA) and r_61 (Severe pain -> DVT): tbd -> empty doi_url
+    # Placeholder tbd evidence entries (Severe pain -> AAA / DVT) normalize to empty doi_url
     aaa_severe = citations_for_factor("Severe pain", "AAA")
     assert aaa_severe
     assert aaa_severe[0]["doi_url"] == ""
@@ -472,10 +476,10 @@ def test_arm3_payload_preserves_phase1_metadata_and_asked_is_not_mediator():
         ],
     )
 
-    payload = build_arm3_graph_payload(trace, default_style="replay", allow_style_switch=True)
+    payload = build_arm3_graph_payload(trace, default_style="replay", allow_style_switch=False)
     assert payload["hasMediators"] is False  # "asked" must NOT count as a mediator!
     assert payload["hasOtherPaths"] is True
-    assert payload["styleConfig"] == {"defaultStyle": "replay", "allowSwitch": True}
+    assert payload["styleConfig"] == {"defaultStyle": "basic", "allowSwitch": False}
     assert payload["turnTimeline"] == [
         {
             "turn": 1,
@@ -604,7 +608,7 @@ def test_arm3_legacy_trace_hydrates_v6_other_paths_citations_and_timeline():
     assert sev_edge["citations"][0]["doi_url"].startswith("https://")
     assert arm3_graph_json(legacy_trace) is not None
 
-    # Verify graph_inline.js cleanup contracts
+    # Verify graph_inline.js cleanup & single-view contracts
     inline_js = (STUDY_ROOT / "assets/graph_inline.js").read_text(encoding="utf-8")
     assert "filterElementsByScope" not in inline_js
     assert "Leading match" not in inline_js
@@ -617,6 +621,23 @@ def test_arm3_legacy_trace_hydrates_v6_other_paths_citations_and_timeline():
     assert "Recorded on Turn " not in inline_js
     assert "expandConditionNeighborhood" in inline_js
     assert "collapseConditionNeighborhood" in inline_js
+    # No multi-view switcher, "Basic" label, or Tree/Replay UI in active runtime
+    assert "traversal-pill-group" not in inline_js
+    assert "traversal-pill-btn" not in inline_js
+    assert "Graph view mode" not in inline_js
+    assert ">Basic<" not in inline_js
+    assert ">Tree<" not in inline_js
+    assert ">Replay<" not in inline_js
+    assert "traversal-replay-bar" not in inline_js
+    assert "function computeTreeLayout" not in inline_js
+    assert "function applyReplayVisibility" not in inline_js
+
+    # Archived multi-view script preserves Tree and Replay generators for retrieval
+    archived_js = (STUDY_ROOT / "archive/graph_inline_multiview.js").read_text(encoding="utf-8")
+    assert "function computeTreeLayout" in archived_js
+    assert "function applyReplayVisibility" in archived_js
+    assert "computeConcludedScreenTurn" in archived_js
+    assert "_finalPolarity" in archived_js
 
     legend_block = inline_js.split('class="traversal-legend"', 1)[1].split("</div>", 1)[0]
     legend_tokens = [
@@ -641,8 +662,6 @@ def test_arm3_legacy_trace_hydrates_v6_other_paths_citations_and_timeline():
     assert '"line-style": "dashed"' in cy_js
     assert "node[replayPending = 'yes'][nodeType = 'Condition']" in cy_js
     assert "edge[replayPending = 'yes']" in cy_js
-    assert "computeConcludedScreenTurn" in inline_js
-    assert "_finalPolarity" in inline_js
 
 
 def test_arm3_entailed_factor_inherits_turn_instead_of_backdating_to_turn_1():

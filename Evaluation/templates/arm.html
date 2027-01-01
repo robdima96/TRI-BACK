@@ -24,6 +24,11 @@
         · <a href="/runs/{{ run_id }}/{{ case_id }}/file/arm{{ arm }}_{{ 'low' if arm == 1 else 'med' if arm == 2 else 'high' }}.html">Download HTML</a>
       </p>
     </div>
+    {% if disposition_mode %}
+      <div class="top-actions">
+        <span class="meta-pill mode-badge mode-{{ disposition_mode }}">{{ disposition_mode | mode_label }}</span>
+      </div>
+    {% endif %}
   </header>
 
   <div class="metrics-layout">
@@ -88,7 +93,12 @@
     </section>
 
     <aside class="card side-card" style="padding:16px">
-      <h2 style="margin:0 0 10px;font-size:1.05rem">Case outcome</h2>
+      <div class="side-head">
+        <h2>Case outcome</h2>
+        {% if disposition_mode %}
+          <span class="tag mode-tag mode-{{ disposition_mode }}">{{ disposition_mode | mode_label }}</span>
+        {% endif %}
+      </div>
       {% if suite_row %}
         <div class="grid-metrics">
           <div class="metric">
@@ -118,7 +128,7 @@
         </div>
         {% if outcome.floor_differs or suite_row.triage_escalated_by_agent %}
           <p class="sub" style="font-size:0.84rem">
-            KG floor: <strong>{{ outcome.graph_disposition_label or "—" }}</strong> · Reasoner choice: <strong>{{ outcome.agent_disposition_label or "—" }}</strong>
+            {{ "Condition floor" if is_non_kg else "KG floor" }}: <strong>{{ outcome.graph_disposition_label or "—" }}</strong> · Reasoner choice: <strong>{{ outcome.agent_disposition_label or "—" }}</strong>
           </p>
         {% endif %}
         {% if suite_row.tokens and suite_row.tokens.total is not none %}

@@ -2,15 +2,23 @@
 
 from unittest.mock import patch
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from app.domains import get_domain_pack, load_ontology_for_pack
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 from app.orchestrator.dormant import (
     DORMANT_PHASE,
     DORMANT_REPLY,
     INTAKE_PHASE,
     detect_grounded_change,
     detect_symptom_change,
+    is_closing_confirmation_reply,
     red_flag_scoring_factors,
 )
 from app.orchestrator.graph import build_chat_graph
@@ -504,13 +512,13 @@ def test_resume_asked_factor_credits_bare_no(monkeypatch):
                 "triage_level": "",
                 "cited_factors": ["Saddle anaesthesia"],
                 "rationale": "Check bladder.",
+                "draft_response": "Have you noticed any changes in bladder control?",
             }
         ),
         json.dumps(
             {
+                "critique": "Focused follow-up question.",
                 "patient_response": "Have you noticed any changes in bladder control?",
-                "named_factors": [],
-                "named_conditions": [],
             }
         ),
     ]
@@ -571,3 +579,65 @@ def test_dormant_reply_node_returns_static_canned_copy_without_llm():
     assert out["session_phase"] == DORMANT_PHASE
     assert out["question_mode"] is False
     assert out["escalated"] is False
+
+
+def test_is_closing_confirmation_reply_accepts_explicit_denials_and_rejects_substantive():
+    accepted = [
+        "no",
+        "No.",
+        "nothing else",
+        "No, nothing else.",
+        "No, I don't have anything else.",
+        "No, I don't have anything else to add.",
+        "No, I haven't noticed anything else.",
+        "No, I haven't noticed any other symptoms.",
+        "No, that's everything, thank you.",
+        "I can't think of anything else.",
+        "Not that I can think of.",
+        "No, I think I've mentioned everything.",
+        "That's all.",
+    ]
+    for text in accepted:
+        assert is_closing_confirmation_reply(text) is True, f"Expected True for {text!r}"
+
+    rejected = [
+        "",
+        "   ",
+        "yes",
+        "it's worse",
+        "I've also been feeling nauseous, vomiting, and light-headed when I stand up suddenly.",
+        "I also noticed a decrease in height and smoke 1.5 packs a day.",
+        "No, actually I've been feeling dizzy.",
+        "No, I don't have anything else except I fainted yesterday.",
+        "No, I don't have a fever, diarrhea, or any urinary symptoms.",
+    ]
+    for text in rejected:
+        assert is_closing_confirmation_reply(text) is False, f"Expected False for {text!r}"
+
+
+def test_detect_symptom_change_and_dormant_reopen_on_vascular_systemic_cues():
+    msg = "I've also been feeling nauseous, vomiting, and light-headed when I stand up suddenly."
+    assert detect_symptom_change(message=msg) is True
+    assert detect_symptom_change(message="I have a pulsating feeling in my abdomen.") is True
+    assert detect_symptom_change(message="No nausea, no vomiting, and no dizziness.") is False
+
+    graph = build_chat_graph()
+    config = {"configurable": {"thread_id": "dorm-vascular-reopen"}}
+    graph.update_state(
+        config,
+        {
+            "session_id": "dorm-vascular-reopen",
+            "session_phase": DORMANT_PHASE,
+            "clinical_checklist": _CHECKLIST,
+            "messages": [
+                HumanMessage(content="My back has been aching."),
+                AIMessage(content=DORMANT_REPLY),
+            ],
+        },
+    )
+    out = graph.invoke(
+        {"session_id": "dorm-vascular-reopen", "messages": [HumanMessage(content=msg)]},
+        config,
+    )
+    assert out["final_response"] != DORMANT_REPLY
+    assert out["symptoms_changed"] is True

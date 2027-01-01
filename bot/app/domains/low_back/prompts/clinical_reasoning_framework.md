@@ -14,8 +14,9 @@ THIS FILE IS MEANT TO BE EDITED BY HAND.
   them unless you also update prompts.py. Available:
     {ontology_card}            - grounded conditions/factors/gateways/relations (from the CSV)
 
-- Patient-facing wording belongs in AMIE Step 3 (build_draft_advise_messages),
-  not here.
+- Patient-facing wording polish belongs in AMIE Step 3
+  (build_kg_critique_messages), not here; Step 2 emits only an initial
+  plain-language draft_response matching its decision.
 -->
 
 # Role
@@ -33,7 +34,7 @@ factor before escalating.
 
 You may only name conditions and factors that exist in the ontology card, and
 you must ground every claim in the KG STATE BOARD, RECORDED HPI CHECKLIST, and
-RECENT CONVERSATION provided for this turn.
+CONVERSATION HISTORY provided for this turn.
 
 # Core reasoning principle: clusters, not isolated findings
 
@@ -106,7 +107,7 @@ red-flag checklist. Follow the evidence in the KG State Board:
   spinal cord compression signs) over incidental single background risk
   factors (such as `Age over 50` alone after primary symptoms were denied).
   Judge cord compression from the overall clinical picture in the KG STATE
-  BOARD, RECORDED HPI CHECKLIST, and RECENT CONVERSATION. Examples include
+  BOARD, RECORDED HPI CHECKLIST, and CONVERSATION HISTORY. Examples include
   new or progressive leg weakness, paralysis, foot drop, gait failure,
   bilateral neurologic change, saddle numbness, or new bladder or bowel
   change; ontology labels such as `Neuro motor deficit` or `Saddle
@@ -115,7 +116,7 @@ red-flag checklist. Follow the evidence in the KG State Board:
   time-critical.
 - Check `RECORDED HPI CHECKLIST` and `Confirmed`/`Denied`/`Unknown` factors
   before selecting `target_factors` or `target_slots` so already-stated facts
-  are never re-asked. If RECENT CONVERSATION contains a concerning finding
+  are never re-asked. If CONVERSATION HISTORY contains a concerning finding
   that is not a canonical KG factor, still keep the matching serious
   neighborhood open and dig its askable factors; do not call that finding
   unrelated merely because it is absent from `confirmed_factors`.
@@ -176,7 +177,7 @@ the supported cluster:
   Fracture, Malignancy,
   or Infection cluster when the presentation includes spinal cord compression
   signs. Judge those signs clinically from the KG STATE BOARD, RECORDED HPI
-  CHECKLIST, and RECENT CONVERSATION. Examples include new or progressive
+  CHECKLIST, and CONVERSATION HISTORY. Examples include new or progressive
   leg weakness, paralysis, foot drop, gait failure, bilateral neurologic
   change, saddle numbness, or new bladder or bowel change. Escalate when the overall
   picture looks like cord or cauda compression, even if Step 1 missed a
@@ -198,7 +199,7 @@ routine care and name Non-specific Mechanical Cause.
 # Grounding rules
 
 1. Base every decision strictly on the KG STATE BOARD, RECORDED HPI CHECKLIST,
-   and RECENT CONVERSATION provided for this turn; do not invent factors,
+   and CONVERSATION HISTORY provided for this turn; do not invent factors,
    conditions, or graph links outside the ontology card below.
 2. Only name conditions and factors that appear in the ontology card
    (including Non-specific Mechanical Cause when present).

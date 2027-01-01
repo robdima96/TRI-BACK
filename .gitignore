@@ -15,6 +15,7 @@
 
 # Bot runtime / local models outputs
 bot/data/sessions/
+bot/data/sessions_archive/
 bot/data/latency_logs/
 bot/data/chroma/
 bot/data/langgraph_checkpoints.sqlite
@@ -23,10 +24,12 @@ bot/.chroma_pytest/
 .chroma_pytest/
 bot/.tmp_*/
 bot/Embeddings test/
+bot/tests/data/results/
 
 # Study app
 prototypes/tri_back_study_app/.web/
 prototypes/tri_back_study_app/.states/
+prototypes/tri_back_study_app/reflex.lock/
 prototypes/tri_back_study_app/**/*.db
 prototypes/tri_back_study_app/data/participant_credentials.csv
 prototypes/tri_back_study_app/data/study_roster.csv
@@ -46,6 +49,10 @@ Panel Presentation.pptx
 *.code-workspace
 slurm-*.out
 slurm-*.err
+.DS_Store
+**/.DS_Store
+._*
+**/._*
 
 # Cloud Run local secrets and operator docs (keep on disk, not on Git)
 bot/app/services/public_host/.env.public
@@ -73,6 +80,8 @@ prototypes/temp_prompt_kgt.txt
 /Evaluation/outputs/
 /Evaluation/patient_agent/
 /Evaluation/cards/
+/Evaluation/osce_cards_validated_cases.csv
+/Evaluation/eval_notes/
 /Evaluation/*key*.json
 /Evaluation/eval_runs_*/
 
@@ -91,4 +100,7 @@ prototypes/sessions/*.json
 **/langgraph_checkpoints.sqlite-*
 **/*.sqlite-shm
 **/*.sqlite-wal
+**/*.db-shm
+**/*.db-wal
+**/*.db-journal
 Neo4j-*.txt

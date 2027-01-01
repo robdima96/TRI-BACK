@@ -1,4 +1,4 @@
-"""Parse red-flags edge and factor-sheet CSV rows (mirrors ``Graphs/graph_builder.py``)."""
+"""Parse red-flags edge and factor-sheet CSV rows for the local graph pack."""
 
 from __future__ import annotations
 

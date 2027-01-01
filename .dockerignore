@@ -25,8 +25,16 @@ bot/Knowledge Base/
 bot/docs/
 bot/scripts/
 bot/tests/
+bot/app/services/public_host/.env.public
+bot/app/services/public_host/.run/
+bot/app/services/public_host/cloud_run/.env.cloud
+bot/app/services/public_host/cloud_run/.env.cloud.example
+bot/app/services/public_host/cloud_run/*.md
+bot/app/services/public_host/cloud_run/*.local.ps1
 Neo4j-*.txt
 
+**/*.db
+**/*.db-*
 **/*.sqlite*
 **/*.pdf
 **/*.pptx
@@ -34,5 +42,8 @@ Neo4j-*.txt
 prototypes/sessions/
 prototypes/*.txt
 prototypes/*.py
+prototypes/tri_back_study_app/archive/
+prototypes/tri_back_study_app/tests/
+prototypes/tri_back_study_app/reflex.lock/
 prototypes/tri_back_study_app/data/participant_credentials.csv
 prototypes/tri_back_study_app/data/study_roster.csv

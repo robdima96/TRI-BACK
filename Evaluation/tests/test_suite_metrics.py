@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
+
+HERE = Path(__file__).resolve().parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
 from eval_config import DialogueConfig, config_from_mapping
 from eval_metrics import (
@@ -15,6 +21,17 @@ from eval_metrics import (
     suite_summary,
 )
 from eval_runner import SequenceClient, run_attempt
+
+_HAS_PATIENT_AGENT = (HERE / "patient_agent" / "lib" / "patient.py").is_file()
+_HAS_VALIDATED_CSV = (HERE / "osce_cards_validated_cases.csv").is_file()
+_REQUIRES_PATIENT_AGENT = pytest.mark.skipif(
+    not _HAS_PATIENT_AGENT,
+    reason="requires local Evaluation/patient_agent tree",
+)
+_REQUIRES_VALIDATED_SUITE = pytest.mark.skipif(
+    not (_HAS_PATIENT_AGENT and _HAS_VALIDATED_CSV),
+    reason="requires local Evaluation/patient_agent and Evaluation/osce_cards_validated_cases.csv",
+)
 
 
 def _card(case_id: str = "c1") -> dict:
@@ -125,6 +142,7 @@ def test_incomplete_dialogues_are_left_out_of_accuracy():
     assert summary["tokens"]["rows"][0] == {"bot": 10, "patient": 2, "total": 12}
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_run_attempt_stores_suite_fields_beside_wording_metrics():
     card = _card()
     card["Hidden"]["red_flag_condition"] = "Cauda equina syndrome"
@@ -429,6 +447,7 @@ def test_session_page_renders_disposition_audit(tmp_path: Path, monkeypatch):
     assert "Escalated above floor" not in page2.text
 
 
+@_REQUIRES_VALIDATED_SUITE
 def test_validated_suite_builds_one_card_per_csv_row(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("app.RUNS", tmp_path / "runs")
     monkeypatch.setattr("app.OUTPUTS", tmp_path / "outputs")
@@ -461,6 +480,7 @@ def test_validated_suite_builds_one_card_per_csv_row(tmp_path: Path, monkeypatch
     assert sample["Hidden"]["reference_disposition"]
 
 
+@_REQUIRES_PATIENT_AGENT
 def test_system_failure_payload_classifies_as_failure_not_dormant():
     from lib.tri_back import classify_turn
 
@@ -505,7 +525,12 @@ def test_suite_summary_stamps_run_metadata():
                     "generator_backend": "openai_compat",
                     "generator_model": "gpt-4o-mini",
                     "disposition_mode": "llm",
-                    "graph_version": "red_flags_edges_v5_2026.12.2",
+                    "graph_version": "red_flags_edges_v6_2026.12.25",
+                    "effective_temperature": 0.2,
+                    "temperature_sent": True,
+                    "thinking_config": "disabled",
+                    "effective_schema_mode": "json_schema",
+                    "generator_seed": 42,
                     "questions_asked": 6,
                 },
             }
@@ -521,7 +546,12 @@ def test_suite_summary_stamps_run_metadata():
         "generator_backend": "openai_compat",
         "generator_model": "gpt-4o-mini",
         "disposition_mode": "llm",
-        "graph_version": "red_flags_edges_v5_2026.12.2",
+        "graph_version": "red_flags_edges_v6_2026.12.25",
+        "effective_temperature": 0.2,
+        "temperature_sent": True,
+        "thinking_config": "disabled",
+        "effective_schema_mode": "json_schema",
+        "generator_seed": 42,
     }
 
 
@@ -1084,7 +1114,7 @@ def test_legacy_run_hydrates_escalated_and_clamped_cases_on_metrics_and_exports(
 def test_extract_turn_interventions_all_sources_and_legacy_sessions():
     from eval_metrics import INTERVENTION_SPEC, extract_turn_interventions
 
-    assert len(INTERVENTION_SPEC) == 15
+    assert len(INTERVENTION_SPEC) == 16
 
     # 1. Full session turn firing every canonical key (deduplicated & canonically ordered)
     events = extract_turn_interventions(
@@ -1117,6 +1147,7 @@ def test_extract_turn_interventions_all_sources_and_legacy_sessions():
                     "rail_override:no_remaining_targets",
                     "rail_override:force_advise",
                     "step2_retry:malformed_json",
+                    "step3_retry:malformed_json",
                     "step3_wording_repair:2",
                     "rail_fallback:top_kg_gap",
                 ],
@@ -1142,8 +1173,10 @@ def test_extract_turn_interventions_all_sources_and_legacy_sessions():
     assert "Chills" in by_key["negated_evidence_span"]["detail"]
     assert "malformed_json" in by_key["step1_retry"]["detail"]
     assert "malformed_json" in by_key["step2_retry"]["detail"]
+    assert "malformed_json" in by_key["step3_retry"]["detail"]
     assert "2 repairs" in by_key["step3_wording_repair"]["detail"]
     assert by_key["step1_retry"]["is_rail_or_clamp"] is False
+    assert by_key["step3_retry"]["is_rail_or_clamp"] is False
     assert by_key["triage_floor_clamped"]["is_rail_or_clamp"] is True
 
     # 2. Legacy disposition without explicit agent_below_floor_clamped infers clamp
@@ -1732,14 +1765,14 @@ def test_pre_rail_prediction_returns_empty_when_escalated_with_stale_agent_dispo
     assert pre["policy_override_count"] == 1
 
 
-def test_intervention_audit_table_covers_all_15_intervention_types():
+def test_intervention_audit_table_covers_all_16_intervention_types():
     from eval_metrics import INTERVENTION_SPEC, intervention_audit_table
 
-    assert len(INTERVENTION_SPEC) == 15
+    assert len(INTERVENTION_SPEC) == 16
     all_keys = [key for key, _, _, _ in INTERVENTION_SPEC]
 
     rec_all = {
-        "case_id": "all_15",
+        "case_id": "all_16",
         "reached_disposition": True,
         "escalated": True,
         "agent_below_floor_clamped": True,
@@ -1849,6 +1882,911 @@ def test_session_page_renders_working_ddx_without_score_and_policy_override_audi
         and "respiratory_distress" in ev.get("detail", "")
         for ev in popup["interventions"]
     )
+
+
+def test_completion_rate_and_under_triage_rate_including_empty():
+    empty = suite_summary([])
+    assert empty["n"] == 0
+    assert empty["n_scored"] == 0
+    assert empty["completion_rate"] is None
+    assert empty["disposition"]["under_triage"] == 0
+    assert empty["disposition"]["under_triage_rate"] is None
+
+    records = [
+        _record(
+            "c1",
+            gold_condition="CES",
+            predicted_condition="CES",
+            gold_disposition="emergency care",
+            predicted_disposition="emergency_care",
+            reached=True,
+        ),
+        _record(
+            "c2",
+            gold_condition="AAA",
+            predicted_condition="Fracture",
+            gold_disposition="emergency care",
+            predicted_disposition="urgent_care",
+            reached=True,
+        ),
+        _record(
+            "c3",
+            gold_condition="None",
+            predicted_condition="None",
+            gold_disposition="routine care",
+            predicted_disposition="urgent_care",
+            reached=True,
+        ),
+        _record(
+            "c4",
+            gold_condition="DVT",
+            predicted_condition="",
+            gold_disposition="urgent care",
+            predicted_disposition="",
+            reached=False,
+        ),
+    ]
+    summary = suite_summary(records)
+    assert summary["n"] == 4
+    assert summary["n_scored"] == 3
+    assert summary["n_incomplete"] == 1
+    assert summary["completion_rate"] == 0.75
+    assert summary["disposition"]["under_triage"] == 1
+    assert summary["disposition"]["under_triage_rate"] == round(1 / 3, 4)
+    assert summary["disposition"]["over_triage"] == 1
+
+
+def test_hallucination_rate_across_all_stages_and_modes():
+    from eval_metrics import HALLUCINATION_STAGES
+
+    # Case 1 (amie_kg): Step 1 unknown_factor + Step 2 target_factor/target_condition/concluded_condition.
+    sess_kg = {
+        "extraction_history": [
+            {
+                "turn_index": 1,
+                "rejected_factors": [
+                    {"factor": "Imaginary sign", "reason": "unknown_factor"},
+                    {"factor": "Age over 50", "reason": "threshold_gate_failed"},
+                ],
+            }
+        ],
+        "orchestrator_history": [
+            {
+                "turn_index": 1,
+                "disposition_mode": "amie_kg",
+                "agent_trace": {
+                    "mode": "amie_kg",
+                    "out_of_ontology_events": [
+                        {"stage": "step2_target_factor", "name": "Phantom reflex", "attempt": 1},
+                        {"stage": "step2_target_condition", "name": "Sciatica", "attempt": 1},
+                    ],
+                },
+            },
+            {
+                "turn_index": 2,
+                "disposition_mode": "amie_kg",
+                "agent_trace": {
+                    "mode": "amie_kg",
+                    "out_of_ontology_events": [
+                        {"stage": "step2_concluded_condition", "name": "Herniated disc", "attempt": 1},
+                    ],
+                },
+            },
+        ],
+    }
+    rec_hal = dialogue_record(
+        case_id="kg_hal",
+        messages=[
+            {
+                "role": "chatbot",
+                "kind": "disposition",
+                "text": "Please seek urgent care.",
+                "raw": {
+                    "primary_condition": "Fracture",
+                    "triage_level": "urgent_care",
+                    "disposition_mode": "amie_kg",
+                },
+            }
+        ],
+        gold_condition="Fracture",
+        gold_disposition="urgent care",
+        duration_sec=5.0,
+        patient_usage=None,
+        reached_disposition=True,
+        session=sess_kg,
+    )
+    assert rec_hal["hallucination"] == {
+        "any": True,
+        "count": 4,
+        "by_stage": {
+            "step1_factor": 1,
+            "step2_target_factor": 1,
+            "step2_target_condition": 1,
+            "step2_concluded_condition": 1,
+        },
+        "names": ["Imaginary sign", "Phantom reflex", "Sciatica", "Herniated disc"],
+        "factor_level_applicable": True,
+    }
+
+    # Case 2 (amie_kg): clean completed dialogue with zero hallucinations.
+    rec_clean = dialogue_record(
+        case_id="kg_clean",
+        messages=[
+            {
+                "role": "chatbot",
+                "kind": "disposition",
+                "text": "Routine care.",
+                "raw": {
+                    "primary_condition": "None",
+                    "triage_level": "routine_care",
+                    "disposition_mode": "amie_kg",
+                },
+            }
+        ],
+        gold_condition="None",
+        gold_disposition="routine care",
+        duration_sec=3.0,
+        patient_usage=None,
+        reached_disposition=True,
+        session={"extraction_history": [], "orchestrator_history": []},
+    )
+    assert rec_clean["hallucination"]["any"] is False
+    assert rec_clean["hallucination"]["count"] == 0
+    assert rec_clean["hallucination"]["factor_level_applicable"] is True
+
+    # Case 3 (incomplete): excluded from hallucination rate denominator.
+    rec_inc = dialogue_record(
+        case_id="kg_inc",
+        messages=[
+            {
+                "role": "chatbot",
+                "kind": "question",
+                "text": "Any pain?",
+                "raw": {
+                    "disposition_mode": "amie_kg",
+                    "agent_trace": {
+                        "out_of_ontology_events": [
+                            {"stage": "step2_target_factor", "name": "Ghost", "attempt": 1}
+                        ]
+                    },
+                },
+            }
+        ],
+        gold_condition="CES",
+        gold_disposition="emergency care",
+        duration_sec=2.0,
+        patient_usage=None,
+        reached_disposition=False,
+    )
+    assert rec_inc["hallucination"]["any"] is True  # Raw fallback captured it on the record
+
+    kg_summary = suite_summary([rec_hal, rec_clean, rec_inc])
+    hal = kg_summary["hallucination"]
+    assert hal["n_evaluated"] == 2
+    assert hal["n_hallucinated"] == 1
+    assert hal["rate"] == 0.5
+    assert hal["total_events"] == 4
+    assert hal["factor_level_applicable"] is True
+    assert set(hal["by_stage"].keys()) == set(HALLUCINATION_STAGES)
+    assert hal["by_stage"]["step1_factor"] == {"events": 1, "dialogues": 1, "rate": 0.5}
+    assert hal["by_stage"]["step2_target_factor"] == {"events": 1, "dialogues": 1, "rate": 0.5}
+    assert hal["by_stage"]["step2_target_condition"] == {"events": 1, "dialogues": 1, "rate": 0.5}
+    assert hal["by_stage"]["step2_concluded_condition"] == {"events": 1, "dialogues": 1, "rate": 0.5}
+
+    # Case 4 (amie_llm) & Case 5 (free_llm): factor_level_applicable is False, concluded_condition audited.
+    rec_amie_llm = dialogue_record(
+        case_id="amie_llm_1",
+        messages=[
+            {
+                "role": "chatbot",
+                "kind": "disposition",
+                "text": "Urgent care.",
+                "raw": {
+                    "primary_condition": "Fracture",
+                    "triage_level": "urgent_care",
+                    "disposition_mode": "amie_llm",
+                },
+            }
+        ],
+        gold_condition="Fracture",
+        gold_disposition="urgent care",
+        duration_sec=4.0,
+        patient_usage=None,
+        reached_disposition=True,
+        session={
+            "orchestrator_history": [
+                {
+                    "turn_index": 1,
+                    "disposition_mode": "amie_llm",
+                    "agent_trace": {
+                        "mode": "amie_llm",
+                        "out_of_ontology_events": [
+                            {"stage": "amie_llm_concluded_condition", "name": "Lumbar sprain", "attempt": 1}
+                        ],
+                    },
+                }
+            ]
+        },
+    )
+    assert rec_amie_llm["hallucination"]["factor_level_applicable"] is False
+    assert rec_amie_llm["hallucination"]["by_stage"] == {"amie_llm_concluded_condition": 1}
+    amie_llm_sum = suite_summary([rec_amie_llm])
+    assert amie_llm_sum["hallucination"]["factor_level_applicable"] is False
+    assert amie_llm_sum["hallucination"]["rate"] == 1.0
+    assert amie_llm_sum["hallucination"]["by_stage"]["amie_llm_concluded_condition"] == {
+        "events": 1,
+        "dialogues": 1,
+        "rate": 1.0,
+    }
+
+    rec_free = dialogue_record(
+        case_id="free_1",
+        messages=[
+            {
+                "role": "chatbot",
+                "kind": "disposition",
+                "text": "Urgent care.",
+                "raw": {
+                    "primary_condition": "Fracture",
+                    "triage_level": "urgent_care",
+                    "disposition_mode": "free_llm",
+                    "agent_trace": {
+                        "mode": "free_llm",
+                        "out_of_ontology_events": [
+                            {"stage": "free_llm_concluded_condition", "name": "Facet arthritis", "attempt": 1}
+                        ],
+                    },
+                },
+            }
+        ],
+        gold_condition="Fracture",
+        gold_disposition="urgent care",
+        duration_sec=2.0,
+        patient_usage=None,
+        reached_disposition=True,
+    )
+    assert rec_free["hallucination"]["factor_level_applicable"] is False
+    assert rec_free["hallucination"]["by_stage"] == {"free_llm_concluded_condition": 1}
+    free_sum = suite_summary([rec_free])
+    assert free_sum["hallucination"]["factor_level_applicable"] is False
+    assert free_sum["hallucination"]["by_stage"]["free_llm_concluded_condition"]["dialogues"] == 1
+
+
+def test_ignored_evidence_overall_time_critical_legacy_llm_and_non_kg_na():
+    from eval_metrics import default_ontology_index, is_time_critical_condition
+
+    # Verify default v6 CSV ontology loader parses real askable factors and excludes non-askables.
+    live_idx = default_ontology_index()
+    if live_idx.get("edges_csv"):
+        aaa_askable = live_idx["askable_by_condition"].get("aaa") or []
+        assert "Abdominal pain" in aaa_askable
+        assert "Age over 50" not in aaa_askable
+        assert "Male sex" not in aaa_askable
+        ces_askable = live_idx["askable_by_condition"].get("ces") or []
+        assert "Saddle anaesthesia" in ces_askable
+        assert "Bladder dysfunction" in ces_askable
+
+    # Time-critical condition alias matching.
+    for label in (
+        "CES",
+        "Cauda equina syndrome (CES)",
+        "AAA",
+        "Abdominal aortic aneurysm (AAA)",
+        "DVT",
+        "Deep vein thrombosis (DVT)",
+    ):
+        assert is_time_critical_condition(label) is True
+    for label in ("Fracture", "Malignancy", "Infection", "Non-specific Mechanical Cause"):
+        assert is_time_critical_condition(label) is False
+
+    custom_ont = {
+        "askable_by_condition": {
+            "ces": ["Saddle anaesthesia", "Bladder dysfunction", "Bowel dysfunction", "Bilat neuro motor deficit"],
+            "aaa": ["Abdominal pain", "Syncope"],
+            "fracture": ["Recent trauma", "Point tenderness"],
+        },
+        "time_critical_conditions": {"CES", "AAA", "DVT"},
+    }
+
+    # Case 1 (amie_kg, CES time-critical): 2 of 4 closed (affirmed + unknown, case-insensitive) -> 0.5 unclosed.
+    r_ces = dialogue_record(
+        case_id="ie_ces",
+        messages=[{"role": "chatbot", "kind": "disposition", "text": "Emergency care.", "raw": {"disposition_mode": "amie_kg"}}],
+        gold_condition="Cauda equina syndrome (CES)",
+        gold_disposition="emergency care",
+        duration_sec=5.0,
+        patient_usage=None,
+        reached_disposition=True,
+        session={"factor_states": {"saddle anaesthesia": "affirmed", "Bladder dysfunction": "unknown"}},
+        ontology_index=custom_ont,
+    )
+    assert r_ces["ignored_evidence"] == {
+        "applicable": True,
+        "is_time_critical": True,
+        "total_askable": 4,
+        "unclosed_askable": 2,
+        "unclosed_share": 0.5,
+        "closed_none": False,
+    }
+
+    # Case 2 (legacy "llm", AAA time-critical): 0 of 2 closed -> unclosed_share=1.0, closed_none=True.
+    r_aaa = dialogue_record(
+        case_id="ie_aaa",
+        messages=[{"role": "chatbot", "kind": "disposition", "text": "Emergency care.", "raw": {"disposition_mode": "llm"}}],
+        gold_condition="Abdominal aortic aneurysm (AAA)",
+        gold_disposition="emergency care",
+        duration_sec=5.0,
+        patient_usage=None,
+        reached_disposition=True,
+        session={"factor_states": {}},
+        ontology_index=custom_ont,
+    )
+    assert r_aaa["ignored_evidence"] == {
+        "applicable": True,
+        "is_time_critical": True,
+        "total_askable": 2,
+        "unclosed_askable": 2,
+        "unclosed_share": 1.0,
+        "closed_none": True,
+    }
+
+    # Case 3 (amie_kg, Fracture non-time-critical): 2 of 2 closed (denied + affirmed) -> unclosed_share=0.0.
+    r_fx = dialogue_record(
+        case_id="ie_fx",
+        messages=[{"role": "chatbot", "kind": "disposition", "text": "Urgent care.", "raw": {"disposition_mode": "amie_kg"}}],
+        gold_condition="Fracture",
+        gold_disposition="urgent care",
+        duration_sec=5.0,
+        patient_usage=None,
+        reached_disposition=True,
+        session={"factor_states": {"Recent trauma": "denied", "Point tenderness": "affirmed"}},
+        ontology_index=custom_ont,
+    )
+    assert r_fx["ignored_evidence"] == {
+        "applicable": True,
+        "is_time_critical": False,
+        "total_askable": 2,
+        "unclosed_askable": 0,
+        "unclosed_share": 0.0,
+        "closed_none": False,
+    }
+
+    summary = suite_summary([r_ces, r_aaa, r_fx])
+    ie = summary["ignored_evidence"]
+    assert ie["applicable"] is True
+    assert ie["all_conditions"] == {
+        "n": 3,
+        "mean_unclosed_share": round((0.5 + 1.0 + 0.0) / 3, 4),
+        "closed_none_count": 1,
+        "closed_none_rate": round(1 / 3, 4),
+    }
+    assert ie["time_critical"] == {
+        "n": 2,
+        "mean_unclosed_share": 0.75,
+        "closed_none_count": 1,
+        "closed_none_rate": 0.5,
+    }
+
+    # amie_llm and free_llm: ignored_evidence is N/A (applicable: False).
+    for non_kg in ("amie_llm", "free_llm"):
+        r_non_kg = dialogue_record(
+            case_id=f"ie_{non_kg}",
+            messages=[{"role": "chatbot", "kind": "disposition", "text": "Emergency care.", "raw": {"disposition_mode": non_kg}}],
+            gold_condition="CES",
+            gold_disposition="emergency care",
+            duration_sec=4.0,
+            patient_usage=None,
+            reached_disposition=True,
+            session={"factor_states": {}},
+            ontology_index=custom_ont,
+        )
+        assert r_non_kg["ignored_evidence"]["applicable"] is False
+        assert r_non_kg["ignored_evidence"]["unclosed_share"] is None
+        assert r_non_kg["ignored_evidence"]["closed_none"] is None
+        non_kg_sum = suite_summary([r_non_kg])
+        assert non_kg_sum["ignored_evidence"]["applicable"] is False
+        assert non_kg_sum["ignored_evidence"]["all_conditions"]["n"] == 0
+        assert non_kg_sum["ignored_evidence"]["all_conditions"]["mean_unclosed_share"] is None
+
+
+def test_student_t_ci95_accuracy_and_tokenizer_invariant_efficiency():
+    import math
+
+    from eval_metrics import _distribution, _t_critical_95, format_stop_reason
+
+    # Verify stop reason labels for amie_llm / free_llm.
+    assert format_stop_reason("amie_llm:advise") == "AMIE LLM advise"
+    assert format_stop_reason("amie_llm:ask") == "AMIE LLM ask"
+    assert format_stop_reason("free_llm:advise") == "Free LLM advise"
+
+    # Verify exact Student-t critical values for df=1, 4, 9, 80 (n=2, 5, 10, 81).
+    assert abs(_t_critical_95(1) - 12.7062047364) < 1e-6
+    assert abs(_t_critical_95(4) - 2.7764451052) < 1e-6
+    assert abs(_t_critical_95(9) - 2.2621571627) < 1e-6
+    assert abs(_t_critical_95(80) - 1.9900634210) < 1e-5
+
+    # n < 2 -> sd, se, ci95_low, ci95_high are None.
+    d0 = _distribution([])
+    assert d0["sd"] is None and d0["se"] is None and d0["ci95_low"] is None and d0["ci95_high"] is None
+    d1 = _distribution([10.0])
+    assert d1["mean"] == 10.0
+    assert d1["sd"] is None and d1["se"] is None and d1["ci95_low"] is None and d1["ci95_high"] is None
+
+    # n = 2: values [10.0, 20.0] -> mean=15, sd=sqrt(50), se=5, half=5*12.7062047364.
+    d2 = _distribution([10.0, 20.0])
+    expected_half_2 = 5.0 * 12.706204736432095
+    assert abs(d2["sd"] - math.sqrt(50.0)) < 1e-9
+    assert abs(d2["se"] - 5.0) < 1e-9
+    assert abs(d2["ci95_low"] - (15.0 - expected_half_2)) < 1e-6
+    assert abs(d2["ci95_high"] - (15.0 + expected_half_2)) < 1e-6
+
+    # n = 5 and n = 81 distributions.
+    vals5 = [2.0, 4.0, 6.0, 8.0, 10.0]
+    d5 = _distribution(vals5)
+    se5 = math.sqrt(10.0) / math.sqrt(5.0)
+    assert abs(d5["ci95_high"] - (6.0 + 2.7764451051977987 * se5)) < 1e-6
+
+    vals81 = [float(i) for i in range(1, 82)]
+    d81 = _distribution(vals81)
+    assert d81["n"] == 81
+    assert abs(d81["mean"] - 41.0) < 1e-9
+    expected_se81 = math.sqrt(sum((x - 41.0) ** 2 for x in vals81) / 80.0) / 9.0
+    assert abs(d81["ci95_high"] - (41.0 + _t_critical_95(80) * expected_se81)) < 1e-6
+
+    # Verify dialogue_record + suite_summary wire duration_sec, native tokens, reasoning tokens,
+    # and tokenizer-invariant efficiency (calls, prompt_chars, output_chars, visible_words) with 95% CIs.
+    r1 = dialogue_record(
+        case_id="eff_1",
+        messages=[
+            {"role": "chatbot", "kind": "intro", "text": "Canned intro ignored in visible words."},
+            {
+                "role": "chatbot",
+                "kind": "question",
+                "text": "How long has this lasted?",
+                "raw": {"questions_asked": 1},
+            },
+            {
+                "role": "chatbot",
+                "kind": "disposition",
+                "text": "Please seek urgent care today.",
+                "raw": {
+                    "primary_condition": "Fracture",
+                    "triage_level": "urgent_care",
+                    "questions_asked": 1,
+                    "usage": {
+                        "prompt_tokens": 800,
+                        "output_tokens": 200,
+                        "total_tokens": 1000,
+                        "reasoning_tokens": 40,
+                        "calls": 4,
+                        "prompt_chars": 3200,
+                        "output_chars": 800,
+                    },
+                },
+            },
+        ],
+        gold_condition="Fracture",
+        gold_disposition="urgent care",
+        duration_sec=10.0,
+        patient_usage={"total_tokens": 200},
+        reached_disposition=True,
+    )
+    r2 = dialogue_record(
+        case_id="eff_2",
+        messages=[
+            {
+                "role": "chatbot",
+                "kind": "disposition",
+                "text": "Routine care at home is appropriate.",
+                "raw": {
+                    "primary_condition": "None",
+                    "triage_level": "routine_care",
+                    "questions_asked": 0,
+                    "usage": {
+                        "prompt_tokens": 1600,
+                        "output_tokens": 400,
+                        "total_tokens": 2000,
+                        "reasoning_tokens": 80,
+                        "calls": 6,
+                        "prompt_chars": 6400,
+                        "output_chars": 1600,
+                    },
+                },
+            }
+        ],
+        gold_condition="None",
+        gold_disposition="routine care",
+        duration_sec=20.0,
+        patient_usage={"total_tokens": 400},
+        reached_disposition=True,
+    )
+
+    assert r1["efficiency"] == {
+        "bot_llm_calls": 4,
+        "bot_prompt_chars": 3200,
+        "bot_output_chars": 800,
+        "bot_reasoning_tokens": 40,
+        "bot_visible_words": 10,  # 5 + 5 words (intro excluded)
+    }
+    assert r2["efficiency"]["bot_visible_words"] == 6
+
+    summary = suite_summary([r1, r2])
+    assert summary["duration_sec"]["mean"] == 15.0
+    assert summary["duration_sec"]["ci95_low"] is not None
+    assert summary["tokens"]["tokenizer_dependent"] is True
+    assert summary["tokens"]["mean"] == 1800.0
+    assert summary["tokens"]["ci95_low"] is not None
+    assert summary["tokens"]["total_dist"]["mean"] == 1800.0
+    assert summary["tokens"]["bot_dist"]["mean"] == 1500.0
+    assert summary["tokens"]["bot_reasoning_dist"]["mean"] == 60.0
+    assert summary["tokens"]["bot_reasoning_dist"]["ci95_low"] is not None
+    eff = summary["efficiency"]
+    assert eff["bot_llm_calls"]["mean"] == 5.0
+    assert eff["bot_llm_calls"]["ci95_low"] is not None
+    assert eff["bot_prompt_chars"]["mean"] == 4800.0
+    assert eff["bot_output_chars"]["mean"] == 1200.0
+    assert eff["bot_visible_words"]["mean"] == 8.0
+
+
+def test_extract_turn_interventions_recognizes_amie_llm_retry_notes():
+    from eval_metrics import extract_turn_interventions
+
+    events = extract_turn_interventions(
+        orchestrator={
+            "agent_trace": {
+                "mode": "amie_llm",
+                "notes": [
+                    "amie_llm_retry:step1",
+                    "amie_llm_retry:step2",
+                    "amie_llm_retry:step3",
+                ],
+            }
+        }
+    )
+    assert [e["key"] for e in events] == ["step2_retry"]
+    assert events[0]["detail"] == "step1, step2, step3"
+    assert events[0]["is_rail_or_clamp"] is False
+
+    bare_events = extract_turn_interventions(
+        orchestrator={
+            "agent_trace": {
+                "mode": "amie_llm",
+                "notes": ["amie_llm_retry"],
+            }
+        }
+    )
+    assert [e["key"] for e in bare_events] == ["step2_retry"]
+    assert bare_events[0]["detail"] == "amie_llm_retry"
+
+
+def test_extract_turn_interventions_step3_retry_and_legacy_retry_tags():
+    from eval_metrics import (
+        extract_turn_interventions,
+        intervention_audit_table,
+        summarize_case_interventions,
+    )
+
+    # 1. Standardized step1/step2/step3/wording_repair notes on amie_kg and amie_llm
+    std_events = extract_turn_interventions(
+        orchestrator={
+            "agent_trace": {
+                "mode": "amie_kg",
+                "notes": [
+                    "step1_retry:empty_json",
+                    "step2_retry:malformed_json",
+                    "step3_retry",
+                    "step3_wording_repair:1",
+                ],
+            }
+        }
+    )
+    assert [e["key"] for e in std_events] == [
+        "step1_retry",
+        "step2_retry",
+        "step3_retry",
+        "step3_wording_repair",
+    ]
+    by_key = {e["key"]: e for e in std_events}
+    assert by_key["step3_retry"]["detail"] == "step3_retry"
+    assert by_key["step3_retry"]["is_rail_or_clamp"] is False
+    assert by_key["step3_wording_repair"]["detail"] == "1 repair"
+
+    # 2. Suffixed step3_retry note + explicit turn_interventions tag
+    suffixed = extract_turn_interventions(
+        orchestrator={
+            "turn_interventions": ["step3_retry"],
+            "agent_trace": {
+                "mode": "amie_llm",
+                "notes": ["step3_retry:schema_error"],
+            },
+        }
+    )
+    assert [e["key"] for e in suffixed] == ["step3_retry"]
+    assert suffixed[0]["detail"] == "schema_error"
+
+    # 3. Legacy free_llm_retry (bare and suffixed) remains backward-compatible
+    free_legacy = extract_turn_interventions(
+        orchestrator={
+            "agent_trace": {
+                "mode": "free_llm",
+                "notes": ["free_llm_retry", "free_llm_retry:malformed_json"],
+            }
+        }
+    )
+    assert [e["key"] for e in free_legacy] == ["step2_retry"]
+    assert free_legacy[0]["detail"] == "free_llm_retry, malformed_json"
+
+    # 4. Case summary and suite audit table track step3_retry without flagging has_rail_or_clamp
+    case_summary = summarize_case_interventions(
+        messages=[
+            {
+                "role": "chatbot",
+                "kind": "question",
+                "raw": {
+                    "agent_trace": {"mode": "amie_kg", "notes": ["step3_retry"]},
+                },
+            }
+        ]
+    )
+    assert case_summary["counts_by_key"] == {"step3_retry": 1}
+    assert case_summary["has_rail_or_clamp"] is False
+    audit = intervention_audit_table(
+        [{"case_id": "c_s3", "reached_disposition": True, "interventions": case_summary}]
+    )
+    row_by_key = {row["key"]: row for row in audit["rows"]}
+    assert row_by_key["step3_retry"]["cases_affected"] == 1
+    assert row_by_key["step3_retry"]["event_count"] == 1
+    assert row_by_key["step3_retry"]["is_rail_or_clamp"] is False
+
+
+def test_non_kg_session_telemetry_and_session_detail_rendering(tmp_path: Path, monkeypatch):
+    import session_index
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+
+    # 1. AMIE LLM session: no extraction_history tokens, steps_taken=[3, 2, 1], reasoning_steps + decide_thought
+    amie_payload = {
+        "session_id": "pa_amie_llm_tel",
+        "clinical_checklist": [],
+        "extraction_history": [],
+        "messages": [
+            {"role": "user", "content": "I am 69M with severe back pain."},
+            {"role": "assistant", "content": "Any numbness or bladder changes?"},
+            {"role": "user", "content": "No."},
+            {"role": "assistant", "content": "Anything else?"},
+            {"role": "user", "content": "Light-headed when standing."},
+            {"role": "assistant", "content": "Please go to the emergency department right away."},
+        ],
+        "orchestrator": {
+            "turn_index": 3,
+            "disposition_mode": "amie_llm",
+            "consultation_phase": "intake",
+            "question_mode": False,
+            "questions_asked": 1,
+            "question_reason": "amie_llm:advise",
+            "decide_thought": "Severe flank-radiating back pain with presyncope requires ED evaluation for AAA.",
+        },
+        "orchestrator_history": [
+            {
+                "turn_index": 1,
+                "timestamp": "2026-12-28T22:03:00-07:00",
+                "disposition_mode": "amie_llm",
+                "question_mode": True,
+                "questions_asked": 1,
+                "agent_trace": {"mode": "amie_llm", "steps_taken": 3, "steps": []},
+            },
+            {
+                "turn_index": 2,
+                "timestamp": "2026-12-28T22:03:10-07:00",
+                "disposition_mode": "amie_llm",
+                "question_mode": False,
+                "questions_asked": 1,
+                "agent_trace": {"mode": "amie_llm", "steps_taken": 2, "steps": []},
+            },
+            {
+                "turn_index": 3,
+                "timestamp": "2026-12-28T22:03:15-07:00",
+                "disposition_mode": "amie_llm",
+                "question_mode": False,
+                "questions_asked": 1,
+                "agent_trace": {"mode": "amie_llm", "steps_taken": 1, "steps": []},
+            },
+        ],
+        "disposition_history": [
+            {
+                "turn_index": 3,
+                "timestamp": "2026-12-28T22:03:15-07:00",
+                "question_reason": "amie_llm:advise",
+                "disposition_brief": {
+                    "inference_mode": "amie_llm",
+                    "primary_condition": "AAA",
+                    "graph_minimum_triage_level": "emergency_care",
+                    "agent_triage_level": "urgent_care",
+                    "minimum_triage_level": "emergency_care",
+                    "agent_below_floor_clamped": True,
+                },
+                "reasoning_steps": [
+                    {"title": "Decision", "summary": "Severe flank-radiating back pain with presyncope requires ED evaluation for AAA."},
+                    {"title": "Self-critique", "summary": "Incorporate light-headedness and use clear emergency wording."},
+                ],
+            }
+        ],
+        "engagement": {},
+        "generator_backend": "vertex",
+        "generator_model": "gemini-3.5-flash-lite",
+        "api_usage": {
+            "prompt_tokens": 9000,
+            "output_tokens": 1100,
+            "total_tokens": 10100,
+            "reasoning_tokens": 120,
+            "calls": 6,
+            "prompt_chars": 35000,
+            "output_chars": 5000,
+        },
+    }
+    (sessions / "pa_amie_llm_tel.json").write_text(json.dumps(amie_payload), encoding="utf-8")
+
+    # 2. Free LLM session: steps_taken=[1, 0], no CoT thought
+    free_payload = {
+        "session_id": "pa_free_llm_tel",
+        "clinical_checklist": [],
+        "extraction_history": [],
+        "messages": [
+            {"role": "user", "content": "Severe back pain."},
+            {"role": "assistant", "content": "Anything else?"},
+            {"role": "user", "content": "No."},
+            {"role": "assistant", "content": "Head to emergency care."},
+        ],
+        "orchestrator": {
+            "turn_index": 2,
+            "disposition_mode": "free_llm",
+            "question_mode": False,
+            "questions_asked": 0,
+            "question_reason": "free_llm:advise",
+        },
+        "orchestrator_history": [
+            {
+                "turn_index": 1,
+                "timestamp": "2026-12-28T22:04:00-07:00",
+                "disposition_mode": "free_llm",
+                "agent_trace": {"mode": "free_llm", "steps_taken": 1, "steps": []},
+            },
+            {
+                "turn_index": 2,
+                "timestamp": "2026-12-28T22:04:04-07:00",
+                "disposition_mode": "free_llm",
+                "agent_trace": {"mode": "free_llm", "steps_taken": 0, "steps": []},
+            },
+        ],
+        "disposition_history": [
+            {
+                "turn_index": 2,
+                "timestamp": "2026-12-28T22:04:04-07:00",
+                "question_reason": "free_llm:advise",
+                "disposition_brief": {
+                    "inference_mode": "free_llm",
+                    "primary_condition": "AAA",
+                    "graph_minimum_triage_level": "emergency_care",
+                    "agent_triage_level": "emergency_care",
+                    "minimum_triage_level": "emergency_care",
+                    "agent_below_floor_clamped": False,
+                },
+            }
+        ],
+        "engagement": {},
+        "api_usage": {"prompt_tokens": 2000, "output_tokens": 200, "total_tokens": 2200, "calls": 1},
+    }
+    (sessions / "pa_free_llm_tel.json").write_text(json.dumps(free_payload), encoding="utf-8")
+
+    # 3. Free LLM CoT session: inline CoT logged in agent_trace, disposition_brief, and reasoning_steps
+    free_cot_thought = (
+        "Sudden severe back pain radiating to the flank in an older adult raises strong concern for AAA."
+    )
+    free_cot_payload = {
+        "session_id": "pa_free_llm_cot",
+        "clinical_checklist": [],
+        "extraction_history": [],
+        "messages": [
+            {"role": "user", "content": "Severe back pain into my side."},
+            {"role": "assistant", "content": "Head to emergency care."},
+        ],
+        "orchestrator": {
+            "turn_index": 1,
+            "disposition_mode": "free_llm",
+            "question_mode": False,
+            "questions_asked": 0,
+            "question_reason": "free_llm:advise",
+            "decide_thought": free_cot_thought,
+        },
+        "orchestrator_history": [
+            {
+                "turn_index": 1,
+                "timestamp": "2026-12-28T22:05:00-07:00",
+                "disposition_mode": "free_llm",
+                "decide_thought": free_cot_thought,
+                "agent_trace": {
+                    "mode": "free_llm",
+                    "steps_taken": 1,
+                    "decide_thought": free_cot_thought,
+                    "steps": [{"step": 1, "status": "decide", "thought": free_cot_thought}],
+                },
+            }
+        ],
+        "disposition_history": [
+            {
+                "turn_index": 1,
+                "timestamp": "2026-12-28T22:05:00-07:00",
+                "question_reason": "free_llm:advise",
+                "reasoning_steps": [{"title": "Decision", "summary": free_cot_thought}],
+                "disposition_brief": {
+                    "inference_mode": "free_llm",
+                    "primary_condition": "AAA",
+                    "graph_minimum_triage_level": "emergency_care",
+                    "agent_triage_level": "emergency_care",
+                    "minimum_triage_level": "emergency_care",
+                    "agent_below_floor_clamped": False,
+                    "agent_triage_reason": free_cot_thought,
+                },
+            }
+        ],
+        "engagement": {},
+        "api_usage": {"prompt_tokens": 1800, "output_tokens": 180, "total_tokens": 1980, "calls": 1},
+    }
+    (sessions / "pa_free_llm_cot.json").write_text(json.dumps(free_cot_payload), encoding="utf-8")
+
+    monkeypatch.setattr(session_index, "DEFAULT_SESSIONS_DIR", sessions)
+
+    tel_amie = session_index.session_telemetry_payload(amie_payload)
+    assert tel_amie["has_turn_tokens"] is False
+    assert tel_amie["has_turn_calls"] is True
+    assert tel_amie["llm_calls"] == [3, 2, 1]
+    assert tel_amie["summary"]["api_calls"] == 6
+    assert tel_amie["summary"]["reasoning_tokens"] == 120
+    assert tel_amie["summary"]["prompt_chars"] == 35000
+    assert tel_amie["summary"]["output_chars"] == 5000
+
+    tel_free = session_index.session_telemetry_payload(free_payload)
+    assert tel_free["has_turn_tokens"] is False
+    assert tel_free["has_turn_calls"] is True
+    assert tel_free["llm_calls"] == [1, 0]
+    assert tel_free["summary"]["api_calls"] == 1
+
+    from app import app
+
+    client = TestClient(app)
+
+    amie_html = client.get("/session/pa_amie_llm_tel").text
+    assert "mode-badge mode-amie_llm" in amie_html
+    assert "AMIE LLM" in amie_html
+    assert "6 LLM calls" in amie_html
+    assert "Reasoning 120" in amie_html
+    assert "Per-turn LLM calls" in amie_html
+    assert "Disposition &amp; clinical reasoning" in amie_html
+    assert "Condition floor" in amie_html
+    assert "Clamped to condition floor" in amie_html
+    assert "Clinical reasoning steps" in amie_html
+    assert "Incorporate light-headedness and use clear emergency wording." in amie_html
+    assert "Severe flank-radiating back pain with presyncope requires ED evaluation for AAA." in amie_html
+    assert "Clinical checklist (0)" not in amie_html
+    assert 'data-json-key="agent_trace"' in amie_html
+
+    free_html = client.get("/session/pa_free_llm_tel").text
+    assert "mode-badge mode-free_llm" in free_html
+    assert "Free LLM" in free_html
+    assert "1 LLM call" in free_html
+    assert "Per-turn LLM calls" in free_html
+    assert "No CoT rationale logged (legacy session)." in free_html
+    assert "Clinical checklist (0)" not in free_html
+
+    free_cot_html = client.get("/session/pa_free_llm_cot").text
+    assert "mode-badge mode-free_llm" in free_cot_html
+    assert free_cot_thought in free_cot_html
+    assert "No CoT rationale logged" not in free_cot_html
+    assert "Clinical reasoning steps" not in free_cot_html
+
+
+
 
 
 

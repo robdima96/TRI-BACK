@@ -43,9 +43,9 @@ from app.orchestrator.checklist import (
 from app.orchestrator.messages import recent_conversation_turns
 from app.schemas import ChecklistItem
 from app.services.amie_kg.json_utils import _first_json_object
-from app.services.amie_kg.llm_adapter import call_llm_model
+from app.services.amie_kg.llm_adapter import invoke_structured_json
 from app.services.generator import generate_from_messages
-from app.services.generator_backends import GenerationEmptyError, current_turn_usage
+from app.services.generator_backends import current_turn_usage
 from app.services.gliner_ner import gliner_items_from_text
 from app.services.graphrag.factor_utils import (
     VALID_FACTOR_POLARITIES,
@@ -76,7 +76,11 @@ _SCHEMA_EXPECTED_KEYS: frozenset[str] = frozenset(
 
 
 def _valid_chart_slots_for_pack(pack: DomainPack) -> tuple[str, ...]:
-    names = list(pack.hpi_slot_names)
+    names = list(
+        dict.fromkeys(
+            str(slot).strip() for slot in pack.hpi_slot_names if str(slot).strip()
+        )
+    )
     for extra in ("symptom", "trigger", "other"):
         if extra not in names:
             names.append(extra)
@@ -694,18 +698,24 @@ def _usage_delta(
     return delta
 
 
-def _parse_analyze_payload(raw_text: str) -> dict[str, Any] | None:
-    parsed = _first_json_object(raw_text or "")
+def _is_valid_analyze_dict(parsed: Any) -> bool:
     if not isinstance(parsed, dict):
-        return None
+        return False
     if not (set(parsed.keys()) & _SCHEMA_EXPECTED_KEYS):
-        return None
+        return False
     if "chart_updates" in parsed and parsed["chart_updates"] is not None:
         if not isinstance(parsed["chart_updates"], list):
-            return None
+            return False
     if "factor_updates" in parsed and parsed["factor_updates"] is not None:
         if not isinstance(parsed["factor_updates"], list):
-            return None
+            return False
+    return True
+
+
+def _parse_analyze_payload(raw_text: str) -> dict[str, Any] | None:
+    parsed = _first_json_object(raw_text or "")
+    if not _is_valid_analyze_dict(parsed):
+        return None
     return parsed
 
 
@@ -871,158 +881,130 @@ def analyze_and_ground_turn(
     bare_polarity = _detect_bare_reply_polarity(message_normalized)
 
     usage_before = current_turn_usage()
-    payload: dict[str, Any] | None = None
-    last_raw = ""
-    attempts = 0
     max_attempts = 2
-    retry_reasons: list[str] = []
+    step1_notes: list[str] = []
 
-    while attempts < max_attempts:
-        attempts += 1
-        try:
-            last_raw = call_llm_model(
-                messages,
-                schema=schema,
-                model=model,
-                generate_fn=generate_from_messages,
-                unconfigured_error=lambda: AnalyzeFailedError(
-                    "generator_not_configured", attempts=0
-                ),
-                max_new_tokens=ANALYZE_MAX_NEW_TOKENS,
-                temperature=0.1,
-                system_instruction=system_instruction,
-            )
-        except AnalyzeFailedError:
-            raise
-        except GenerationEmptyError as exc:
-            if attempts < max_attempts:
-                retry_reasons.append("generation_empty_or_truncated")
+    def _validate_analyze(parsed: dict[str, Any] | None) -> tuple[bool, Any]:
+        current_attempt = 1 + len(step1_notes)
+        if not _is_valid_analyze_dict(parsed):
+            return False, "malformed_json"
+        assert isinstance(parsed, dict)
+        raw_chart = parsed.get("chart_updates") or []
+        raw_factors = parsed.get("factor_updates") or []
+        raw_q = str(parsed.get("patient_question") or "").strip()
+        if raw_q.casefold() in {"null", "none"}:
+            raw_q = ""
+        if (
+            current_attempt < max_attempts
+            and bool(message_normalized)
+            and bare_polarity is None
+            and not state.get("awaiting_closing_symptoms")
+            and (bool(asked_factors or asked_slots) or len(message_normalized.split()) >= 4)
+            and not raw_chart
+            and not raw_factors
+            and not raw_q
+        ):
+            return False, "empty_extraction"
+        return True, parsed
+
+    def _invalid_retry_prompt(err_tag: str, _parsed: dict[str, Any] | None) -> str:
+        current_attempt = 1 + len(step1_notes)
+        if err_tag == "empty_extraction":
+            targets: list[str] = []
+            if asked_factors:
+                targets.append(f"KG factors: {', '.join(asked_factors)}")
+            if asked_slots:
+                targets.append(f"HPI slots: {', '.join(asked_slots)}")
+            if targets:
                 _log.warning(
-                    "amie_kg analyzer empty/truncated generation on attempt %d; retrying once: %s",
-                    attempts,
-                    exc,
+                    "amie_kg analyzer empty extraction on active targets "
+                    "(asked_factors=%r, asked_slots=%r) on attempt %d; retrying once",
+                    asked_factors,
+                    asked_slots,
+                    current_attempt,
                 )
-                messages = [
-                    *messages,
-                    {"role": "assistant", "content": "(truncated)"},
-                    {
-                        "role": "user",
-                        "content": (
-                            "Your previous response was empty or hit the output token limit. "
-                            "Return ONLY one concise valid JSON object matching the required schema."
-                        ),
-                    },
-                ]
-                continue
-            raise AnalyzeFailedError(
-                f"analyze_llm_error: {exc}",
-                raw_response=last_raw[:500],
-                attempts=attempts,
-                retry_reasons=retry_reasons,
-            ) from exc
-        except Exception as exc:
-            _log.warning("amie_kg analyzer model call failed (attempt %d): %s", attempts, exc)
-            raise AnalyzeFailedError(
-                f"analyze_llm_error: {exc}",
-                raw_response=last_raw[:500],
-                attempts=attempts,
-                retry_reasons=retry_reasons,
-            ) from exc
-
-        payload = _parse_analyze_payload(last_raw)
-        if payload is not None:
-            raw_chart = payload.get("chart_updates") or []
-            raw_factors = payload.get("factor_updates") or []
-            raw_q = str(payload.get("patient_question") or "").strip()
-            if raw_q.casefold() in {"null", "none"}:
-                raw_q = ""
-            if (
-                attempts < max_attempts
-                and bool(message_normalized)
-                and bare_polarity is None
-                and not state.get("awaiting_closing_symptoms")
-                and (bool(asked_factors or asked_slots) or len(message_normalized.split()) >= 4)
-                and not raw_chart
-                and not raw_factors
-                and not raw_q
-            ):
-                retry_reasons.append("empty_extraction")
-                targets: list[str] = []
-                if asked_factors:
-                    targets.append(f"KG factors: {', '.join(asked_factors)}")
-                if asked_slots:
-                    targets.append(f"HPI slots: {', '.join(asked_slots)}")
-                if targets:
-                    _log.warning(
-                        "amie_kg analyzer empty extraction on active targets "
-                        "(asked_factors=%r, asked_slots=%r) on attempt %d; retrying once",
-                        asked_factors,
-                        asked_slots,
-                        attempts,
-                    )
-                    repair_prompt = (
-                        "Your previous reply returned empty chart_updates and factor_updates even though "
-                        f"the patient was asked about {'; '.join(targets)}. "
-                        "Re-read LATEST PATIENT MESSAGE and extract all answered HPI slots into "
-                        "chart_updates and all addressed KG factors into factor_updates "
-                        '(emit state="denied" for negated findings and state="unknown" if unsure). '
-                        "Return ONLY one valid JSON object matching the schema."
-                    )
-                else:
-                    _log.warning(
-                        "amie_kg analyzer empty extraction on substantive message "
-                        "(words=%d) on attempt %d; retrying once",
-                        len(message_normalized.split()),
-                        attempts,
-                    )
-                    threshold_names = [f'"{r.factor}"' for r in active_pack.threshold_rules]
-                    threshold_hint = (
-                        f" (including {' and '.join(threshold_names)} when applicable)"
-                        if threshold_names
-                        else ""
-                    )
-                    repair_prompt = (
-                        "Your previous reply returned empty chart_updates and factor_updates even though "
-                        "the patient shared clinical details. "
-                        "Re-read LATEST PATIENT MESSAGE and extract all stated HPI facts into "
-                        "chart_updates and all clearly stated KG factors"
-                        f"{threshold_hint} "
-                        "into factor_updates "
-                        '(emit state="denied" for negated findings and state="unknown" if unsure). '
-                        "Return ONLY one valid JSON object matching the schema."
-                    )
-                messages = [
-                    *messages,
-                    {"role": "assistant", "content": (last_raw[:600] if last_raw else "(empty)")},
-                    {"role": "user", "content": repair_prompt},
-                ]
-                continue
-            break
-
-        if attempts < max_attempts:
-            retry_reasons.append("malformed_json")
-            _log.info("amie_kg analyzer malformed JSON on attempt %d; retrying once", attempts)
-            repair_prompt = (
-                "Your previous reply was not a valid JSON object matching the required schema. "
-                "Return ONLY a single valid JSON object with keys: "
-                "thought, chart_updates, factor_updates, symptoms_changed, patient_question."
+                return (
+                    "Your previous reply returned empty chart_updates and factor_updates even though "
+                    f"the patient was asked about {'; '.join(targets)}. "
+                    "Re-read LATEST PATIENT MESSAGE and extract all answered HPI slots into "
+                    "chart_updates and all addressed KG factors into factor_updates "
+                    '(emit state="denied" for negated findings and state="unknown" if unsure). '
+                    "Return ONLY one valid JSON object matching the schema."
+                )
+            _log.warning(
+                "amie_kg analyzer empty extraction on substantive message "
+                "(words=%d) on attempt %d; retrying once",
+                len(message_normalized.split()),
+                current_attempt,
             )
-            messages = [
-                *messages,
-                {"role": "assistant", "content": (last_raw[:600] if last_raw else "(empty)")},
-                {"role": "user", "content": repair_prompt},
-            ]
+            threshold_names = [f'"{r.factor}"' for r in active_pack.threshold_rules]
+            threshold_hint = (
+                f" (including {' and '.join(threshold_names)} when applicable)"
+                if threshold_names
+                else ""
+            )
+            return (
+                "Your previous reply returned empty chart_updates and factor_updates even though "
+                "the patient shared clinical details. "
+                "Re-read LATEST PATIENT MESSAGE and extract all stated HPI facts into "
+                "chart_updates and all clearly stated KG factors"
+                f"{threshold_hint} "
+                "into factor_updates "
+                '(emit state="denied" for negated findings and state="unknown" if unsure). '
+                "Return ONLY one valid JSON object matching the schema."
+            )
+        return (
+            "Your previous reply was not a valid JSON object matching the required schema. "
+            "Return ONLY a single valid JSON object with keys: "
+            "thought, chart_updates, factor_updates, symptoms_changed, patient_question."
+        )
+
+    json_res = invoke_structured_json(
+        messages,
+        schema=schema,
+        validator=_validate_analyze,
+        model=model,
+        generate_fn=generate_from_messages,
+        unconfigured_error=lambda: AnalyzeFailedError(
+            "generator_not_configured", attempts=0
+        ),
+        max_new_tokens=ANALYZE_MAX_NEW_TOKENS,
+        temperature=0.1,
+        system_instruction=system_instruction,
+        max_attempts=max_attempts,
+        empty_retry_prompt=(
+            "Your previous response was empty or hit the output token limit. "
+            "Return ONLY one concise valid JSON object matching the required schema."
+        ),
+        invalid_retry_prompt=_invalid_retry_prompt,
+        notes=step1_notes,
+        retry_note="step1_retry",
+        step_label="step1",
+        passthrough_exceptions=(AnalyzeFailedError,),
+    )
 
     usage_after = current_turn_usage()
     usage = _usage_delta(usage_before, usage_after)
+    attempts = json_res.attempts
+    last_raw = json_res.raw
+    retry_reasons = list(json_res.retry_reasons[: max(0, attempts - 1)])
 
-    if payload is None:
+    if not json_res.ok or not isinstance(json_res.value, dict):
+        if json_res.error_kind in {"empty", "exception"} and json_res.exception is not None:
+            raise AnalyzeFailedError(
+                f"analyze_llm_error: {json_res.exception}",
+                raw_response=last_raw[:500],
+                attempts=attempts,
+                retry_reasons=retry_reasons,
+            ) from json_res.exception
         raise AnalyzeFailedError(
             "analyze_parse_failed: model did not return valid JSON after 1 retry",
             raw_response=last_raw[:500],
             attempts=attempts,
             retry_reasons=retry_reasons,
         )
+
+    payload: dict[str, Any] = json_res.value
 
     thought = str(payload.get("thought") or "").strip()
     symptoms_changed = payload.get("symptoms_changed") is True

@@ -1,4 +1,4 @@
-"""Prompt builders for AMIE Step 2 (Decide) and Step 3 (Draft, Clarify, Repair).
+"""Prompt builders for AMIE Step 2 (Formulate & Decide) and Step 3 (Critique & Refine).
 
 Loads the live hand-editable clinical reasoning framework from the active
 :class:`~app.domains.base.DomainPack` (mtime-cached so edits take effect
@@ -27,14 +27,21 @@ from app.domains import (
     pack_from_state,
 )
 from app.orchestrator.checklist import format_checklist_summary
-from app.orchestrator.messages import recent_conversation_turns
+from app.orchestrator.messages import conversation_turns_from_state
+from app.services.amie_critique import (
+    build_critique_review_lines,
+    build_draft_section,
+)
+from app.services.clinical_rails import (
+    acuity_wording_rules,
+    max_reply_chars,
+)
 from app.services.graphrag.graph_client_protocol import format_path_segment
 from app.services.graphrag.local_graph import LocalGraphClient
 from app.services.graphrag.ontology import (
     RedFlagOntology,
     render_ontology_card,
 )
-from app.services.wording_checks import explain_advice_failures
 
 CLINICAL_REASONING_FRAMEWORK_PATH: Path = (
     get_domain_pack().step2_framework_path
@@ -139,14 +146,9 @@ def render_question_budget_banner(kg_board: Mapping[str, Any]) -> str:
     )
 
 
-def _recent_conversation_lines(
-    state: Mapping[str, Any],
-    *,
-    max_turns: int = 4,
-) -> list[str]:
-    turns = recent_conversation_turns(
+def _conversation_history_lines(state: Mapping[str, Any]) -> list[str]:
+    turns = conversation_turns_from_state(
         state,
-        max_turns=max_turns,
         include_fallback_message=True,
     )
     return [
@@ -375,34 +377,6 @@ def _render_framework_body(
     return framework_template
 
 
-def acuity_wording_rules(triage_level: str) -> str:
-    """Return exact patient-wording obligations matching ``wording_checks.py``."""
-    level = (triage_level or "").strip()
-    if level == "emergency_care":
-        return (
-            "Acuity wording (MANDATORY for emergency_care): direct the patient to go to "
-            "the emergency department or call emergency services, and explicitly include "
-            "the word 'now', 'immediately', or 'right away'. Do NOT recommend urgent care, "
-            "routine care, or self-care."
-        )
-    if level == "urgent_care":
-        return (
-            "Acuity wording (MANDATORY for urgent_care): in the main recommendation, "
-            "explicitly say 'urgent care', 'urgent care clinic', or 'same-day appointment' "
-            "AND explicitly say 'today' or 'same day' (writing only 'urgent in-person care' "
-            "is NOT sufficient). Do NOT make routine care or self-care the main "
-            "recommendation. Mention the emergency department ONLY in a later conditional "
-            "safety-net sentence introduced by 'If', 'Unless', or 'Should you develop'."
-        )
-    return (
-        "Acuity wording (MANDATORY for routine_care): in the main recommendation, "
-        "explicitly include the words 'routine care', followed by a conditional "
-        "'If ...' safety-net sentence describing warning signs that should prompt "
-        "urgent or emergency evaluation. Do NOT recommend urgent care or the emergency "
-        "department outside a conditional 'If ...' safety-net sentence."
-    )
-
-
 def build_decide_messages(
     state: Mapping[str, Any],
     *,
@@ -410,10 +384,9 @@ def build_decide_messages(
     ontology: RedFlagOntology,
     pack: DomainPack | None = None,
     force_advise: bool = False,
-    max_history_turns: int = 4,
     framework_path: Path | None = None,
 ) -> list[dict[str, str]]:
-    """Build the AMIE Step 2 (Decide) prompt messages."""
+    """Build the AMIE Step 2 (Formulate & Decide) prompt messages."""
     active_pack = pack if pack is not None else pack_from_state(state)
     budget_banner = render_question_budget_banner(kg_board)
     checklist_summary = format_checklist_summary(
@@ -458,7 +431,7 @@ def build_decide_messages(
             'decision="advise". Do NOT choose "ask". Select the single most clinically '
             "appropriate concluded_condition from the valid ontology conditions and choose "
             "triage_level (routine_care, urgent_care, or emergency_care) grounded strictly "
-            "in the KG STATE BOARD, RECORDED HPI CHECKLIST, and RECENT CONVERSATION. Do not default to "
+            "in the KG STATE BOARD, RECORDED HPI CHECKLIST, and CONVERSATION HISTORY. Do not default to "
             "Non-specific Mechanical Cause solely because specific_factors is empty or "
             "those specific factors were denied. If several findings, including weak or "
             "background factors, point to the same serious condition, conclude that "
@@ -473,7 +446,7 @@ def build_decide_messages(
             'decision="advise". Do NOT choose "ask". Select the single most clinically '
             "appropriate concluded_condition from the valid ontology conditions and choose "
             "triage_level (routine_care, urgent_care, or emergency_care) grounded strictly "
-            "in the KG STATE BOARD, RECORDED HPI CHECKLIST, and RECENT CONVERSATION. "
+            "in the KG STATE BOARD, RECORDED HPI CHECKLIST, and CONVERSATION HISTORY. "
             "If several findings, including weak or background factors, point to the "
             "same serious condition, conclude that condition rather than "
             "Non-specific Mechanical Cause. Later denied or unknown discriminators do "
@@ -483,7 +456,7 @@ def build_decide_messages(
     else:
         mode_guidance = active_pack.load_step2_guidance() or _DEFAULT_STEP2_MODE_GUIDANCE
 
-    convo_lines = _recent_conversation_lines(state, max_turns=max_history_turns)
+    convo_lines = _conversation_history_lines(state)
     convo_block = "\n".join(convo_lines) if convo_lines else "  (no prior turns)"
 
     ordered_valid_conditions = (
@@ -492,6 +465,7 @@ def build_decide_messages(
         else ontology.conditions
     )
     valid_conditions = ", ".join(ordered_valid_conditions)
+    banned_clause = _format_banned_abbreviations_clause(active_pack)
     decide_contract = (
         "STEP 2 OUTPUT CONTRACT:\n"
         "Return ONLY one valid JSON object matching this exact schema (no prose outside JSON):\n"
@@ -504,17 +478,23 @@ def build_decide_messages(
         '  "concluded_condition": "<exact condition from ontology when advising, else empty string>",\n'
         '  "triage_level": "routine_care" | "urgent_care" | "emergency_care" | "none",\n'
         '  "cited_factors": ["<canonical confirmed or denied KG factors supporting this decision>"],\n'
-        '  "rationale": "concise clinical justification tied to KG paths in 1-3 short sentences"\n'
+        '  "rationale": "concise clinical justification tied to KG paths in 1-3 short sentences",\n'
+        '  "draft_response": "<initial plain-language message to the patient matching this decision; Step 3 will critique and polish it>"\n'
         "}\n"
         f"Valid condition values (target_conditions / concluded_condition): {valid_conditions}.\n"
         'When decision="ask": set concluded_condition="" and triage_level="none", populate '
         "target_conditions with the ontology condition neighborhood(s) you are opening or "
-        "screening (one or multiple if budget/bundling allows), and populate target_factors "
+        "screening (one or multiple if budget/bundling allows), populate target_factors "
         "(unasked askable canonical factors from the Grounded ontology card) and/or "
-        "target_slots (from Open HPI slots).\n"
+        "target_slots (from Open HPI slots), and write an initial plain-language "
+        "draft_response asking ONLY about those selected targets (no triage recommendation, "
+        f"no jargon or abbreviations like {banned_clause}).\n"
         'When decision="advise": set target_conditions=[], target_factors=[], and '
-        "target_slots=[], set concluded_condition to one exact valid condition, and set "
-        'triage_level to "routine_care", "urgent_care", or "emergency_care".'
+        "target_slots=[], set concluded_condition to one exact valid condition, set "
+        'triage_level to "routine_care", "urgent_care", or "emergency_care", and write '
+        "an initial plain-language draft_response matching concluded_condition and "
+        f"triage_level (avoid jargon, internal snake_case level names, and abbreviations "
+        f"like {banned_clause}; leave final polish to Step 3)."
     )
 
     system_content = (
@@ -527,7 +507,7 @@ def build_decide_messages(
         f"{board_block}\n\n"
         f"{bundling_guidance}\n"
         f"{mode_guidance}\n\n"
-        f"RECENT CONVERSATION:\n{convo_block}\n"
+        f"CONVERSATION HISTORY:\n{convo_block}\n"
     )
     return [
         {"role": "system", "content": system_content},
@@ -674,114 +654,6 @@ def build_kg_clarification_packet(
     return "\n".join(lines)
 
 
-def build_draft_ask_messages(
-    state: Mapping[str, Any],
-    *,
-    kg_board: Mapping[str, Any],
-    target_factors: Sequence[str],
-    target_slots: Sequence[str],
-    ontology: RedFlagOntology,
-    pack: DomainPack | None = None,
-    patient_question: str = "",
-    clarification_packet: str | None = None,
-    graph_client: LocalGraphClient | None = None,
-    max_history_turns: int = 4,
-) -> list[dict[str, str]]:
-    """Build the AMIE Step 3 prompt for drafting an intake ``ask`` turn."""
-    active_pack = pack if pack is not None else pack_from_state(state)
-    convo_lines = _recent_conversation_lines(state, max_turns=max_history_turns)
-    convo_block = "\n".join(convo_lines) if convo_lines else "  (first turn)"
-    checklist_summary = format_checklist_summary(
-        state.get("clinical_checklist"),
-        max_items=24,
-    )
-    confirmed = [str(f) for f in (kg_board.get("confirmed_factors") or ()) if str(f).strip()]
-    denied = [str(f) for f in (kg_board.get("denied_factors") or ()) if str(f).strip()]
-
-    target_lines: list[str] = []
-    for fac in target_factors:
-        spec = ontology.get_factor_question_spec(fac)
-        intent = spec.intent.strip() if spec and spec.intent else ""
-        line = f"  - KG factor: {fac}"
-        if intent:
-            line += f" | intent: {intent}"
-        target_lines.append(line)
-
-    for slot in target_slots:
-        slot_spec = active_pack.hpi_slot_spec(slot)
-        if slot_spec is not None and slot_spec.intake_brief:
-            target_lines.append(f"  - HPI slot: {slot} | ask about: {slot_spec.intake_brief}")
-        else:
-            target_lines.append(f"  - HPI slot: {slot}")
-
-    targets_block = "\n".join(target_lines) if target_lines else "  (none)"
-
-    clarification_block = ""
-    if clarification_packet is not None:
-        packet = clarification_packet
-    elif (patient_question or "").strip():
-        prior_asked = [
-            str(f)
-            for f in (state.get("asked_factors") or ())
-            if isinstance(f, str) and f.strip()
-        ]
-        packet = build_kg_clarification_packet(
-            patient_question,
-            ontology=ontology,
-            pack=active_pack,
-            graph_client=graph_client,
-            asked_factors=prior_asked,
-            target_factors=target_factors,
-        )
-    else:
-        packet = ""
-
-    if packet:
-        clarification_block = (
-            f"\n{packet}\n"
-            "CLARIFICATION INSTRUCTION: First answer the patient's question briefly "
-            "in 1-2 plain-language sentences strictly from the KG Clarification Packet "
-            "above (do NOT give a disposition or diagnosis). Then ask the next "
-            "screening question for the targets below.\n"
-        )
-
-    banned_clause = _format_banned_abbreviations_clause(active_pack)
-    content = (
-        "Task: Draft the next plain-language patient question (AMIE Step 3 - ask).\n"
-        "Return ONLY one valid JSON object matching this exact schema (no prose outside JSON):\n"
-        "{\n"
-        '  "patient_response": "<concise, natural patient-facing question>",\n'
-        '  "named_factors": ["<canonical KG factors referenced, if any>"],\n'
-        '  "named_conditions": []\n'
-        "}\n\n"
-        "Strict rules:\n"
-        "- Ask ONLY about the target KG factor(s) and/or HPI slot(s) listed below.\n"
-        "- Write 1-2 short, natural conversational sentences that weave the listed target(s) "
-        "together smoothly—do NOT use bullet lists, questionnaire formatting, or a "
-        "\"say 'none'\" footer.\n"
-        "- Check your prior clinician turns in RECENT CONVERSATION and vary your phrasing: "
-        "do NOT reuse the same opening phrase or stock wrapper (such as 'To help me "
-        "understand...' or 'could you let me know if any of the following apply') multiple "
-        "turns in a row.\n"
-        "- Briefly build on what the patient just shared when natural, then ask directly "
-        "in everyday language.\n"
-        "- Do NOT give a triage disposition or recommend emergency department, urgent care, "
-        "routine care, or self-care on an ask turn.\n"
-        "- Do NOT diagnose or prescribe.\n"
-        f"- NEVER use abbreviations {banned_clause}, and NEVER mention "
-        "'knowledge graph' or 'ontology'.\n"
-        "- Never state any denied or unconfirmed factor as present.\n"
-        f"{clarification_block}\n"
-        f"TARGETS TO ASK:\n{targets_block}\n\n"
-        f"KNOWN CHART CONTEXT (do not re-ask known facts):\n"
-        f"  Confirmed factors: {', '.join(confirmed) if confirmed else '(none)'}\n"
-        f"  Denied factors: {', '.join(denied) if denied else '(none)'}\n"
-        f"  Recorded checklist:\n{checklist_summary}\n\n"
-        f"RECENT CONVERSATION:\n{convo_block}\n"
-    )
-    return [{"role": "user", "content": content}]
-
-
 def _format_chunk_matches_block(
     chunk_matches: Sequence[Mapping[str, Any] | Any] | None,
     *,
@@ -808,162 +680,227 @@ def _format_chunk_matches_block(
     return ("\n".join(lines) + "\n\n") if len(lines) > 1 else ""
 
 
-def build_draft_advise_messages(
+def build_kg_critique_messages(
     state: Mapping[str, Any],
     *,
     kg_board: Mapping[str, Any],
-    concluded_condition: str,
-    triage_level: str,
-    cited_factors: Sequence[str],
-    rationale: str,
+    decision: Literal["ask", "advise"] | str,
+    draft_response: str = "",
+    rail_override_note: str = "",
+    target_factors: Sequence[str] = (),
+    target_slots: Sequence[str] = (),
+    concluded_condition: str = "",
+    triage_level: str = "",
+    cited_factors: Sequence[str] = (),
+    rationale: str = "",
+    ontology: RedFlagOntology | None = None,
     pack: DomainPack | None = None,
+    patient_question: str = "",
+    clarification_packet: str | None = None,
+    graph_client: LocalGraphClient | None = None,
     chunk_matches: Sequence[Mapping[str, Any] | Any] = (),
-    max_history_turns: int = 4,
+    max_chars: int | None = None,
 ) -> list[dict[str, str]]:
-    """Build the AMIE Step 3 prompt for drafting a grounded ``advise`` disposition.
+    """Build the AMIE Step 3 (Critique & Refine) prompt for ``amie_kg``.
 
+    Combines the shared AMIE Step 3 review criteria and draft/override handling
+    with the verbatim KG-specific ask and advise wording/provenance addenda.
     Invariant: NEVER renders Bayesian posterior floats or percentages.
     """
     active_pack = pack if pack is not None else pack_from_state(state)
-    convo_lines = _recent_conversation_lines(state, max_turns=max_history_turns)
-    convo_block = "\n".join(convo_lines) if convo_lines else "  (no prior turns)"
+    norm_decision = (decision or "").strip().casefold()
+    is_advise = norm_decision == "advise"
+    convo_lines = _conversation_history_lines(state)
+    convo_block = "\n".join(convo_lines) if convo_lines else (
+        "  (no prior turns)" if is_advise else "  (first turn)"
+    )
     checklist_summary = format_checklist_summary(
         state.get("clinical_checklist"),
         max_items=24,
     )
     confirmed = [str(f) for f in (kg_board.get("confirmed_factors") or ()) if str(f).strip()]
     denied = [str(f) for f in (kg_board.get("denied_factors") or ()) if str(f).strip()]
+
+    effective_max_chars = (
+        int(max_chars)
+        if max_chars is not None
+        else max_reply_chars(decision=norm_decision, num_targets=len(target_factors))
+    )
+    draft_section = build_draft_section(
+        draft_response=draft_response,
+        rail_override_note=rail_override_note,
+    )
+
+    if not is_advise:
+        target_lines: list[str] = []
+        for fac in target_factors:
+            spec = ontology.get_factor_question_spec(fac) if ontology is not None else None
+            intent = spec.intent.strip() if spec and spec.intent else ""
+            line = f"  - KG factor: {fac}"
+            if intent:
+                line += f" | intent: {intent}"
+            target_lines.append(line)
+
+        for slot in target_slots:
+            slot_spec = active_pack.hpi_slot_spec(slot)
+            if slot_spec is not None and slot_spec.intake_brief:
+                target_lines.append(
+                    f"  - HPI slot: {slot} | ask about: {slot_spec.intake_brief}"
+                )
+            else:
+                target_lines.append(f"  - HPI slot: {slot}")
+
+        targets_block = "\n".join(target_lines) if target_lines else "  (none)"
+
+        if clarification_packet is not None:
+            packet = clarification_packet
+        elif (patient_question or "").strip() and ontology is not None:
+            prior_asked = [
+                str(f)
+                for f in (state.get("asked_factors") or ())
+                if isinstance(f, str) and f.strip()
+            ]
+            packet = build_kg_clarification_packet(
+                patient_question,
+                ontology=ontology,
+                pack=active_pack,
+                graph_client=graph_client,
+                asked_factors=prior_asked,
+                target_factors=target_factors,
+            )
+        else:
+            packet = ""
+
+        clarification_block = ""
+        if packet:
+            clarification_block = (
+                f"\n{packet}\n"
+                "CLARIFICATION INSTRUCTION: First answer the patient's question briefly "
+                "in 1-2 plain-language sentences strictly from the KG Clarification Packet "
+                "above (do NOT give a disposition or diagnosis). Then ask the next "
+                "screening question for the targets below.\n"
+            )
+
+        banned_clause = _format_banned_abbreviations_clause(active_pack)
+        ask_addendum = [
+            "- Ask ONLY about the target KG factor(s) and/or HPI slot(s) listed below.",
+            "- Write 1-2 short, natural conversational sentences that weave the listed target(s) "
+            "together smoothly—do NOT use bullet lists, questionnaire formatting, or a "
+            "\"say 'none'\" footer.",
+            "- Check your prior clinician turns in CONVERSATION HISTORY and vary your phrasing: "
+            "do NOT reuse the same opening phrase or stock wrapper (such as 'To help me "
+            "understand...' or 'could you let me know if any of the following apply') multiple "
+            "turns in a row.",
+            "- Briefly build on what the patient just shared when natural, then ask directly "
+            "in everyday language.",
+            "- Do NOT give a triage disposition or recommend emergency department, urgent care, "
+            "routine care, or self-care on an ask turn.",
+            "- Do NOT diagnose or prescribe.",
+            f"- NEVER use abbreviations {banned_clause}, and NEVER mention "
+            "'knowledge graph' or 'ontology'.",
+            "- Never state any denied or unconfirmed factor as present.",
+        ]
+        review_lines = build_critique_review_lines(
+            decision="ask",
+            max_chars=effective_max_chars,
+            extra_criteria=ask_addendum,
+        )
+        review_block = "\n".join(review_lines)
+        content = (
+            "Task: Critique and refine the plain-language patient question "
+            "(AMIE Step 3 - Critique & Refine: ask).\n"
+            "Return ONLY one valid JSON object matching this exact schema (no prose outside JSON):\n"
+            "{\n"
+            '  "critique": "<brief self-critique noting what to keep or fix against the review criteria and KG rules>",\n'
+            '  "patient_response": "<concise, natural refined patient-facing question>"\n'
+            "}\n\n"
+            f"REVIEW CRITERIA & STRICT KG ASK RULES:\n{review_block}\n"
+            f"{clarification_block}\n"
+            f"TARGETS TO ASK:\n{targets_block}\n\n"
+            f"KNOWN CHART CONTEXT (do not re-ask known facts):\n"
+            f"  Confirmed factors: {', '.join(confirmed) if confirmed else '(none)'}\n"
+            f"  Denied factors: {', '.join(denied) if denied else '(none)'}\n"
+            f"  Recorded checklist:\n{checklist_summary}\n\n"
+            f"{draft_section}\n\n"
+            f"CONVERSATION HISTORY:\n{convo_block}\n"
+        )
+        return [{"role": "user", "content": content}]
+
     ddx_block = _format_working_ddx(kg_board.get("working_ddx"))
     chunks_block = _format_chunk_matches_block(chunk_matches)
-    acuity_rules = acuity_wording_rules(triage_level)
+    has_chunks = bool(chunks_block)
     banned_clause = _format_banned_abbreviations_clause(active_pack, with_glosses=True)
+    advise_addendum = [
+        "- State the recommended triage action clearly and early in everyday language "
+        "(do NOT print internal snake_case level names like routine_care, urgent_care, "
+        "or emergency_care).",
+        "- Explain the reasoning briefly in terms of the confirmed interacting factors.",
+        f"- NEVER use abbreviations {banned_clause}.",
+        "- NEVER say 'knowledge graph' or 'ontology'.",
+        "- NEVER state probabilities, percentages, posteriors, or likelihood numbers.",
+        "- NEVER diagnose and NEVER prescribe medications or treatments.",
+        "- Do NOT name any clinical condition other than the concluded condition above, "
+        "and do NOT state any denied or unconfirmed factor as present.",
+        f"- Keep patient_response concise (under {effective_max_chars} characters).",
+    ]
+    if has_chunks:
+        advise_addendum.append(
+            "- Cite ONLY exact chunk_ids from RETRIEVED CLINICAL EVIDENCE CHUNKS "
+            "in cited_chunk_ids."
+        )
+    review_lines = build_critique_review_lines(
+        decision="advise",
+        triage_level=triage_level,
+        max_chars=effective_max_chars,
+        extra_criteria=advise_addendum,
+    )
+    review_block = "\n".join(review_lines)
+
+    if has_chunks:
+        schema_block = (
+            "{\n"
+            '  "critique": "<brief self-critique noting what to keep or fix against the review criteria and KG rules>",\n'
+            '  "patient_response": "<clear, empathic refined triage recommendation>",\n'
+            '  "cited_chunk_ids": ["<exact chunk_id from retrieved chunks, if any>"]\n'
+            "}\n\n"
+        )
+    else:
+        schema_block = (
+            "{\n"
+            '  "critique": "<brief self-critique noting what to keep or fix against the review criteria and KG rules>",\n'
+            '  "patient_response": "<clear, empathic refined triage recommendation>"\n'
+            "}\n\n"
+        )
 
     content = (
-        "Task: Draft the plain-language triage recommendation for the patient "
-        "(AMIE Step 3 - advise).\n"
+        "Task: Critique and refine the plain-language triage recommendation for the patient "
+        "(AMIE Step 3 - Critique & Refine: advise).\n"
         "Return ONLY one valid JSON object matching this exact schema (no prose outside JSON):\n"
-        "{\n"
-        '  "patient_response": "<clear, empathic triage recommendation>",\n'
-        '  "named_factors": ["<canonical KG factors referenced>"],\n'
-        '  "named_conditions": ["<canonical condition referenced, at most the concluded_condition>"],\n'
-        '  "cited_chunk_ids": ["<exact chunk_id from retrieved chunks, if any>"]\n'
-        "}\n\n"
+        f"{schema_block}"
         "GROUNDED CLINICAL DECISION (follow strictly):\n"
         f"- Concluded condition: {concluded_condition}\n"
         f"- Triage level: {triage_level}\n"
         f"- Cited KG factors: {', '.join(cited_factors) if cited_factors else '(none)'}\n"
         f"- Clinical rationale: {rationale or '(grounded in KG evidence below)'}\n\n"
-        f"{acuity_rules}\n\n"
-        "Strict wording & provenance rules:\n"
-        "- State the recommended triage action clearly and early in everyday language "
-        "(do NOT print internal snake_case level names like routine_care, urgent_care, "
-        "or emergency_care).\n"
-        "- Explain the reasoning briefly in terms of the confirmed interacting factors.\n"
-        f"- NEVER use abbreviations {banned_clause}.\n"
-        "- NEVER say 'knowledge graph' or 'ontology'.\n"
-        "- NEVER state probabilities, percentages, posteriors, or likelihood numbers.\n"
-        "- NEVER diagnose and NEVER prescribe medications or treatments.\n"
-        "- Do NOT name any clinical condition other than the concluded condition above, "
-        "and do NOT state any denied or unconfirmed factor as present.\n"
-        "- Keep patient_response concise (under 1000 characters).\n\n"
+        f"REVIEW CRITERIA & STRICT KG WORDING RULES:\n{review_block}\n\n"
         "GROUNDED KG EVIDENCE:\n"
         f"- Confirmed factors: {', '.join(confirmed) if confirmed else '(none)'}\n"
         f"- Denied factors: {', '.join(denied) if denied else '(none)'}\n"
         f"- Working DDx KG paths:\n{ddx_block}\n"
         f"- Recorded checklist:\n{checklist_summary}\n\n"
         f"{chunks_block}"
-        f"RECENT CONVERSATION:\n{convo_block}\n"
+        f"{draft_section}\n\n"
+        f"CONVERSATION HISTORY:\n{convo_block}\n"
     )
     return [{"role": "user", "content": content}]
-
-
-def _explain_step3_failures(
-    failures: Sequence[str],
-    *,
-    valid_chunk_ids: Sequence[str] = (),
-    pack: DomainPack | None = None,
-) -> str:
-    extra_lines: list[str] = []
-    standard: list[str] = []
-    for item in failures:
-        if item == "ask_recommends_care":
-            extra_lines.append(
-                "- Do NOT recommend emergency department, urgent care, routine care, "
-                "or self-care on an intake question turn."
-            )
-        elif item == "missing_patient_response":
-            extra_lines.append("- Provide a non-empty patient_response string inside the JSON.")
-        elif item.startswith("invalid_chunk_id:"):
-            bad = item.split(":", 1)[1]
-            allowed = ", ".join(valid_chunk_ids) if valid_chunk_ids else "(none available)"
-            extra_lines.append(
-                f"- Remove ungrounded chunk_id {bad!r} from cited_chunk_ids "
-                f"(allowed chunk_ids: {allowed})."
-            )
-        else:
-            standard.append(item)
-
-    parts: list[str] = []
-    if standard:
-        explained = explain_advice_failures(standard, pack=pack)
-        if explained.strip():
-            parts.append(explained)
-    parts.extend(extra_lines)
-    return "\n".join(parts) if parts else "\n".join(f"- {f}" for f in failures)
-
-
-def build_repair_messages(
-    prior_messages: Sequence[Mapping[str, str]],
-    *,
-    previous_raw: str,
-    failures: Sequence[str],
-    mode: Literal["ask", "advise"],
-    triage_level: str = "",
-    valid_chunk_ids: Sequence[str] = (),
-    pack: DomainPack | None = None,
-) -> list[dict[str, str]]:
-    """Append a targeted repair turn feeding exact wording/provenance failures back to Step 3."""
-    explained = _explain_step3_failures(
-        failures,
-        valid_chunk_ids=valid_chunk_ids,
-        pack=pack,
-    )
-    if mode == "advise":
-        contract = (
-            'Return ONLY valid JSON: {"patient_response": "...", '
-            '"named_factors": [], "named_conditions": [], "cited_chunk_ids": []}.'
-        )
-        acuity_block = f"\n{acuity_wording_rules(triage_level)}" if triage_level else ""
-    else:
-        contract = (
-            'Return ONLY valid JSON: {"patient_response": "...", '
-            '"named_factors": [], "named_conditions": []}.'
-        )
-        acuity_block = ""
-
-    repair_prompt = (
-        "Your previous JSON reply failed deterministic clinical wording/provenance checks. "
-        "Rewrite the JSON reply to fix EVERY issue below:\n"
-        f"{explained}{acuity_block}\n"
-        f"{contract}"
-    )
-    out = [
-        {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
-        for m in prior_messages
-    ]
-    out.append({"role": "assistant", "content": previous_raw or "(empty)"})
-    out.append({"role": "user", "content": repair_prompt})
-    return out
 
 
 __all__ = [
     "CLINICAL_REASONING_FRAMEWORK_PATH",
     "acuity_wording_rules",
     "build_decide_messages",
-    "build_draft_advise_messages",
-    "build_draft_ask_messages",
     "build_kg_clarification_packet",
-    "build_repair_messages",
+    "build_kg_critique_messages",
     "clear_framework_cache",
     "format_kg_board_for_prompt",
     "load_clinical_reasoning_framework",

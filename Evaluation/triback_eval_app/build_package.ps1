@@ -62,17 +62,60 @@ $cards = foreach ($name in $cardNames) {
     Get-Item $path
 }
 if ($cards.Count -ne 12) { throw "Expected 12 reviewed cards, found $($cards.Count)." }
-$cards | ForEach-Object { Copy-Into $_.FullName (Join-Path $dest "cards") }
+$cardsDest = Join-Path $dest "cards"
+$cards | ForEach-Object { Copy-Into $_.FullName $cardsDest }
+# Rewrite staged copies to a colleague snapshot conversion so the packaged 12 cards
+# do not trip gold_labels.assert_validated_gold_current() when the validated CSV is absent.
+$rewriteCardsScript = @'
+import json
+import sys
+from pathlib import Path
 
-# Starting knobs = your last saved knobs. The bot URL comes from the colleague's .env.
-$lastConfig = Join-Path $eval "outputs\last_config.json"
-if (Test-Path $lastConfig) {
-    $cfg = Get-Content $lastConfig -Raw | ConvertFrom-Json
-    $cfg.bot_url = ""
-    New-Item -ItemType Directory -Force -Path (Join-Path $dest "outputs") | Out-Null
-    $json = $cfg | ConvertTo-Json -Depth 5
-    [IO.File]::WriteAllText((Join-Path $dest "outputs\last_config.json"), $json, (New-Object Text.UTF8Encoding $false))
+cards_dir = Path(sys.argv[1])
+paths = sorted(cards_dir.glob("*.json"))
+if len(paths) != 12:
+    raise SystemExit(f"expected 12 staged cards, found {len(paths)}")
+for path in paths:
+    card = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(card, dict):
+        raise SystemExit(f"invalid card JSON: {path.name}")
+    card["conversion"] = "osce_cards_colleague_snapshot"
+    path.write_text(json.dumps(card, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+'@
+$rewriteCardsPath = Join-Path $here "build\_rewrite_staged_cards.py"
+[IO.File]::WriteAllText($rewriteCardsPath, $rewriteCardsScript, (New-Object Text.UTF8Encoding $false))
+& python $rewriteCardsPath $cardsDest
+if ($LASTEXITCODE -ne 0) { throw "Failed to stamp colleague snapshot conversion on staged cards." }
+
+# Write explicit clean colleague defaults (never copy developer outputs/last_config.json verbatim).
+# The bot URL comes from the colleague's .env.
+$colleagueCfg = [ordered]@{
+    backend                = "vertex"
+    model                  = ""
+    temperature            = 0.05
+    send_temperature       = $false
+    seed                   = $null
+    thinking_level         = "MINIMAL"
+    max_output_tokens      = 120
+    reply_max_sentences    = 2
+    reply_max_words        = 35
+    turn_retries           = 2
+    n_candidates           = 1
+    max_turns              = 26
+    stall_repeat_limit     = 3
+    attempts               = 3
+    selection              = "first_passing"
+    bot_url                = ""
+    disposition_mode       = "amie_kg"
+    triage_profile_id      = "low_back"
+    allow_persona_override = $false
+    allow_stub             = $false
+    judge                  = $true
+    intro_message          = "Hi, I'm TRI-BACK. I'm designed to help rule out concerning patterns with your low back pain. This is not a medical diagnosis. If you think you have an emergency, seek urgent care right away. Please provide accurate and specific answers for best results. Let's start with your age in years and your sex assigned at birth."
 }
+New-Item -ItemType Directory -Force -Path (Join-Path $dest "outputs") | Out-Null
+$json = ($colleagueCfg | ConvertTo-Json -Depth 5) + "`n"
+[IO.File]::WriteAllText((Join-Path $dest "outputs\last_config.json"), $json, (New-Object Text.UTF8Encoding $false))
 
 # Study-app modules the arm renderer imports. No Reflex, no database.
 $studyFiles = @(

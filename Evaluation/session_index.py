@@ -17,6 +17,36 @@ DEFAULT_SESSIONS_DIR = REPO_ROOT / "bot" / "data" / "sessions"
 
 _STUDY_ID_RE = re.compile(r"^[A-Za-z0-9]+_[0-9]+$")
 
+_MODE_LABELS: dict[str, str] = {
+    "amie_kg": "AMIE-KG",
+    "amie_llm": "AMIE LLM",
+    "free_llm": "Free LLM",
+    "bayesian": "Bayesian",
+}
+
+
+def mode_key(value: Any) -> str:
+    """Return canonical disposition mode key (mapping legacy 'llm' -> 'amie_kg')."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if text == "llm":
+        return "amie_kg"
+    return text
+
+
+def mode_label(value: Any) -> str:
+    """Return human-readable label for a disposition mode key."""
+    key = mode_key(value)
+    if not key:
+        return ""
+    return _MODE_LABELS.get(key, str(value or "").strip())
+
+
+def is_non_kg_mode(value: Any) -> bool:
+    """Return True for non-KG disposition modes (amie_llm, free_llm)."""
+    return mode_key(value) in {"amie_llm", "free_llm"}
+
 
 def sessions_dir() -> Path:
     return DEFAULT_SESSIONS_DIR
@@ -186,6 +216,18 @@ def extract_session_metadata(data: dict[str, Any]) -> dict[str, Any]:
     )
     trace = data.get("agent_trace") if isinstance(data.get("agent_trace"), dict) else {}
     api_usage = data.get("api_usage") if isinstance(data.get("api_usage"), dict) else {}
+    orch_hist = data.get("orchestrator_history") or []
+    latest_orch = orch_hist[-1] if orch_hist and isinstance(orch_hist[-1], dict) else {}
+    latest_orch_trace = (
+        latest_orch.get("agent_trace")
+        if isinstance(latest_orch.get("agent_trace"), dict)
+        else {}
+    )
+    latest_disp_trace = (
+        latest_disp.get("agent_trace")
+        if isinstance(latest_disp.get("agent_trace"), dict)
+        else {}
+    )
 
     primary_condition = str(
         brief.get("primary_condition") or trace.get("concluded_condition") or ""
@@ -203,8 +245,18 @@ def extract_session_metadata(data: dict[str, Any]) -> dict[str, Any]:
         brief.get("agent_triage_level") or trace.get("agent_triage_level") or ""
     ).strip()
     disposition_mode = str(
-        orch.get("disposition_mode") or trace.get("disposition_mode") or ""
+        orch.get("disposition_mode")
+        or trace.get("disposition_mode")
+        or trace.get("mode")
+        or latest_orch.get("disposition_mode")
+        or latest_orch_trace.get("disposition_mode")
+        or latest_orch_trace.get("mode")
+        or latest_disp_trace.get("disposition_mode")
+        or latest_disp_trace.get("mode")
+        or brief.get("inference_mode")
+        or ""
     ).strip()
+    disposition_mode_key = mode_key(disposition_mode)
     generator_backend = str(data.get("generator_backend") or "").strip()
     generator_model = str(data.get("generator_model") or "").strip()
     consultation_phase = str(
@@ -252,12 +304,18 @@ def extract_session_metadata(data: dict[str, Any]) -> dict[str, Any]:
             output_tokens = ext_output
             total_tokens = ext_total
 
+    api_calls = api_usage.get("calls")
+    reasoning_tokens = api_usage.get("reasoning_tokens")
+    prompt_chars = api_usage.get("prompt_chars")
+    output_chars = api_usage.get("output_chars")
+
     return {
         "primary_condition": primary_condition,
         "final_disposition": final_disposition,
         "graph_floor": graph_floor,
         "agent_choice": agent_choice,
         "disposition_mode": disposition_mode,
+        "disposition_mode_key": disposition_mode_key,
         "generator_backend": generator_backend,
         "generator_model": generator_model,
         "consultation_phase": consultation_phase,
@@ -268,6 +326,10 @@ def extract_session_metadata(data: dict[str, Any]) -> dict[str, Any]:
         "prompt_tokens": int(prompt_tokens) if prompt_tokens is not None else None,
         "output_tokens": int(output_tokens) if output_tokens is not None else None,
         "total_tokens": int(total_tokens) if total_tokens is not None else None,
+        "api_calls": int(api_calls) if api_calls is not None else None,
+        "reasoning_tokens": int(reasoning_tokens) if reasoning_tokens is not None else None,
+        "prompt_chars": int(prompt_chars) if prompt_chars is not None else None,
+        "output_chars": int(output_chars) if output_chars is not None else None,
     }
 
 
@@ -328,6 +390,7 @@ def list_session_summaries(
                 "primary_condition": meta["primary_condition"],
                 "final_disposition": meta["final_disposition"],
                 "disposition_mode": meta["disposition_mode"],
+                "disposition_mode_key": meta["disposition_mode_key"],
                 "generator_model": meta["generator_model"],
                 "total_tokens": meta["total_tokens"],
                 "duration_sec": derive_session_duration_sec(data),
@@ -498,7 +561,528 @@ def _extract_decide_thought(
         from_trace = _decide_thought_from_trace(record.get("agent_trace"))
         if from_trace:
             return from_trace
+        pending = record.get("pending_disposition")
+        if isinstance(pending, dict):
+            pending_thought = str(pending.get("thought") or "").strip()
+            if pending_thought:
+                return pending_thought
     return ""
+
+
+def _critique_thought_from_trace(trace: Any) -> str:
+    if not isinstance(trace, dict):
+        return ""
+    direct = str(trace.get("critique_thought") or "").strip()
+    if direct:
+        return direct
+    for step in trace.get("steps") or ():
+        if not isinstance(step, dict):
+            continue
+        if str(step.get("status") or "").strip().lower() == "critique":
+            thought = str(step.get("thought") or "").strip()
+            if thought:
+                return thought
+            parsed = _parse_json_obj(step.get("raw"))
+            raw_critique = str(parsed.get("critique") or "").strip()
+            if raw_critique:
+                return raw_critique
+    return ""
+
+
+def _extract_critique_thought(
+    orch: Any,
+    disp: Any,
+    raw_turn: Any,
+) -> str:
+    raw_payload = raw_turn.get("raw") if isinstance(raw_turn, dict) else None
+    for record in (orch, disp, raw_payload, raw_turn):
+        if not isinstance(record, dict):
+            continue
+        direct = str(record.get("critique_thought") or "").strip()
+        if direct:
+            return direct
+        from_trace = _critique_thought_from_trace(record.get("agent_trace"))
+        if from_trace:
+            return from_trace
+    return ""
+
+
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return {}
+    text = raw.strip()
+    if not text.startswith("{"):
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _str_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value:
+        text = str(item or "").strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def _slim_wording_check(wc: Any) -> dict[str, Any] | None:
+    if not isinstance(wc, dict) or not wc:
+        return None
+    out: dict[str, Any] = {}
+    if "status" in wc and wc.get("status") not in (None, ""):
+        out["status"] = str(wc.get("status"))
+    if "passed" in wc and wc.get("passed") is not None:
+        out["passed"] = bool(wc.get("passed"))
+    if "repair_attempts" in wc and wc.get("repair_attempts") is not None:
+        out["repair_attempts"] = int(wc.get("repair_attempts") or 0)
+    init_fail = _str_list(wc.get("initial_failures"))
+    if init_fail:
+        out["initial_failures"] = init_fail
+    final_fail = _str_list(wc.get("final_failures"))
+    if final_fail:
+        out["final_failures"] = final_fail
+    return out or None
+
+
+def _slim_pending_disposition(pd: Any) -> dict[str, Any] | None:
+    if not isinstance(pd, dict) or not pd:
+        return None
+    out: dict[str, Any] = {}
+    for key in (
+        "concluded_condition",
+        "triage_level",
+        "graph_minimum_triage_level",
+        "agent_triage_level",
+        "thought",
+        "rationale",
+    ):
+        val = str(pd.get(key) or "").strip()
+        if val:
+            out[key] = val
+    for bkey in ("agent_below_floor_clamped", "triage_escalated_by_agent"):
+        if bkey in pd and pd.get(bkey) is not None:
+            out[bkey] = bool(pd.get(bkey))
+    return out or None
+
+
+def _slim_reasoning_steps(steps: Any) -> list[dict[str, str]]:
+    if not isinstance(steps, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in steps:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        summary = str(item.get("summary") or "").strip()
+        if title or summary:
+            out.append({"title": title, "summary": summary})
+    return out
+
+
+def _extract_reasoning_for_popup(
+    orch: Any,
+    disp: Any,
+    raw_payload: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Build a slim, mode-aware reasoning & trace payload for Turn Audit popups."""
+    orch_d = orch if isinstance(orch, dict) else {}
+    disp_d = disp if isinstance(disp, dict) else {}
+    raw_d = raw_payload if isinstance(raw_payload, dict) else {}
+
+    orch_trace = orch_d.get("agent_trace") if isinstance(orch_d.get("agent_trace"), dict) else {}
+    disp_trace = disp_d.get("agent_trace") if isinstance(disp_d.get("agent_trace"), dict) else {}
+    raw_trace = raw_d.get("agent_trace") if isinstance(raw_d.get("agent_trace"), dict) else {}
+    trace = orch_trace or disp_trace or raw_trace
+
+    disp_brief = (
+        disp_d.get("disposition_brief")
+        if isinstance(disp_d.get("disposition_brief"), dict)
+        else {}
+    )
+    raw_mode = (
+        orch_d.get("disposition_mode")
+        or trace.get("disposition_mode")
+        or trace.get("mode")
+        or disp_trace.get("disposition_mode")
+        or disp_trace.get("mode")
+        or disp_brief.get("inference_mode")
+        or raw_d.get("disposition_mode")
+        or raw_trace.get("disposition_mode")
+        or raw_trace.get("mode")
+        or ""
+    )
+    mode = mode_key(raw_mode)
+
+    wording_check = (
+        _slim_wording_check(orch_d.get("wording_check"))
+        or _slim_wording_check(disp_d.get("wording_check"))
+        or _slim_wording_check(raw_d.get("wording_check"))
+    )
+    pending_disp = (
+        _slim_pending_disposition(orch_d.get("pending_disposition"))
+        or _slim_pending_disposition(raw_d.get("pending_disposition"))
+    )
+    notes = _str_list(trace.get("notes"))
+    out_of_ont = [
+        ev for ev in (trace.get("out_of_ontology_events") or []) if isinstance(ev, dict)
+    ]
+    steps_raw = trace.get("steps") if isinstance(trace.get("steps"), list) else []
+    steps_taken = trace.get("steps_taken")
+    reasoning_steps = (
+        _slim_reasoning_steps(disp_d.get("reasoning_steps"))
+        or _slim_reasoning_steps(raw_d.get("reasoning_steps"))
+    )
+
+    if (
+        not mode
+        and not trace
+        and not wording_check
+        and not pending_disp
+        and not reasoning_steps
+    ):
+        return None
+
+    payload: dict[str, Any] = {}
+    if mode:
+        payload["mode"] = mode
+        payload["mode_label"] = mode_label(mode)
+    if steps_taken is not None:
+        try:
+            payload["steps_taken"] = int(steps_taken)
+        except (TypeError, ValueError):
+            pass
+    trace_status = str(trace.get("status") or "").strip()
+    if trace_status:
+        payload["trace_status"] = trace_status
+    trace_stop = str(trace.get("stop_reason") or "").strip()
+    if trace_stop:
+        payload["trace_stop_reason"] = trace_stop
+    if orch_d.get("closing_prompt") or raw_d.get("closing_prompt"):
+        payload["closing_prompt"] = True
+    if wording_check:
+        payload["wording_check"] = wording_check
+    if pending_disp:
+        payload["pending_disposition"] = pending_disp
+    if notes:
+        payload["notes"] = notes
+    if out_of_ont:
+        payload["out_of_ontology_events"] = out_of_ont
+
+    if mode == "amie_llm":
+        clinical_summary = ""
+        differential: list[str] = []
+        missing_info: list[str] = []
+        decide_thought = ""
+        critique_thought = ""
+        decision_action = ""
+        concluded_condition = ""
+        triage_level = ""
+        agent_triage_level = ""
+        error_steps: list[dict[str, Any]] = []
+
+        for step in steps_raw:
+            if not isinstance(step, dict):
+                continue
+            st = str(step.get("status") or "").strip().lower()
+            action_obj = step.get("action") if isinstance(step.get("action"), dict) else {}
+            action_name = str(action_obj.get("name") or "").strip()
+            action_args = (
+                action_obj.get("arguments")
+                if isinstance(action_obj.get("arguments"), dict)
+                else {}
+            )
+            parsed = _parse_json_obj(step.get("raw"))
+            thought = str(step.get("thought") or "").strip()
+
+            if st == "analyze":
+                parsed_summary = str(parsed.get("clinical_summary") or "").strip()
+                if parsed_summary:
+                    clinical_summary = parsed_summary
+                parsed_ddx = _str_list(parsed.get("differential_diagnosis")) or _str_list(
+                    action_args.get("differential_diagnosis")
+                )
+                if parsed_ddx:
+                    differential = parsed_ddx
+                parsed_missing = _str_list(parsed.get("missing_information")) or _str_list(
+                    action_args.get("missing_information")
+                )
+                if parsed_missing:
+                    missing_info = parsed_missing
+                if not clinical_summary and thought:
+                    if (differential or missing_info) and " Differential:" in thought:
+                        clinical_summary = thought.split(" Differential:", 1)[0].strip()
+                    else:
+                        clinical_summary = thought
+            elif st == "decide":
+                if thought:
+                    decide_thought = thought
+                elif parsed.get("thought"):
+                    decide_thought = str(parsed.get("thought") or "").strip()
+                if action_name:
+                    decision_action = action_name
+                elif parsed.get("decision"):
+                    decision_action = str(parsed.get("decision") or "").strip()
+                cond = str(
+                    action_args.get("concluded_condition")
+                    or parsed.get("concluded_condition")
+                    or ""
+                ).strip()
+                if cond:
+                    concluded_condition = cond
+                triage = str(action_args.get("triage_level") or "").strip()
+                if triage and triage != "none":
+                    triage_level = triage
+                raw_triage = str(parsed.get("triage_level") or "").strip()
+                if raw_triage and raw_triage != "none":
+                    agent_triage_level = raw_triage
+            elif st == "critique":
+                crit = thought or str(parsed.get("critique") or "").strip()
+                if crit:
+                    critique_thought = crit
+            elif st == "error":
+                error_steps.append(
+                    {
+                        "step": step.get("step"),
+                        "thought": thought,
+                    }
+                )
+
+        # Fallbacks from top-level trace / orchestrator / pending_disposition / reasoning_steps.
+        analyze_fallback = str(
+            trace.get("analyze_thought") or orch_d.get("analyze_thought") or ""
+        ).strip()
+        if not clinical_summary and analyze_fallback:
+            clinical_summary = analyze_fallback
+        if not decide_thought:
+            decide_thought = str(
+                trace.get("decide_thought")
+                or orch_d.get("decide_thought")
+                or (pending_disp or {}).get("thought")
+                or disp_d.get("decide_thought")
+                or ""
+            ).strip()
+        if not critique_thought:
+            critique_thought = str(
+                trace.get("critique_thought")
+                or orch_d.get("critique_thought")
+                or disp_d.get("critique_thought")
+                or raw_d.get("critique_thought")
+                or ""
+            ).strip()
+        if not concluded_condition:
+            concluded_condition = str(
+                trace.get("concluded_condition")
+                or (pending_disp or {}).get("concluded_condition")
+                or disp_brief.get("primary_condition")
+                or raw_d.get("primary_condition")
+                or ""
+            ).strip()
+        if not triage_level:
+            triage_level = str(
+                trace.get("final_triage_level")
+                or (pending_disp or {}).get("triage_level")
+                or disp_brief.get("minimum_triage_level")
+                or raw_d.get("triage_level")
+                or ""
+            ).strip()
+        if not agent_triage_level:
+            agent_triage_level = str(
+                trace.get("agent_triage_level")
+                or (pending_disp or {}).get("agent_triage_level")
+                or disp_brief.get("agent_triage_level")
+                or raw_d.get("agent_triage_level")
+                or ""
+            ).strip()
+        if not decision_action:
+            if trace_stop in {"ask", "advise"}:
+                decision_action = trace_stop
+            elif pending_disp:
+                decision_action = "advise"
+
+        if reasoning_steps:
+            payload["reasoning_steps"] = reasoning_steps
+            for rs in reasoning_steps:
+                low_title = rs["title"].lower()
+                if not clinical_summary and ("analy" in low_title or "summary" in low_title):
+                    clinical_summary = rs["summary"]
+                elif not decide_thought and "decision" in low_title:
+                    decide_thought = rs["summary"]
+                elif not critique_thought and "critique" in low_title:
+                    critique_thought = rs["summary"]
+
+        if clinical_summary:
+            payload["clinical_summary"] = clinical_summary
+        if differential:
+            payload["differential_diagnosis"] = differential
+        if missing_info:
+            payload["missing_information"] = missing_info
+        if decide_thought:
+            payload["decide_thought"] = decide_thought
+        if critique_thought:
+            payload["critique_thought"] = critique_thought
+        if decision_action:
+            payload["action"] = decision_action
+        if concluded_condition:
+            payload["concluded_condition"] = concluded_condition
+        if triage_level:
+            payload["triage_level"] = triage_level
+        if agent_triage_level:
+            payload["agent_triage_level"] = agent_triage_level
+        if error_steps:
+            payload["error_steps"] = error_steps
+
+    elif mode == "free_llm":
+        slim_steps: list[dict[str, Any]] = []
+        last_action = ""
+        decide_thought = ""
+        for step in steps_raw:
+            if not isinstance(step, dict):
+                continue
+            action_obj = step.get("action") if isinstance(step.get("action"), dict) else {}
+            action_args = (
+                action_obj.get("arguments")
+                if isinstance(action_obj.get("arguments"), dict)
+                else {}
+            )
+            parsed = _parse_json_obj(step.get("raw"))
+            st_status = str(step.get("status") or "").strip()
+            st_lower = st_status.lower()
+            act = str(action_obj.get("name") or parsed.get("decision") or "").strip()
+            cond = str(
+                action_args.get("concluded_condition")
+                or parsed.get("concluded_condition")
+                or ""
+            ).strip()
+            triage = str(
+                action_args.get("triage_level") or parsed.get("triage_level") or ""
+            ).strip()
+            if triage == "none":
+                triage = ""
+            thought = str(step.get("thought") or "").strip()
+            if not thought and st_lower not in {"error", "invalid"}:
+                thought = str(parsed.get("thought") or "").strip()
+            if st_lower == "decide" and thought:
+                decide_thought = thought
+            entry: dict[str, Any] = {
+                "step": step.get("step"),
+                "status": st_status,
+            }
+            if act:
+                entry["action"] = act
+                if st_lower != "error":
+                    last_action = act
+            if cond:
+                entry["concluded_condition"] = cond
+            if triage:
+                entry["triage_level"] = triage
+            if thought:
+                entry["thought"] = thought
+            slim_steps.append(entry)
+
+        if not decide_thought:
+            decide_thought = str(
+                trace.get("decide_thought")
+                or orch_d.get("decide_thought")
+                or (pending_disp or {}).get("thought")
+                or disp_d.get("decide_thought")
+                or trace.get("agent_triage_reason")
+                or disp_brief.get("agent_triage_reason")
+                or raw_d.get("agent_triage_reason")
+                or ""
+            ).strip()
+        if reasoning_steps:
+            payload["reasoning_steps"] = reasoning_steps
+            if not decide_thought:
+                for rs in reasoning_steps:
+                    if "decision" in rs["title"].lower() and rs["summary"]:
+                        decide_thought = rs["summary"]
+                        break
+                if not decide_thought:
+                    for rs in reasoning_steps:
+                        if rs["summary"]:
+                            decide_thought = rs["summary"]
+                            break
+        if decide_thought:
+            payload["decide_thought"] = decide_thought
+
+        if slim_steps:
+            payload["steps"] = slim_steps
+        action_val = (
+            last_action
+            or (trace_stop if trace_stop in {"ask", "advise", "closing_prompt"} else "")
+            or ("ask" if orch_d.get("question_mode") else ("advise" if disp_d else ""))
+        )
+        if action_val:
+            payload["action"] = action_val
+        concluded_condition = str(
+            trace.get("concluded_condition")
+            or (pending_disp or {}).get("concluded_condition")
+            or disp_brief.get("primary_condition")
+            or raw_d.get("primary_condition")
+            or ""
+        ).strip()
+        if concluded_condition:
+            payload["concluded_condition"] = concluded_condition
+        triage_level = str(
+            trace.get("final_triage_level")
+            or (pending_disp or {}).get("triage_level")
+            or disp_brief.get("minimum_triage_level")
+            or raw_d.get("triage_level")
+            or ""
+        ).strip()
+        if triage_level and triage_level != "none":
+            payload["triage_level"] = triage_level
+        agent_triage = str(
+            trace.get("agent_triage_level")
+            or (pending_disp or {}).get("agent_triage_level")
+            or disp_brief.get("agent_triage_level")
+            or raw_d.get("agent_triage_level")
+            or ""
+        ).strip()
+        if agent_triage and agent_triage != "none":
+            payload["agent_triage_level"] = agent_triage
+        graph_floor = str(
+            trace.get("graph_minimum_triage_level")
+            or (pending_disp or {}).get("graph_minimum_triage_level")
+            or disp_brief.get("graph_minimum_triage_level")
+            or raw_d.get("graph_minimum_triage_level")
+            or ""
+        ).strip()
+        if graph_floor and graph_floor != "none":
+            payload["graph_minimum_triage_level"] = graph_floor
+
+    else:
+        critique_thought = ""
+        for step in steps_raw:
+            if not isinstance(step, dict):
+                continue
+            if str(step.get("status") or "").strip().lower() == "critique":
+                parsed = _parse_json_obj(step.get("raw"))
+                crit = str(step.get("thought") or "").strip() or str(
+                    parsed.get("critique") or ""
+                ).strip()
+                if crit:
+                    critique_thought = crit
+        if not critique_thought:
+            critique_thought = str(
+                trace.get("critique_thought")
+                or orch_d.get("critique_thought")
+                or disp_d.get("critique_thought")
+                or raw_d.get("critique_thought")
+                or ""
+            ).strip()
+        if critique_thought:
+            payload["critique_thought"] = critique_thought
+
+    return payload or None
 
 
 _RAW_ORCH_KEYS = (
@@ -705,6 +1289,12 @@ def compact_turn_for_popup(
     )
     has_rail_or_clamp = any(bool(ev.get("is_rail_or_clamp")) for ev in events)
     decide_thought = _extract_decide_thought(orch, disp, raw_turn)
+    critique_thought = _extract_critique_thought(orch, disp, raw_turn)
+    reasoning = _extract_reasoning_for_popup(orch, disp, raw_payload)
+    if not decide_thought and isinstance(reasoning, dict) and reasoning.get("decide_thought"):
+        decide_thought = str(reasoning["decide_thought"]).strip()
+    if not critique_thought and isinstance(reasoning, dict) and reasoning.get("critique_thought"):
+        critique_thought = str(reasoning["critique_thought"]).strip()
 
     assistant_ts = turn.get("assistant_timestamp")
     if not assistant_ts and isinstance(ext, dict):
@@ -724,6 +1314,10 @@ def compact_turn_for_popup(
     }
     if decide_thought:
         result["decide_thought"] = decide_thought
+    if critique_thought:
+        result["critique_thought"] = critique_thought
+    if reasoning:
+        result["reasoning"] = reasoning
     return result
 
 
@@ -736,12 +1330,19 @@ def session_telemetry_payload(data: dict[str, Any]) -> dict[str, Any]:
 
     Derives per-turn latency from history timestamps whenever client-side
     ``engagement.round_trip_ms`` is absent or all zero, and extracts per-turn
-    analyzer token usage plus cumulative affirmed/denied KG factor counts.
+    analyzer token usage (or per-turn LLM calls for non-KG modes) plus
+    cumulative affirmed/denied KG factor counts.
     """
     eng = data.get("engagement") if isinstance(data.get("engagement"), dict) else {}
     eng_turns = index_by_turn(eng.get("turns"))
     extractions = index_by_turn(data.get("extraction_history"))
     orchestrators = index_by_turn(data.get("orchestrator_history"))
+    if not orchestrators and isinstance(data.get("orchestrator"), dict):
+        orch_single = data["orchestrator"]
+        try:
+            orchestrators[int(orch_single.get("turn_index"))] = orch_single
+        except (TypeError, ValueError):
+            pass
     dispositions = index_by_turn(data.get("disposition_history"))
     chat_turns = build_chat_turns(data)
 
@@ -771,12 +1372,14 @@ def session_telemetry_payload(data: dict[str, Any]) -> dict[str, Any]:
     prompt_tokens: list[int] = []
     output_tokens: list[int] = []
     total_tokens: list[int] = []
+    llm_calls: list[int] = []
     affirmed_factors: list[int] = []
     denied_factors: list[int] = []
 
     prev_orch_ts: datetime | None = None
     has_ts_latency = False
     has_turn_tokens = False
+    has_turn_calls = False
     has_factor_series = False
     last_aff = 0
     last_den = 0
@@ -833,6 +1436,27 @@ def session_telemetry_payload(data: dict[str, Any]) -> dict[str, Any]:
         output_tokens.append(ot)
         total_tokens.append(tt)
 
+        # Per-turn LLM calls (agent_trace.steps_taken).
+        turn_trace = (
+            orch.get("agent_trace")
+            if isinstance(orch.get("agent_trace"), dict)
+            else disp.get("agent_trace")
+            if isinstance(disp.get("agent_trace"), dict)
+            else {}
+        )
+        steps_taken = turn_trace.get("steps_taken")
+        turn_calls = 0
+        if steps_taken is not None:
+            try:
+                turn_calls = max(0, int(steps_taken))
+            except (TypeError, ValueError):
+                turn_calls = 0
+        elif isinstance(turn_trace.get("steps"), list) and turn_trace["steps"]:
+            turn_calls = len(turn_trace["steps"])
+        if turn_calls > 0:
+            has_turn_calls = True
+        llm_calls.append(turn_calls)
+
         # Cumulative KG factor states.
         fstates = orch.get("factor_states")
         if isinstance(fstates, dict) and fstates:
@@ -864,6 +1488,9 @@ def session_telemetry_payload(data: dict[str, Any]) -> dict[str, Any]:
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
         "has_turn_tokens": has_turn_tokens,
+        "llm_calls": llm_calls,
+        "has_turn_calls": has_turn_calls,
+        "disposition_mode": meta["disposition_mode_key"],
         "affirmed_factors": affirmed_factors,
         "denied_factors": denied_factors,
         "has_factor_series": has_factor_series,
@@ -878,6 +1505,10 @@ def session_telemetry_payload(data: dict[str, Any]) -> dict[str, Any]:
             "prompt_tokens": meta["prompt_tokens"],
             "output_tokens": meta["output_tokens"],
             "total_tokens": meta["total_tokens"],
+            "api_calls": meta["api_calls"],
+            "reasoning_tokens": meta["reasoning_tokens"],
+            "prompt_chars": meta["prompt_chars"],
+            "output_chars": meta["output_chars"],
             "feedback_up_count": fb_up,
             "feedback_down_count": fb_down,
             "has_feedback": (fb_up + fb_down) > 0,

@@ -20,20 +20,45 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND_PORT = 3000
 BACKEND_PORT = 8000
 BOT_PORT = 8001
+_PORT_RELEASE_TIMEOUT_SEC = 3.0
+_PORT_RELEASE_POLL_SEC = 0.1
+_PORT_KILL_ESCALATE_SEC = 2.0
 
 
-def reflex_web_template_dir() -> Path | None:
+def reflex_web_template_dir(python: Path | None = None) -> Path | None:
     try:
         import reflex_base
     except ImportError:
+        reflex_base = None
+    if reflex_base is not None:
+        path = Path(reflex_base.__file__).resolve().parent / ".templates" / "web"
+        return path if path.is_dir() else None
+    if python is None or not python.is_file():
         return None
-    path = Path(reflex_base.__file__).resolve().parent / ".templates" / "web"
+    try:
+        out = subprocess.check_output(
+            [
+                str(python),
+                "-c",
+                "import pathlib, reflex_base; "
+                "print(pathlib.Path(reflex_base.__file__).resolve().parent / '.templates' / 'web')",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        ).strip()
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if not out:
+        return None
+    path = Path(out)
     return path if path.is_dir() else None
 
 
@@ -41,6 +66,7 @@ def ensure_web_template(
     root: Path,
     *,
     template_dir: Path | None = None,
+    python: Path | None = None,
 ) -> str:
     """Copy any missing Reflex web-template files into an existing ``.web``.
 
@@ -51,7 +77,11 @@ def ensure_web_template(
     web = root / ".web"
     if not web.exists():
         return "missing"
-    src = template_dir if template_dir is not None else reflex_web_template_dir()
+    if template_dir is not None:
+        src = template_dir
+    else:
+        venv_py = python if python is not None else _venv_python(root)
+        src = reflex_web_template_dir(venv_py)
     if src is None or not src.is_dir():
         shutil.rmtree(web)
         return "reinit"
@@ -117,14 +147,15 @@ def pids_listening_on(port: int) -> list[int]:
     return sorted(p for p in pids if p > 0)
 
 
-def kill_pids(pids: list[int]) -> None:
+def kill_pids(pids: list[int], *, force: bool = False) -> None:
     for pid in pids:
         if pid == os.getpid():
             continue
         if sys.platform == "win32":
             subprocess.call(["taskkill", "/PID", str(pid), "/T", "/F"])
         else:
-            subprocess.call(["kill", "-TERM", str(pid)])
+            sig = "-KILL" if force else "-TERM"
+            subprocess.call(["kill", sig, str(pid)])
 
 
 def _has_flag(args: list[str], flag: str) -> bool:
@@ -175,7 +206,21 @@ def ensure_local_ports(*, kill_stale: bool) -> int:
             pids = pids_listening_on(port)
             print(f"Killing leftover process on {port} ({role}): {pids or 'PID unknown'}", flush=True)
             kill_pids(pids)
+        start = time.monotonic()
+        deadline = start + _PORT_RELEASE_TIMEOUT_SEC
+        escalate_at = start + _PORT_KILL_ESCALATE_SEC
+        escalated = False
         still = [port for port, _role in busy if port_is_busy(port)]
+        while still and time.monotonic() < deadline:
+            if sys.platform != "win32" and not escalated and time.monotonic() >= escalate_at:
+                escalated = True
+                for port in still:
+                    pids = pids_listening_on(port)
+                    if pids:
+                        print(f"Escalating SIGKILL on port {port}: {pids}", flush=True)
+                        kill_pids(pids, force=True)
+            time.sleep(_PORT_RELEASE_POLL_SEC)
+            still = [port for port, _role in busy if port_is_busy(port)]
         if still:
             print(
                 "Could not free ports "
@@ -235,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
 
     os.chdir(ROOT)
     python = _ensure_venv(ROOT)
-    action = ensure_web_template(ROOT)
+    action = ensure_web_template(ROOT, python=python)
     if action == "restored":
         print("Restored missing Reflex template files in .web.", flush=True)
     elif action == "reinit":

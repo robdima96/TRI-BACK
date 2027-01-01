@@ -2,10 +2,10 @@
  * TRI-BACK shared Cytoscape presentation kernel.
  *
  * Style, colors, label→size metrics, and element mapping only.
- * Study Arm 3 orchestration and Neo4j explorer chrome stay in their apps.
+ * Study Arm 3 and Session Lab UI orchestration stays in the host apps.
  *
  * Source of truth: shared/tri_back_cytoscape/tri_back_cytoscape.js
- * Sync copies into study assets + Graphs/app public via scripts/sync_tri_back_cytoscape.py
+ * Sync copies into consumer assets via scripts/sync_tri_back_cytoscape.py
  *
  * Global: window.TriBackCy
  */
@@ -62,9 +62,9 @@
   }
 
   /**
-   * Cytoscape stylesheet shared by study Arm 3 and the Neo4j explorer.
+   * Cytoscape stylesheet shared by Study Arm 3 and Session Lab graph views.
    * Pass variant "arm3" for the study subgraph (polarity fills, red condition,
-   * black relationship labels). The explorer omits that variant.
+   * black relationship labels); omit it for the default blue palette.
    * @param {{ edgeWidth?: number, conditionFontSize?: number, baseFontSize?: number, variant?: string }} [opts]
    */
   function cytoscapeStyle(opts) {

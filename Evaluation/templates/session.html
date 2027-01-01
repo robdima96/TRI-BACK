@@ -20,6 +20,9 @@
       </p>
     </div>
     <div class="top-actions">
+      {% if disposition_mode %}
+        <span class="meta-pill mode-badge mode-{{ disposition_mode }}">{{ disposition_mode | mode_label }}</span>
+      {% endif %}
       <span class="meta-pill">{{ turns|length }} turn{{ "s" if turns|length != 1 else "" }}</span>
       <a class="meta-pill" href="/api/session/{{ file_key }}" target="_blank" rel="noopener">Raw JSON</a>
     </div>
@@ -41,13 +44,18 @@
       <div class="metric">
         <div class="label">Model / mode</div>
         <div class="value" style="font-size:1rem">{{ meta.generator_model or "—" }}</div>
-        <div class="hint">{{ meta.generator_backend or "—" }} · mode: {{ meta.disposition_mode or "—" }}</div>
+        <div class="hint">{{ meta.generator_backend or "—" }} · mode: {{ (disposition_mode | mode_label) if disposition_mode else "—" }}</div>
       </div>
       <div class="metric">
         <div class="label">Total API tokens</div>
         <div class="value">{% if meta.total_tokens is not none %}{{ "{:,}".format(meta.total_tokens) }}{% else %}—{% endif %}</div>
         {% if meta.prompt_tokens is not none or meta.output_tokens is not none %}
-          <div class="hint">Prompt {{ "{:,}".format(meta.prompt_tokens or 0) }} · Output {{ "{:,}".format(meta.output_tokens or 0) }}</div>
+          <div class="hint">
+            Prompt {{ "{:,}".format(meta.prompt_tokens or 0) }} · Output {{ "{:,}".format(meta.output_tokens or 0) }}{% if reasoning_tokens is not none %} · Reasoning {{ "{:,}".format(reasoning_tokens) }}{% endif %}
+          </div>
+        {% endif %}
+        {% if api_calls is not none %}
+          <div class="hint">{{ api_calls }} LLM call{{ "s" if api_calls != 1 else "" }}</div>
         {% endif %}
       </div>
       <div class="metric">
@@ -75,8 +83,13 @@
           <div class="chart-wrap" id="chart-latency"></div>
         </div>
         <div class="card chart-card">
-          <h3>Per-turn analyzer tokens</h3>
-          <p class="sub" style="margin:0 0 6px;font-size:0.78rem">Prompt + output tokens per turn</p>
+          {% if not chart.has_turn_tokens and chart.has_turn_calls %}
+            <h3>Per-turn LLM calls</h3>
+            <p class="sub" style="margin:0 0 6px;font-size:0.78rem">Reasoner calls per turn (steps taken)</p>
+          {% else %}
+            <h3>Per-turn analyzer tokens</h3>
+            <p class="sub" style="margin:0 0 6px;font-size:0.78rem">Prompt + output tokens per turn</p>
+          {% endif %}
           <div class="chart-wrap" id="chart-tokens"></div>
         </div>
         <div class="card chart-card">
@@ -103,7 +116,11 @@
   <section class="section">
     <h2>Conversation</h2>
     <p class="sub" style="margin-top:0">
-      Click <strong>Turn audit</strong> on any bot reply to inspect per-turn analyzer output, checklist additions, and orchestrator state.
+      {% if is_non_kg %}
+        Click <strong>Turn audit</strong> on any bot reply to inspect per-turn clinical reasoning, decision trace, wording checks, and orchestrator state.
+      {% else %}
+        Click <strong>Turn audit</strong> on any bot reply to inspect per-turn analyzer output, checklist additions, and orchestrator state.
+      {% endif %}
     </p>
     <div class="card chat" id="chat">
       {% for t in turns %}
@@ -141,10 +158,10 @@
 
   <div id="turn-popup" role="dialog" aria-label="Turn audit details" aria-hidden="true"></div>
 
-  {# —— Disposition & AMIE-KG State —— #}
-  {% if matched_factors or candidate_conditions or latest_disposition or factor_states_count %}
+  {# —— Disposition & Clinical Reasoning / AMIE-KG State —— #}
+  {% if matched_factors or candidate_conditions or latest_disposition or factor_states_count or latest_reasoning_steps %}
   <section class="section">
-    <h2>Disposition &amp; KG state</h2>
+    <h2>{{ "Disposition & clinical reasoning" if is_non_kg else "Disposition & KG state" }}</h2>
     <div class="card" style="padding:16px">
       {% set brief = latest_brief or {} %}
       <div class="grid-metrics" style="margin-bottom:14px">
@@ -153,7 +170,7 @@
           <div class="value">{{ (brief.primary_condition | cond_label) if brief.primary_condition else "—" }}</div>
         </div>
         <div class="metric">
-          <div class="label">KG floor</div>
+          <div class="label">{{ "Condition floor" if is_non_kg else "KG floor" }}</div>
           <div class="value">{{ (brief.graph_minimum_triage_level | disp_label) if brief.graph_minimum_triage_level else "—" }}</div>
         </div>
         <div class="metric">
@@ -178,15 +195,40 @@
         </div>
         <div class="metric" style="grid-column:1/-1">
           <div class="label">Reasoner rationale</div>
-          <div class="value" style="font-size:0.95rem;font-weight:500">{{ brief.agent_triage_reason if brief.agent_triage_reason else "—" }}</div>
+          <div class="value" style="font-size:0.95rem;font-weight:500">
+            {% if latest_rationale %}
+              {{ latest_rationale }}
+            {% elif disposition_mode == "free_llm" %}
+              <span style="color:var(--muted);font-style:italic">No CoT rationale logged (legacy session).</span>
+            {% else %}
+              —
+            {% endif %}
+          </div>
         </div>
       </div>
 
       {% if brief.triage_escalated_by_agent %}
-        <span class="chip warn" style="margin-bottom:12px">Escalated above floor</span>
+        <span class="chip warn" style="margin-bottom:12px">{{ "Escalated above condition floor" if is_non_kg else "Escalated above floor" }}</span>
       {% endif %}
       {% if brief.agent_below_floor_clamped %}
-        <span class="chip rail-flag" style="margin-bottom:12px">Clamped to KG floor</span>
+        <span class="chip rail-flag" style="margin-bottom:12px">{{ "Clamped to condition floor" if is_non_kg else "Clamped to KG floor" }}</span>
+      {% endif %}
+
+      {% if latest_reasoning_steps %}
+        <div class="reasoning-panel" style="margin-bottom:12px">
+          <div class="reasoning-heading">Clinical reasoning steps</div>
+          <div class="reasoning-timeline">
+            {% for step in latest_reasoning_steps %}
+              <div class="reasoning-step-card">
+                <div class="reasoning-step-badge">{{ loop.index }}</div>
+                <div class="reasoning-step-body">
+                  <div class="reasoning-step-title">{{ step.title or ("Step " ~ loop.index) }}</div>
+                  <div class="reasoning-step-summary">{{ step.summary }}</div>
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+        </div>
       {% endif %}
 
       {% if factor_groups.affirmed or factor_groups.denied %}
@@ -248,6 +290,7 @@
   {% endif %}
 
   {# —— Checklist —— #}
+  {% if checklist or not is_non_kg %}
   <section class="section">
     <h2>Clinical checklist ({{ checklist|length }})</h2>
     {% if checklist %}
@@ -264,6 +307,7 @@
       <div class="card empty-state">Empty checklist.</div>
     {% endif %}
   </section>
+  {% endif %}
 
   {# —— Orchestrator summary —— #}
   {% if orchestrator %}
@@ -277,7 +321,7 @@
         </div>
         <div class="metric">
           <div class="label">Disposition mode</div>
-          <div class="value" style="font-size:1rem">{{ orchestrator.disposition_mode or "—" }}</div>
+          <div class="value" style="font-size:1rem">{{ (orchestrator.disposition_mode | mode_label) if orchestrator.disposition_mode else ((disposition_mode | mode_label) if disposition_mode else "—") }}</div>
         </div>
         <div class="metric">
           <div class="label">Questions asked</div>
@@ -381,7 +425,7 @@
 {% endblock %}
 
 {% block scripts %}
-  <script id="chart-data" type="application/json">{{ chart_json | safe }}</script>
+  <script id="chart-data" type="application/json">{{ chart_json | replace("<", "\\u003c") | safe }}</script>
   <script src="{{ asset_url('/static/session.js') }}"></script>
   {% if graph_json %}
     <script>

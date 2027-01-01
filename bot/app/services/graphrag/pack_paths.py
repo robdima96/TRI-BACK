@@ -7,11 +7,12 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+_BOT_ROOT = Path(__file__).resolve().parents[3]
 _REPO_ROOT = Path(__file__).resolve().parents[4]
-_BOT_ENV = _REPO_ROOT / "bot" / ".env"
+_BOT_ENV = _BOT_ROOT / ".env"
 
 _KB_MANUAL = (
-    _REPO_ROOT / "bot" / "Knowledge Base" / "Red Flags" / "chunks" / "manual"
+    _BOT_ROOT / "Knowledge Base" / "Red Flags" / "chunks" / "manual"
 )
 _DEFAULT_CSV = _KB_MANUAL / "red_flags_edges_v6_2026.12.25.csv"
 _DEFAULT_INVENTORY = _KB_MANUAL / "red_flags_inventory_v6_2026.12.25.json"
@@ -29,10 +30,14 @@ def resolve_env_path(var_name: str, fallback: Path) -> Path:
         return fallback
     path = Path(raw)
     if not path.is_absolute():
-        path = (_REPO_ROOT / path).resolve()
-    else:
-        path = path.resolve()
-    return path
+        repo_cand = (_REPO_ROOT / path).resolve()
+        if repo_cand.exists():
+            return repo_cand
+        bot_cand = (_BOT_ROOT / path).resolve()
+        if bot_cand.exists():
+            return bot_cand
+        return path.resolve()
+    return path.resolve()
 
 
 DEFAULT_INVENTORY_PATH = resolve_env_path("TRI_BACK_GRAPH_INVENTORY", _DEFAULT_INVENTORY)

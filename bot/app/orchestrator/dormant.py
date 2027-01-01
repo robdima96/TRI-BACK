@@ -49,6 +49,26 @@ _NO_CHANGE_REPLY = re.compile(
     re.I,
 )
 
+# Bounded pure-denial closing confirmations (whole-message anchored so any
+# extra clause, new symptom, or history disclosure is rejected).
+_CLOSING_CONFIRMATION_REPLY = re.compile(
+    r"^\s*(?:(?:no|nope|nah)[,.\s]+)?"
+    r"(?:"
+    r"i\s+(?:don'?t|do\s+not)\s+(?:have|think\s+of)\s+(?:anything\s+else|any\s+(?:other|new|additional|more)\s+symptoms?)"
+    r"(?:\s+to\s+(?:add|mention|share|report))?"
+    r"|i\s+(?:haven'?t|have\s+not)\s+(?:noticed|had|experienced)\s+(?:anything\s+else|any\s+(?:other|new|additional|more)\s+symptoms?)"
+    r"|i\s+(?:can'?t|cannot)\s+think\s+of\s+anything\s+else"
+    r"|not\s+that\s+i\s+can\s+think\s+of"
+    r"|i\s+(?:don'?t|do\s+not)\s+think\s+so"
+    r"|(?:i\s+think\s+)?i(?:'ve|\s+have)\s+(?:mentioned|shared|told\s+you|covered)\s+(?:everything|it\s+all)"
+    r"|that'?s\s+(?:all|it|everything)(?:\s+i\s+(?:have|can\s+think\s+of))?"
+    r"|nothing\s+(?:else|new|more|additional)(?:\s+(?:to\s+(?:add|mention|share|report)|comes\s+to\s+mind|i\s+can\s+think\s+of))?"
+    r")"
+    r"(?:[,.\s]+(?:thanks?|thank\s+you))?"
+    r"\s*[.!]*\s*$",
+    re.I,
+)
+
 _SYMPTOM_KINDS = frozenset(
     {
         "symptom",
@@ -96,6 +116,18 @@ def _compiled_symptom_change_re(cues: tuple[str, ...]) -> re.Pattern[str] | None
 def is_empty_slot_answer(text: str) -> bool:
     """True when ``text`` is a whole-message empty / unsure / bare-no reply."""
     return bool(_EMPTY_ANSWER.match(text or ""))
+
+
+def is_closing_confirmation_reply(message: str) -> bool:
+    """True only for explicit, content-free denials/confirmations to the closing prompt."""
+    text = (message or "").strip()
+    if not text or _CHANGE_AFFIRM.search(text):
+        return False
+    return bool(
+        _EMPTY_ANSWER.match(text)
+        or _NO_CHANGE_REPLY.match(text)
+        or _CLOSING_CONFIRMATION_REPLY.match(text)
+    )
 
 
 def _is_symptom_row(row: dict[str, Any]) -> bool:

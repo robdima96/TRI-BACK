@@ -5,11 +5,18 @@ from __future__ import annotations
 import json
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.services.rephrase import rephrase_session_message
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+from app.services.rephrase import _topic_for_row, rephrase_session_message
 from app.session_store import load_session, save_session, session_file_path
+
+_REQUIRES_GRAPH = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def _seed_question_session(tmp_path, monkeypatch, *, rephrased=False, question_mode=True):
@@ -246,6 +253,7 @@ def test_rephrase_accepts_non_keyword_rewrite_and_missing_intake_metadata(tmp_pa
     )
 
 
+@_REQUIRES_GRAPH
 def test_rephrase_prompt_uses_bubbles_own_row_topic_not_latest_orchestrator_slot(
     tmp_path, monkeypatch
 ):
@@ -482,3 +490,37 @@ def test_rephrase_copied_text_is_not_saved(tmp_path, monkeypatch):
     stored = load_session(sid)
     assert stored["messages"][1]["content"] == "How old are you?"
     assert stored["messages"][1].get("rephrased") is not True
+
+
+def test_rephrase_succeeds_without_graph_csvs(tmp_path, monkeypatch):
+    """KG-free / missing-CSV rephrase never crashes and falls back to raw factor names."""
+    sid = _seed_question_session(tmp_path, monkeypatch)
+
+    def _missing_ontology(_pack):
+        raise FileNotFoundError("no v6 graph CSV pack")
+
+    with patch(
+        "app.services.rephrase.load_ontology_for_pack",
+        side_effect=_missing_ontology,
+    ) as mock_ont, patch(
+        "app.services.rephrase.rephrase_assistant_text",
+        return_value="Could you share your age?",
+    ):
+        out = rephrase_session_message(session_id=sid, message_id="msg_000")
+
+    assert out.ok
+    assert out.response == "Could you share your age?"
+    # HPI-slot-only bubble should never even attempt to load the ontology.
+    assert mock_ont.call_count == 0
+
+    # Factor bubble with missing CSV falls back gracefully to raw factor names (single load attempt).
+    with patch(
+        "app.services.rephrase.load_ontology_for_pack",
+        side_effect=_missing_ontology,
+    ) as mock_ont_factor:
+        topic = _topic_for_row(
+            {"slots_being_asked": [], "asked_factors": ["Fever", "Night pain"]}
+        )
+    assert mock_ont_factor.call_count == 1
+    assert topic == "Fever; Night pain"
+

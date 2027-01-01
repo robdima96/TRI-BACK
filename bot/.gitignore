@@ -4,6 +4,8 @@
 *.egg-info/
 .chroma_pytest/
 data/chroma/
+data/sessions/
+data/sessions_archive/
 data/langgraph_checkpoints.sqlite
 data/langgraph_checkpoints.sqlite-*
 data/sessions/*.egg-info/

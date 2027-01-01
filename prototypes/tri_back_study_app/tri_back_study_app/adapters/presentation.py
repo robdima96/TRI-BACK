@@ -68,7 +68,7 @@ def apply_arm_presentation(
     """Arm 1, 2, or 3 presentation. Mutates and returns ``result``.
 
     Arm 1 shortens a disposition to two sentences and hides reasoning and the
-    graph. Arm 2 populates 1-5 structured plain-English reasoning steps plus a
+    graph. Arm 2 populates up to 15 structured plain-English reasoning steps plus a
     plain-text serialization. Arm 3 adds the traversal graph payload on
     non-question turns. Any other group id hides both extras.
     """
@@ -110,7 +110,7 @@ def apply_arm_presentation(
     elif group_id == 3:
         result.reasoning_steps = []
         result.reasoning_text = None
-        if result.question_mode:
+        if result.question_mode or result.closing_prompt:
             result.graph_json = None
             result.has_graph = False
         else:

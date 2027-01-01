@@ -62,8 +62,8 @@ def _resume_disposition_mode(orch: dict[str, Any]) -> str:
         try:
             return _normalize_disposition_mode(raw)
         except ValueError:
-            return settings.disposition_mode
-    return settings.disposition_mode
+            return _normalize_disposition_mode(settings.disposition_mode)
+    return _normalize_disposition_mode(settings.disposition_mode)
 
 
 def resume_values_from_session(stored: dict[str, Any]) -> dict[str, Any]:
@@ -203,10 +203,27 @@ def checkpoint_missing_checklist(values: dict[str, Any] | None) -> bool:
     return not bool(values.get("clinical_checklist"))
 
 
+def checkpoint_is_hydrated(values: dict[str, Any] | None) -> bool:
+    """True when the LangGraph thread already holds live turn state.
+
+    Non-KG modes (``amie_llm`` and ``free_llm``) intentionally leave
+    ``clinical_checklist`` empty, so ``messages`` + ``session_phase`` must also
+    count as a hydrated checkpoint; otherwise ``maybe_resume_from_session``
+    would re-inject fresh-UUID messages via ``add_messages`` on every turn.
+    """
+    if not values or not values.get("session_phase"):
+        return False
+    return bool(values.get("messages")) or bool(values.get("clinical_checklist"))
+
+
 def maybe_resume_from_session(graph: Any, config: dict[str, Any], session_id: str) -> None:
-    """If the checkpointer has no checklist, restore durable session JSON into the thread."""
+    """If the checkpointer is empty, restore durable session JSON into the thread."""
     stored = load_session(session_id)
-    if not stored or not (stored.get("clinical_checklist") or stored.get("session_phase")):
+    if not stored or not (
+        stored.get("clinical_checklist")
+        or stored.get("session_phase")
+        or stored.get("messages")
+    ):
         return
     try:
         snapshot = graph.get_state(config)
@@ -214,10 +231,18 @@ def maybe_resume_from_session(graph: Any, config: dict[str, Any], session_id: st
     except Exception as exc:  # noqa: BLE001 — missing thread is the resume case
         _log.info("checkpoint get_state failed for %s (%s); resuming from session JSON", session_id, exc)
         values = {}
-    if not checkpoint_missing_checklist(values) and values.get("session_phase"):
+    if checkpoint_is_hydrated(values):
         return
     patch = resume_values_from_session(stored)
-    if not patch.get("clinical_checklist") and not patch.get("session_phase"):
+    if (
+        not patch.get("clinical_checklist")
+        and not patch.get("session_phase")
+        and not patch.get("messages")
+    ):
         return
+    # Defense in depth: ``add_messages`` appends messages with fresh UUIDs, so
+    # never re-inject ``messages`` onto a checkpoint that already holds them.
+    if isinstance(values, dict) and values.get("messages"):
+        patch.pop("messages", None)
     graph.update_state(config, patch)
     _log.info("restored session %s from durable JSON into LangGraph checkpoint", session_id)

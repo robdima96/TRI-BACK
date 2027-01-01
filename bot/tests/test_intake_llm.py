@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 from app.services.intake_llm import (
+    _parse_rephrase_text,
     _rephrase_prompt,
     rephrase_assistant_text,
 )
@@ -33,3 +34,14 @@ def test_rephrase_prompt_includes_wording_rules_with_and_without_topic():
     without_topic = _rephrase_prompt("How old are you?")
     assert "Required topic:" not in without_topic
     assert "ask the same thing as the original" in without_topic
+
+
+def test_parse_rephrase_text_handles_markdown_fenced_json():
+    fenced = '```json\n{"text": "Could you share your age?"}\n```'
+    assert _parse_rephrase_text(fenced) == "Could you share your age?"
+
+    with_preamble = 'Here is the rewrite:\n```json\n{"text": "When did the pain begin?"}\n```'
+    assert _parse_rephrase_text(with_preamble) == "When did the pain begin?"
+
+    assert _parse_rephrase_text("Plain text fallback") == "Plain text fallback"
+

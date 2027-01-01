@@ -1,4 +1,4 @@
-"""Advisory Bayesian inference seam (Dec 17 design). Fail-closed until a model loader is integrated."""
+"""Advisory Bayesian inference seam. Fail-closed until a model loader is integrated."""
 
 from __future__ import annotations
 

@@ -26,6 +26,12 @@ from app.orchestrator.session_resume import resume_values_from_session
 from app.services.amie_kg.kg_board import build_kg_board
 from app.services.amie_kg.llm_adapter import call_llm_model
 from app.services.amie_kg.prompts import build_decide_messages
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 from app.services.amie_kg.reasoner import (
     InvalidDecisionError,
     decide_next_action,
@@ -56,8 +62,11 @@ def test_config_normalizers_and_settings_defaults():
     assert _normalize_kg_board_sort(" heuristic ") == "heuristic"
     assert _normalize_kg_board_sort("random") == "heuristic"
 
-    assert _normalize_disposition_mode("llm") == "llm"
+    assert _normalize_disposition_mode("amie_kg") == "amie_kg"
+    assert _normalize_disposition_mode("llm") == "amie_kg"
     assert _normalize_disposition_mode("bayesian") == "bayesian"
+    assert _normalize_disposition_mode("amie_llm") == "amie_llm"
+    assert _normalize_disposition_mode("AMIE_LLM") == "amie_llm"
     assert _normalize_disposition_mode("free_llm") == "free_llm"
     assert _normalize_disposition_mode("FREE_LLM") == "free_llm"
 

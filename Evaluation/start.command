@@ -9,7 +9,7 @@ hold() {
 
 fail() {
   echo
-  echo "Setup failed. Take a screenshot of this window and send it to Rob."
+  echo "Setup failed. Take a screenshot of this window and send it to the project maintainer."
   hold
   exit 1
 }
@@ -28,7 +28,7 @@ best_python() {
   found+=(/Library/Frameworks/Python.framework/Versions/3.*/bin/python3)
   shopt -u nullglob
   found+=(/usr/local/bin/python3 /opt/homebrew/bin/python3)
-  for name in python3.14 python3.13 python3.12 python3.11; do
+  for name in python3.14 python3.13 python3.12 python3.11 python3; do
     path="$(command -v "$name" 2>/dev/null || true)"
     if [[ -n "$path" ]]; then
       found+=("$path")
@@ -66,7 +66,7 @@ if ! PY="$(best_python)"; then
   echo "   says the certificates were installed. Close that window."
   echo "6. If a window offers to install Xcode or Command Line Tools, click Cancel."
   echo "   This app does not use that."
-  echo "7. Double-click Start TRI-BACK Session Lab.command again."
+  echo "7. Double-click start.command again."
   echo
   open "https://www.python.org/downloads/macos/" || true
   hold
@@ -83,7 +83,7 @@ if [[ ! -f .env ]]; then
   echo "TextEdit will open it."
   echo "Before you type: TextEdit menu, Settings, New Document, and turn OFF"
   echo "Smart quotes and Smart dashes. Then close Settings."
-  echo "Type the values Rob gives you after each = sign. No spaces, no quote marks."
+  echo "Type the values provided by the project maintainer after each = sign. No spaces, no quote marks."
   echo "Save (Command-S), quit TextEdit, then run the starter again."
   echo
   open -e .env || true

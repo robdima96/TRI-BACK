@@ -13,7 +13,7 @@ init_schema()
 app = rx.App(
     stylesheets=["/theme.css", "/tri_back_cytoscape.css"],
     head_components=[
-        rx.script(src="https://unpkg.com/cytoscape@3.30.4/dist/cytoscape.min.js"),
+        rx.script(src="/cytoscape-3.30.4.min.js"),
         rx.script(src="/tri_back_cytoscape.js"),
         rx.script(src="/graph_inline.js"),
     ],

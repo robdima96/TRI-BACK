@@ -1,11 +1,18 @@
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import settings
 from app.main import app
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.session_store import session_file_path
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def _session_file(session_id: str) -> Path:
@@ -43,9 +50,10 @@ def test_session_json_accumulates_transcript(monkeypatch):
                 "triage_level": "",
                 "cited_factors": [],
                 "rationale": "Open slot.",
+                "draft_response": "How old are you?",
             }
         ),
-        json.dumps({"patient_response": "How old are you?", "named_factors": [], "named_conditions": []}),
+        json.dumps({"critique": "Clear age question.", "patient_response": "How old are you?"}),
         json.dumps(
             {
                 "thought": "Ask duration.",
@@ -56,10 +64,11 @@ def test_session_json_accumulates_transcript(monkeypatch):
                 "triage_level": "",
                 "cited_factors": [],
                 "rationale": "Open slot.",
+                "draft_response": "How long has this been going on?",
             }
         ),
         json.dumps(
-            {"patient_response": "How long has this been going on?", "named_factors": [], "named_conditions": []}
+            {"critique": "Clear duration question.", "patient_response": "How long has this been going on?"}
         ),
     ]
     monkeypatch.setattr(

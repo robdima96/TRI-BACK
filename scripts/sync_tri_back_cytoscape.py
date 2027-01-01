@@ -43,6 +43,10 @@ def _is_optional_web_target(dest: Path) -> bool:
     return ".web" in dest.parts
 
 
+def _is_optional_graphs_target(dest: Path) -> bool:
+    return "Graphs" in dest.parts
+
+
 def _normalized_lf(path: Path) -> bytes:
     return path.read_bytes().replace(b"\r\n", b"\n")
 
@@ -67,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         "--only",
         action="append",
         default=[],
-        help="Optional substring filter on target relative paths (repeatable, e.g. --only Graphs).",
+        help="Optional substring filter on target relative paths (repeatable, e.g. --only assets).",
     )
     args = parser.parse_args(argv)
 
@@ -84,17 +88,21 @@ def main(argv: list[str] | None = None) -> int:
             if args.check:
                 if _is_optional_web_target(dest) and not dest.parent.exists():
                     continue
+                if _is_optional_graphs_target(dest) and not (ROOT / "Graphs" / "app").is_dir():
+                    continue
                 if not dest.is_file():
                     print(f"MISSING: {rel}", file=sys.stderr)
                     drift = True
                     continue
-                if dest.read_bytes() != src_bytes:
+                if _normalized_lf(dest) != src_bytes:
                     print(f"OUT OF SYNC: {rel}", file=sys.stderr)
                     drift = True
                 else:
                     print(f"OK: {rel}")
             else:
                 if _is_optional_web_target(dest) and not dest.parent.parent.exists():
+                    continue
+                if _is_optional_graphs_target(dest) and not (ROOT / "Graphs" / "app").is_dir():
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(src_bytes)

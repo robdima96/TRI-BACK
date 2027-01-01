@@ -14,6 +14,42 @@ def test_init_schema_creates_empty_users(tmp_path, monkeypatch):
     assert users_db.list_users() == []
 
 
+def test_db_connection_memoizes_and_reinitializes_if_removed(tmp_path, monkeypatch):
+    import sqlite3
+    from tri_back_study_app.db import connection as db_conn
+
+    db_path = tmp_path / "memo.db"
+    monkeypatch.setattr("tri_back_study_app.config.STUDY_DB_PATH", db_path)
+
+    schema_calls = {"n": 0}
+    orig_schema_sql = db_conn._schema_sql
+
+    def counted_schema(schema_path=None):
+        schema_calls["n"] += 1
+        return orig_schema_sql(schema_path)
+
+    connect_timeouts: list[float] = []
+    orig_connect = sqlite3.connect
+
+    def spy_connect(*args, **kwargs):
+        connect_timeouts.append(kwargs.get("timeout"))
+        return orig_connect(*args, **kwargs)
+
+    monkeypatch.setattr(db_conn, "_schema_sql", counted_schema)
+    monkeypatch.setattr(db_conn.sqlite3, "connect", spy_connect)
+
+    assert users_db.list_users() == []
+    assert schema_calls["n"] == 1
+    assert users_db.list_users() == []
+    assert schema_calls["n"] == 1
+    assert connect_timeouts == [15.0, 15.0]
+
+    # Removing the file at the same path must trigger schema re-initialization.
+    db_path.unlink()
+    assert users_db.list_users() == []
+    assert schema_calls["n"] == 2
+
+
 def test_run_local_does_not_seed():
     from pathlib import Path
     import importlib.util

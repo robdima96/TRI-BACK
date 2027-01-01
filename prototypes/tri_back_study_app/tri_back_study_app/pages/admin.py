@@ -41,9 +41,17 @@ class AdminState(rx.State):
 
     @rx.event
     async def load_data(self):
+        auth = await self.get_state(AuthState)
+        if not auth._ensure_authenticated() or auth.role != "admin":
+            self.users_json = "[]"
+            self.logins_json = "[]"
+            self.sessions_json = "[]"
+            self.group_summary = ""
+            self.selected_session_json = ""
+            return rx.redirect("/")
         users = users_db.list_users()
         logins = login_db.list_login_events()
-        own_id = await self._own_session_id()
+        own_id = (auth.session_id or "").strip()
         sessions = sessions_for_current_admin(own_id)
         counts = users_db.group_counts()
         self.users_json = json.dumps(users, indent=2)

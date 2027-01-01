@@ -39,7 +39,7 @@ class AgentStep(BaseModel):
 class AgentTrace(BaseModel):
     """Full auditable record of an AMIE-KG reasoning turn."""
 
-    mode: Literal["amie_kg", "route", "agentic", "free_llm"] = "amie_kg"
+    mode: Literal["amie_kg", "route", "agentic", "amie_llm", "free_llm"] = "amie_kg"
     status: Literal[
         "ok",
         "fallback",
@@ -53,7 +53,7 @@ class AgentTrace(BaseModel):
         "limit_reached",
     ] = "ok"
     stop_reason: str = ""
-    disposition_mode: str = "llm"
+    disposition_mode: str = "amie_kg"
     max_steps: int = 0
     steps_taken: int = 0
     steps: list[AgentStep] = Field(default_factory=list)
@@ -80,3 +80,5 @@ class AgentTrace(BaseModel):
     triage_escalated_by_agent: bool = False
     agent_below_floor_clamped: bool = False
     agent_triage_reason: str = ""
+    # Out-of-ontology condition/factor names proposed across attempts.
+    out_of_ontology_events: list[dict[str, Any]] = Field(default_factory=list)

@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+_QC_DIR_ENV = (os.environ.get("TRI_BACK_QUERY_CLASSIFIER_DIR") or "").strip()
+_QC_DIR = (
+    _QC_DIR_ENV
+    if _QC_DIR_ENV and not _QC_DIR_ENV.startswith("__pytest_")
+    else r"E:\TRI-BACK\miniBERT_query_classifier"
+)
+_SAT_DIR_ENV = (os.environ.get("TRI_BACK_SAT_SPLITTER_DIR") or "").strip()
+_SAT_DIR = (
+    _SAT_DIR_ENV
+    if _SAT_DIR_ENV and not _SAT_DIR_ENV.startswith("__pytest_")
+    else r"E:\TRI-BACK\sat-3l-sm"
+)
 
 from app.services.utterance_spans import (
     classify_span_kind,
@@ -76,16 +90,14 @@ def test_denial_statement_is_not_peeled_to_bare_no():
 
 
 @pytest.mark.skipif(
-    not (Path(r"E:\TRI-BACK\miniBERT_query_classifier") / "config.json").is_file(),
+    not (Path(_QC_DIR) / "config.json").is_file(),
     reason="local miniBERT weights missing",
 )
 def test_local_minibert_labels(monkeypatch):
     from app.config import settings
 
     reset_utterance_models()
-    monkeypatch.setattr(
-        settings, "query_classifier_dir", r"E:\TRI-BACK\miniBERT_query_classifier"
-    )
+    monkeypatch.setattr(settings, "query_classifier_dir", _QC_DIR)
     monkeypatch.setattr(settings, "local_encoders_load", True)
     assert query_classifier_configured()
     assert classify_span_kind("should I press on it?") == "question"
@@ -94,14 +106,14 @@ def test_local_minibert_labels(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not (Path(r"E:\TRI-BACK\sat-3l-sm") / "config.json").is_file(),
+    not (Path(_SAT_DIR) / "config.json").is_file(),
     reason="local SaT weights missing",
 )
 def test_local_sat_splits_unpunctuated_mixed(monkeypatch):
     from app.config import settings
 
     reset_utterance_models()
-    monkeypatch.setattr(settings, "sat_splitter_dir", r"E:\TRI-BACK\sat-3l-sm")
+    monkeypatch.setattr(settings, "sat_splitter_dir", _SAT_DIR)
     monkeypatch.setattr(settings, "local_encoders_load", True)
     assert sat_splitter_configured()
     from app.services.utterance_spans import _get_sat

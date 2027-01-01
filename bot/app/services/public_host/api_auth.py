@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+import threading
 import time
 from collections import defaultdict, deque
 
@@ -27,6 +28,7 @@ def require_bot_api_key(
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
+_RATE_LIMIT_LOCK = threading.Lock()
 _session_hits: dict[str, deque[float]] = defaultdict(deque)
 _ip_hits: dict[str, deque[float]] = defaultdict(deque)
 
@@ -49,7 +51,7 @@ def _prune_hit_map(
 
 
 def enforce_chat_rate_limit(request: Request, session_id: str) -> None:
-    """Per-session and per-IP sliding windows for ``POST /api/v1/chat``."""
+    """Per-session and per-IP sliding windows for ``POST /api/v1/chat`` and ``POST /api/v1/rephrase``."""
     limit = int(settings.chat_rate_limit)
     window_sec = float(settings.chat_rate_window_sec)
     if limit <= 0 or window_sec <= 0:
@@ -59,15 +61,18 @@ def enforce_chat_rate_limit(request: Request, session_id: str) -> None:
     sid = (session_id or "").strip() or "_empty"
     client = request.client.host if request.client else "unknown"
 
-    _prune_hit_map(_session_hits, now, window_sec)
-    sess_q = _session_hits.get(sid)
-    if sess_q is not None and len(sess_q) >= limit:
-        raise HTTPException(status_code=429, detail="Rate limit exceeded for session")
-    _session_hits[sid].append(now)
+    with _RATE_LIMIT_LOCK:
+        _prune_hit_map(_session_hits, now, window_sec)
+        _prune_hit_map(_ip_hits, now, window_sec)
 
-    _prune_hit_map(_ip_hits, now, window_sec)
-    ip_q = _ip_hits.get(client)
-    # Slightly looser IP bucket (3x session) so multi-tab admin is not blocked.
-    if ip_q is not None and len(ip_q) >= limit * 3:
-        raise HTTPException(status_code=429, detail="Rate limit exceeded for client")
-    _ip_hits[client].append(now)
+        sess_q = _session_hits.get(sid)
+        if sess_q is not None and len(sess_q) >= limit:
+            raise HTTPException(status_code=429, detail="Rate limit exceeded for session")
+
+        ip_q = _ip_hits.get(client)
+        # Slightly looser IP bucket (3x session) so multi-tab admin is not blocked.
+        if ip_q is not None and len(ip_q) >= limit * 3:
+            raise HTTPException(status_code=429, detail="Rate limit exceeded for client")
+
+        _session_hits[sid].append(now)
+        _ip_hits[client].append(now)

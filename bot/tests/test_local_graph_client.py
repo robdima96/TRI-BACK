@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.services.graphrag.csv_rows import load_chunks, parse_evidence_citation
 from app.services.graphrag.elements import merge_elements
 from app.services.graphrag.local_graph import (
@@ -11,6 +13,11 @@ from app.services.graphrag.local_graph import (
 )
 from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.services.graphrag.schemas import GraphNode
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def test_paths_for_factors_fracture():

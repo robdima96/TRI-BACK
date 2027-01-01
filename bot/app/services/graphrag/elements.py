@@ -1,4 +1,4 @@
-"""Serialize Neo4j nodes/relationships for Graphs/app Cytoscape JSON."""
+"""Serialize graph nodes and relationships into Cytoscape-ready JSON models."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9]")
 
 
 def safe_element_id(element_id: str) -> str:
-    """Mirror ``Graphs/app/lib/graphApi.js`` safeElementId."""
+    """Return a Cytoscape-safe element id matching the shared presentation schema."""
     return f"n_{_SAFE_ID_RE.sub('_', str(element_id))}"
 
 

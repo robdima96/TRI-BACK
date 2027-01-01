@@ -5,7 +5,7 @@ verbatim per-turn Step 2 ``decide_thought`` outputs), hydrates verbatim
 ``decide_thought`` steps from ``intake_history`` + final ``decide_thought`` /
 ``agent_triage_reason`` for saved sessions, and falls back deterministically to
 minimal trace summaries only when no LLM reasoning outputs exist. Never emits
-``Next step & reminder``, raw checklist dumps, chunk IDs, or Cypher edge strings.
+``Next step & reminder``, raw checklist dumps, chunk IDs, or raw graph edge strings.
 """
 
 from __future__ import annotations
@@ -558,7 +558,7 @@ def build_reasoning_steps(
     traversals = traversals[:_MAX_CONDITIONS]
     inference = (getattr(trace, "inference", "") or "").strip().lower()
 
-    if traversals and inference in {"agentic", "llm"}:
+    if traversals and inference in {"agentic", "llm", "amie_kg"}:
         names = _join_and([t.condition for t in traversals])
         steps.append(
             {

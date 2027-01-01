@@ -318,7 +318,20 @@
       formatTooltip: (v) => `${v.toFixed(2)} seconds`,
       emptyMessage: "No per-turn timing available in this log.",
     });
-    renderStackedTokens(tokHost, labels, payload.prompt_tokens || [], payload.output_tokens || []);
+    if (payload.has_turn_tokens) {
+      renderStackedTokens(tokHost, labels, payload.prompt_tokens || [], payload.output_tokens || []);
+    } else if (payload.has_turn_calls) {
+      renderBarChart(tokHost, labels, payload.llm_calls || [], {
+        title: "Per-turn LLM calls",
+        color: bot,
+        formatTick: (v) => String(Math.round(v)),
+        formatValue: (v) => String(Math.round(v)),
+        formatTooltip: (v) => `${Math.round(v)} LLM call${Math.round(v) === 1 ? "" : "s"}`,
+        emptyMessage: "No per-turn LLM calls logged.",
+      });
+    } else {
+      renderStackedTokens(tokHost, labels, payload.prompt_tokens || [], payload.output_tokens || []);
+    }
     renderFactorActivity(
       actHost,
       labels,
@@ -361,6 +374,18 @@
               });
             } else {
               value = full[key];
+              if (key === "agent_trace" && !value) {
+                if (full.orchestrator && full.orchestrator.agent_trace) {
+                  value = full.orchestrator.agent_trace;
+                } else if (Array.isArray(full.orchestrator_history)) {
+                  for (let i = full.orchestrator_history.length - 1; i >= 0; i -= 1) {
+                    if (full.orchestrator_history[i] && full.orchestrator_history[i].agent_trace) {
+                      value = full.orchestrator_history[i].agent_trace;
+                      break;
+                    }
+                  }
+                }
+              }
             }
             pre.textContent = JSON.stringify(value ?? null, null, 2);
             pre.setAttribute("data-loaded", "1");
@@ -410,6 +435,266 @@
     );
   }
 
+  const MODE_LABELS = {
+    amie_kg: "AMIE-KG",
+    llm: "AMIE-KG",
+    amie_llm: "AMIE LLM",
+    free_llm: "Free LLM",
+    bayesian: "Bayesian",
+  };
+
+  function normMode(raw) {
+    const v = String(raw || "").trim().toLowerCase();
+    if (!v) return "";
+    if (v === "llm") return "amie_kg";
+    return v;
+  }
+
+  function formatMode(raw) {
+    const k = normMode(raw);
+    return MODE_LABELS[k] || (raw ? String(raw) : "—");
+  }
+
+  function isNonKgMode(raw) {
+    const k = normMode(raw);
+    return k === "amie_llm" || k === "free_llm";
+  }
+
+  function turnMode(turn) {
+    if (!turn) return "";
+    return normMode(
+      (turn.reasoning && turn.reasoning.mode) ||
+      (turn.orchestrator && turn.orchestrator.disposition_mode) ||
+      ""
+    );
+  }
+
+  function stringBulletList(items) {
+    if (!Array.isArray(items) || !items.length) return "";
+    return "<ul>" + items.map((item) => `<li>${esc(item)}</li>`).join("") + "</ul>";
+  }
+
+  function wordingCheckHtml(wc) {
+    if (!wc || typeof wc !== "object") return "";
+    const status = wc.status || (wc.passed === true ? "ok" : wc.passed === false ? "failed" : "");
+    const repairs = Number(wc.repair_attempts || 0);
+    const initFail = Array.isArray(wc.initial_failures) ? wc.initial_failures : [];
+    const finalFail = Array.isArray(wc.final_failures) ? wc.final_failures : [];
+    const cls = wc.passed === false || finalFail.length ? "coverage-box incomplete" : "coverage-box step-box";
+    return `
+      <div class="${cls}">
+        <div><strong>Wording check:</strong> ${esc(status || "—")} · Passed: ${yesNo(wc.passed !== false)}${repairs ? ` · Repairs: ${esc(repairs)}` : ""}</div>
+        ${initFail.length ? `<div><strong>Initial failures:</strong> ${esc(initFail.join("; "))}</div>` : ""}
+        ${finalFail.length ? `<div><strong>Final failures:</strong> ${esc(finalFail.join("; "))}</div>` : ""}
+      </div>
+    `;
+  }
+
+  function pendingDispositionHtml(pd, mode) {
+    if (!pd || typeof pd !== "object") return "";
+    const floorLabel = isNonKgMode(mode) ? "Condition floor" : "KG floor";
+    const chips = [];
+    if (pd.triage_escalated_by_agent) {
+      chips.push(`<span class="chip warn">Escalated above ${floorLabel}</span>`);
+    }
+    if (pd.agent_below_floor_clamped) {
+      chips.push(`<span class="chip rail-flag">Clamped up to ${floorLabel}</span>`);
+    }
+    return `
+      <div class="coverage-box step-box">
+        <div><strong>Provisional disposition (closing prompt):</strong> ${chips.join(" ")}</div>
+        ${pd.concluded_condition ? `<div><strong>Provisional condition:</strong> ${esc(pd.concluded_condition)}</div>` : ""}
+        ${pd.graph_minimum_triage_level ? `<div><strong>${floorLabel}:</strong> ${esc(cleanLabel(pd.graph_minimum_triage_level))}</div>` : ""}
+        ${pd.agent_triage_level ? `<div><strong>Reasoner choice:</strong> ${esc(cleanLabel(pd.agent_triage_level))}</div>` : ""}
+        ${pd.triage_level ? `<div><strong>Provisional triage:</strong> ${esc(cleanLabel(pd.triage_level))}</div>` : ""}
+        ${pd.rationale ? `<div><strong>Rationale:</strong> ${esc(pd.rationale)}</div>` : ""}
+      </div>
+    `;
+  }
+
+  function traceMetaHtml(r) {
+    if (!r || typeof r !== "object") return "";
+    const parts = [];
+    if (r.steps_taken !== undefined && r.steps_taken !== null) {
+      parts.push(`<div><strong>LLM calls (steps taken):</strong> ${esc(r.steps_taken)}</div>`);
+    }
+    if (Array.isArray(r.notes) && r.notes.length) {
+      parts.push(`<div><strong>Trace notes:</strong> ${r.notes.map((n) => `<code>${esc(n)}</code>`).join(" ")}</div>`);
+    }
+    if (Array.isArray(r.out_of_ontology_events) && r.out_of_ontology_events.length) {
+      const evRows = r.out_of_ontology_events
+        .map((ev) => `${esc(ev.stage || "stage")}: ${esc(ev.name || "")}`)
+        .join("; ");
+      parts.push(`<div><strong>Out-of-ontology events:</strong> ${evRows}</div>`);
+    }
+    if (!parts.length) return "";
+    return `<div class="coverage-box step-box">${parts.join("")}</div>`;
+  }
+
+  function amieLlmAnalysisHtml(turn) {
+    const r = (turn && turn.reasoning) || {};
+    const blocks = [];
+
+    const hasStep1 = Boolean(
+      r.clinical_summary ||
+      (Array.isArray(r.differential_diagnosis) && r.differential_diagnosis.length) ||
+      (Array.isArray(r.missing_information) && r.missing_information.length)
+    );
+    if (hasStep1) {
+      blocks.push(`
+        <div class="coverage-box">
+          <div><strong>Step 1 — Clinical analysis</strong></div>
+          ${r.clinical_summary ? `<div style="margin-top:4px">${esc(r.clinical_summary)}</div>` : ""}
+          ${Array.isArray(r.differential_diagnosis) && r.differential_diagnosis.length ? `<div style="margin-top:6px"><strong>Differential diagnosis:</strong>${stringBulletList(r.differential_diagnosis)}</div>` : ""}
+          ${Array.isArray(r.missing_information) && r.missing_information.length ? `<div style="margin-top:6px"><strong>Missing information:</strong>${stringBulletList(r.missing_information)}</div>` : ""}
+        </div>
+      `);
+    }
+
+    const decideText = String(
+      r.decide_thought ||
+      (turn && turn.decide_thought) ||
+      (r.pending_disposition && r.pending_disposition.thought) ||
+      ""
+    ).trim();
+    const hasStep2 = Boolean(decideText || r.action || r.concluded_condition || r.triage_level);
+    if (hasStep2) {
+      const metaBits = [
+        r.action ? `Action: ${cleanLabel(r.action)}` : "",
+        r.concluded_condition ? `Condition: ${r.concluded_condition}` : "",
+        r.agent_triage_level ? `Reasoner choice: ${cleanLabel(r.agent_triage_level)}` : "",
+        r.triage_level ? `Triage: ${cleanLabel(r.triage_level)}` : "",
+      ].filter(Boolean);
+      blocks.push(`
+        <div class="coverage-box decision-thought">
+          <div><strong>Step 2 — Clinical decision</strong></div>
+          ${decideText ? `<div style="margin-top:4px">${esc(decideText)}</div>` : ""}
+          ${metaBits.length ? `<div class="sub" style="margin-top:4px">${esc(metaBits.join(" · "))}</div>` : ""}
+        </div>
+      `);
+    }
+
+    const critiqueText = String(
+      r.critique_thought ||
+      (turn && turn.critique_thought) ||
+      ""
+    ).trim();
+    if (critiqueText) {
+      blocks.push(`
+        <div class="coverage-box step-box step-critique">
+          <div><strong>Step 3 — Self-critique</strong></div>
+          <div style="margin-top:4px">${esc(critiqueText)}</div>
+        </div>
+      `);
+    }
+
+    if (!blocks.length && Array.isArray(r.reasoning_steps) && r.reasoning_steps.length) {
+      r.reasoning_steps.forEach((step, idx) => {
+        blocks.push(`
+          <div class="coverage-box step-box">
+            <div><strong>${esc(step.title || `Step ${idx + 1}`)}</strong></div>
+            <div style="margin-top:4px">${esc(step.summary || "")}</div>
+          </div>
+        `);
+      });
+    }
+
+    if (Array.isArray(r.error_steps) && r.error_steps.length) {
+      r.error_steps.forEach((es) => {
+        blocks.push(`
+          <div class="coverage-box incomplete" style="margin-top:6px">
+            <strong>Step ${esc(es.step ?? "?")} error:</strong> ${esc(es.thought || "Unknown error")}
+          </div>
+        `);
+      });
+    }
+
+    if (r.pending_disposition) {
+      blocks.push(pendingDispositionHtml(r.pending_disposition, "amie_llm"));
+    }
+    if (r.wording_check) {
+      blocks.push(wordingCheckHtml(r.wording_check));
+    }
+    const metaBox = traceMetaHtml(r);
+    if (metaBox) blocks.push(metaBox);
+
+    return blocks.length
+      ? blocks.join("")
+      : '<p class="empty">No AMIE LLM reasoning logged for this turn.</p>';
+  }
+
+  function freeLlmAnalysisHtml(turn) {
+    const r = (turn && turn.reasoning) || {};
+    const blocks = [];
+    const decideText = String(
+      r.decide_thought ||
+      (turn && turn.decide_thought) ||
+      (r.pending_disposition && r.pending_disposition.thought) ||
+      ""
+    ).trim();
+
+    if (decideText) {
+      blocks.push(`
+        <div class="coverage-box decision-thought">
+          <div><strong>Clinical reasoning (CoT)</strong></div>
+          <div style="margin-top:4px">${esc(decideText)}</div>
+        </div>
+      `);
+    } else {
+      blocks.push(
+        '<div class="coverage-box mode-note"><strong>No CoT thought logged for this turn.</strong> (Legacy pre-CoT Free LLM session or error turn.)</div>'
+      );
+    }
+
+    const summaryRows = [];
+    if (r.action) summaryRows.push(`<div><strong>Decision action:</strong> ${esc(cleanLabel(r.action))}</div>`);
+    if (r.concluded_condition) summaryRows.push(`<div><strong>Concluded condition:</strong> ${esc(r.concluded_condition)}</div>`);
+    if (r.graph_minimum_triage_level) summaryRows.push(`<div><strong>Condition floor:</strong> ${esc(cleanLabel(r.graph_minimum_triage_level))}</div>`);
+    if (r.agent_triage_level) summaryRows.push(`<div><strong>Reasoner choice:</strong> ${esc(cleanLabel(r.agent_triage_level))}</div>`);
+    if (r.triage_level) summaryRows.push(`<div><strong>Triage level:</strong> ${esc(cleanLabel(r.triage_level))}</div>`);
+    if (r.trace_status && r.trace_status !== "ok") {
+      summaryRows.push(`<div><strong>Trace status:</strong> ${esc(r.trace_status)}</div>`);
+    }
+    if (summaryRows.length) {
+      blocks.push(`<div class="coverage-box">${summaryRows.join("")}</div>`);
+    }
+
+    if (Array.isArray(r.steps) && r.steps.length) {
+      const items = r.steps
+        .map((st) => {
+          const bits = [
+            st.action ? `action=${st.action}` : "",
+            st.concluded_condition ? `condition=${st.concluded_condition}` : "",
+            st.triage_level ? `triage=${cleanLabel(st.triage_level)}` : "",
+            st.status ? `status=${st.status}` : "",
+          ].filter(Boolean);
+          const stStatus = String(st.status || "").toLowerCase();
+          const isErrorStep = stStatus === "error" || stStatus === "invalid";
+          const stThought = String(st.thought || "").trim();
+          let note = "";
+          if (stThought && isErrorStep) {
+            note = `<br/><span style="color:#9a4d0a;font-size:0.8rem">${esc(stThought)}</span>`;
+          } else if (stThought && stThought !== decideText) {
+            note = `<br/><span style="color:#5c574f;font-size:0.8rem">${esc(stThought)}</span>`;
+          }
+          return `<li><strong>Step ${esc(st.step ?? "?")}:</strong> ${esc(bits.join(" · ") || "—")}${note}</li>`;
+        })
+        .join("");
+      blocks.push(`<div class="coverage-box step-box"><div><strong>Structured step trace</strong></div><ul>${items}</ul></div>`);
+    }
+
+    if (r.pending_disposition) {
+      blocks.push(pendingDispositionHtml(r.pending_disposition, "free_llm"));
+    }
+    if (r.wording_check) {
+      blocks.push(wordingCheckHtml(r.wording_check));
+    }
+    const metaBox = traceMetaHtml(r);
+    if (metaBox) blocks.push(metaBox);
+
+    return blocks.join("");
+  }
+
   function decideThoughtHtml(turn) {
     const thought = String(
       (turn && turn.decide_thought) ||
@@ -424,10 +709,35 @@
     return `<div class="coverage-box decision-thought"><strong>${label}</strong> ${esc(thought)}</div>`;
   }
 
+  function critiqueThoughtHtml(turn) {
+    const critique = String(
+      (turn && turn.critique_thought) ||
+      (turn && turn.reasoning && turn.reasoning.critique_thought) ||
+      (turn && turn.orchestrator && turn.orchestrator.critique_thought) ||
+      ""
+    ).trim();
+    if (!critique) return "";
+    return `
+      <div class="coverage-box step-box step-critique">
+        <div><strong>Step 3 — Self-critique</strong></div>
+        <div style="margin-top:4px">${esc(critique)}</div>
+      </div>
+    `;
+  }
+
   function analyzerHtml(extraction, turn) {
+    const mode = turnMode(turn);
+    if (mode === "amie_llm") {
+      return amieLlmAnalysisHtml(turn);
+    }
+    if (mode === "free_llm") {
+      return freeLlmAnalysisHtml(turn);
+    }
     const decisionHtml = decideThoughtHtml(turn);
+    const critiqueHtml = critiqueThoughtHtml(turn);
+    const thoughtBlocks = decisionHtml + critiqueHtml;
     if (!extraction || !Object.keys(extraction).length) {
-      return decisionHtml || '<p class="empty">No turn analysis logged.</p>';
+      return thoughtBlocks || '<p class="empty">No turn analysis logged.</p>';
     }
     const isAmie =
       extraction.source === "amie_kg_analyzer" ||
@@ -445,7 +755,7 @@
             rows
               .map((row) => {
                 const name = esc(row.factor || "(unknown)");
-                const state = esc(row.state || row.proposed_state || "");
+                const state = row.state || row.proposed_state || "";
                 const metaParts = [
                   state,
                   row.source || "",
@@ -474,6 +784,7 @@
       return `
         ${extraction.thought ? `<div class="coverage-box"><strong>Analyzer reasoning:</strong> ${esc(extraction.thought)}</div>` : ""}
         ${decisionHtml}
+        ${critiqueHtml}
         ${usageHtml}
         <div style="margin-top:6px"><strong>Chart updates</strong> (${chartUpdates.length})</div>
         ${chartHtml}
@@ -483,18 +794,20 @@
       `;
     }
 
-    return decisionHtml || '<p class="empty">No turn analysis logged.</p>';
+    return thoughtBlocks || '<p class="empty">No turn analysis logged.</p>';
   }
 
-  function orchestratorHtml(orch) {
+  function orchestratorHtml(orch, mode) {
     if (!orch) {
       return '<p class="empty">No orchestrator snapshot for this turn.</p>';
     }
+    const resolvedMode = normMode(mode || orch.disposition_mode);
     const askedFactors = Array.isArray(orch.asked_factors) ? orch.asked_factors : [];
     const askedSlots = Array.isArray(orch.slots_being_asked) ? orch.slots_being_asked : [];
     const cls = orch.escalated ? "coverage-box incomplete" : "coverage-box";
     return `
       <div class="${cls}">
+        ${resolvedMode ? `<div><strong>Disposition mode:</strong> ${esc(formatMode(resolvedMode))}</div>` : ""}
         ${orch.consultation_phase ? `<div><strong>Consultation phase:</strong> ${esc(cleanLabel(orch.consultation_phase))}</div>` : ""}
         <div><strong>Question mode:</strong> ${orch.question_mode ? "Active (asking follow-up)" : "Closed"}</div>
         ${orch.question_reason ? `<div><strong>Decision / stop reason:</strong> ${esc(orch.question_reason)}</div>` : ""}
@@ -528,27 +841,41 @@
     return `<div class="${hasRail ? "intervention-box" : "coverage-box"}"><ul class="intervention-list">${rows}</ul></div>`;
   }
 
-  function dispositionHtml(disposition) {
+  function dispositionHtml(disposition, mode, turn) {
     if (!disposition) return "";
     const brief = disposition.disposition_brief || {};
+    const nonKg = isNonKgMode(mode);
+    const floorLabel = nonKg ? "Condition floor" : "KG floor";
     const chips = [];
     if (brief.triage_escalated_by_agent) {
-      chips.push('<span class="chip warn">Escalated above KG floor</span>');
+      chips.push(`<span class="chip warn">Escalated above ${floorLabel}</span>`);
     }
     if (brief.agent_below_floor_clamped) {
-      chips.push('<span class="chip rail-flag">Clamped up to KG floor</span>');
+      chips.push(`<span class="chip rail-flag">Clamped up to ${floorLabel}</span>`);
     }
     const chipLine = chips.length ? `<div style="margin-bottom:6px">${chips.join(" ")}</div>` : "";
+    const reasoning = (turn && turn.reasoning) || {};
+    const rationale = String(
+      brief.agent_triage_reason ||
+      (turn && turn.decide_thought) ||
+      reasoning.decide_thought ||
+      ""
+    ).trim();
+    const rationaleHtml = rationale
+      ? esc(rationale)
+      : normMode(mode) === "free_llm"
+        ? '<span class="empty">No CoT rationale logged for this turn.</span>'
+        : "—";
     return `
       <h5>Disposition decision</h5>
       <div class="coverage-box">
         ${chipLine}
         <div><strong>Primary condition:</strong> ${esc(brief.primary_condition || "—")}</div>
-        <div><strong>KG floor:</strong> ${esc(cleanLabel(brief.graph_minimum_triage_level))}</div>
+        <div><strong>${floorLabel}:</strong> ${esc(cleanLabel(brief.graph_minimum_triage_level))}</div>
         <div><strong>Reasoner choice:</strong> ${esc(cleanLabel(brief.agent_triage_level))}</div>
         <div><strong>Final disposition:</strong> ${esc(cleanLabel(brief.minimum_triage_level))}</div>
         <div><strong>Stop / convergence reason:</strong> ${esc(disposition.question_reason || "—")}</div>
-        <div><strong>Reasoner rationale:</strong> ${esc(brief.agent_triage_reason || "—")}</div>
+        <div><strong>Reasoner rationale:</strong> ${rationaleHtml}</div>
       </div>
     `;
   }
@@ -558,21 +885,36 @@
   function renderPopup(turn) {
     const extraction = turn.extraction || {};
     const newItems = extraction.new_items || [];
+    const mode = turnMode(turn);
+    const nonKg = isNonKgMode(mode);
+    const modeBadge = mode
+      ? `<span class="tag mode-tag mode-${esc(mode)}">${esc(formatMode(mode))}</span>`
+      : "";
+    const checklistSection =
+      !nonKg || newItems.length
+        ? `<h5>Checklist items added</h5>${itemList(newItems)}`
+        : "";
+    const analysisHeading =
+      mode === "amie_llm"
+        ? "Clinical reasoning (AMIE LLM)"
+        : mode === "free_llm"
+          ? "Clinical reasoning &amp; trace (Free LLM)"
+          : "Turn analysis";
+    const orchHeading = nonKg ? "Orchestrator state" : "Orchestrator &amp; KG state";
     popup.innerHTML = `
       <div class="popup-header">
-        <h4>Turn ${esc(turn.turn_index)} — Audit</h4>
+        <h4>Turn ${esc(turn.turn_index)} — Audit ${modeBadge}</h4>
         <button type="button" class="popup-close" id="turn-popup-close" aria-label="Close turn audit">× Close</button>
       </div>
       <div class="popup-body">
         <h5>Safety rails &amp; interventions</h5>
         ${interventionsHtml(turn.interventions)}
-        ${dispositionHtml(turn.disposition)}
-        <h5>Checklist items added</h5>
-        ${itemList(newItems)}
-        <h5>Turn analysis</h5>
+        ${dispositionHtml(turn.disposition, mode, turn)}
+        ${checklistSection}
+        <h5>${analysisHeading}</h5>
         ${analyzerHtml(extraction, turn)}
-        <h5>Orchestrator &amp; KG state</h5>
-        ${orchestratorHtml(turn.orchestrator)}
+        <h5>${orchHeading}</h5>
+        ${orchestratorHtml(turn.orchestrator, mode)}
       </div>
     `;
     const closeBtn = popup.querySelector("#turn-popup-close");

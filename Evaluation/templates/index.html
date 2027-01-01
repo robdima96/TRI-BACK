@@ -21,15 +21,27 @@
       </div>
     {% else %}
       <div class="filter-bar">
-        <div class="filter-pills">
-          <button type="button" class="filter-pill on" data-sess-filter="all">All ({{ sessions|length }})</button>
-          <button type="button" class="filter-pill" data-sess-filter="eval">Eval runs</button>
-          <button type="button" class="filter-pill" data-sess-filter="manual">Manual chat</button>
-          <button type="button" class="filter-pill" data-sess-filter="study">Study</button>
-          <button type="button" class="filter-pill" data-sess-filter="disposition">Has disposition</button>
+        <div class="filter-groups">
+          <div class="filter-pills">
+            <button type="button" class="filter-pill on" data-sess-filter="all">All ({{ sessions|length }})</button>
+            <button type="button" class="filter-pill" data-sess-filter="eval">Eval runs</button>
+            <button type="button" class="filter-pill" data-sess-filter="manual">Manual chat</button>
+            <button type="button" class="filter-pill" data-sess-filter="study">Study</button>
+            <button type="button" class="filter-pill" data-sess-filter="disposition">Has disposition</button>
+          </div>
+          <span class="filter-sep" aria-hidden="true"></span>
+          <div class="filter-pills">
+            <button type="button" class="filter-pill on" data-mode-filter="all">All modes</button>
+            <button type="button" class="filter-pill" data-mode-filter="amie_kg">AMIE-KG</button>
+            <button type="button" class="filter-pill" data-mode-filter="amie_llm">AMIE LLM</button>
+            <button type="button" class="filter-pill" data-mode-filter="free_llm">Free LLM</button>
+            {% if sessions | selectattr("disposition_mode_key", "equalto", "bayesian") | list %}
+              <button type="button" class="filter-pill" data-mode-filter="bayesian">Bayesian</button>
+            {% endif %}
+          </div>
         </div>
         <div class="filter-right">
-          <input id="session-search" class="filter-search" type="search" placeholder="Search ID, condition, model…" />
+          <input id="session-search" class="filter-search" type="search" placeholder="Search ID, mode, condition, model…" />
           <span id="session-filter-count" class="chip"></span>
         </div>
       </div>
@@ -40,8 +52,9 @@
             class="session-row"
             href="/session/{{ s.file_key }}"
             data-source="{{ s.source_type }}"
+            data-mode="{{ s.disposition_mode_key }}"
             data-has-disp="{{ '1' if s.has_disposition else '0' }}"
-            data-search="{{ s.session_id }} {{ s.primary_condition | cond_label }} {{ s.final_disposition | disp_label }} {{ s.generator_model }} {{ s.source_type }}"
+            data-search="{{ s.session_id }} {{ s.disposition_mode_key }} {{ s.disposition_mode_key | mode_label }} {{ s.primary_condition | cond_label }} {{ s.final_disposition | disp_label }} {{ s.generator_model }} {{ s.source_type }}"
           >
             <div class="sid">
               {{ s.session_id }}
@@ -49,6 +62,9 @@
               {% if s.source_type == "eval" %}<span class="tag eval">eval run</span>{% endif %}
               {% if s.source_type == "manual" %}<span class="tag">manual chat</span>{% endif %}
               {% if s.source_type == "study" %}<span class="tag">study</span>{% endif %}
+              {% if s.disposition_mode_key %}
+                <span class="tag mode-tag mode-{{ s.disposition_mode_key }}">{{ s.disposition_mode_key | mode_label }}</span>
+              {% endif %}
             </div>
             <div class="when">
               {{ s.activity_display }}
@@ -84,23 +100,27 @@
       var rows = Array.prototype.slice.call(list.querySelectorAll(".session-row"));
       var search = document.getElementById("session-search");
       var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-sess-filter]"));
+      var modeButtons = Array.prototype.slice.call(document.querySelectorAll("[data-mode-filter]"));
       var badge = document.getElementById("session-filter-count");
-      var active = "all";
+      var activeSource = "all";
+      var activeMode = "all";
 
       function apply() {
         var q = (search ? search.value : "").trim().toLowerCase();
         var shown = 0;
         rows.forEach(function (row) {
           var src = row.getAttribute("data-source") || "";
+          var mode = row.getAttribute("data-mode") || "";
           var hasDisp = row.getAttribute("data-has-disp") === "1";
           var text = (row.getAttribute("data-search") || "").toLowerCase();
-          var okFilter = true;
-          if (active === "eval" || active === "manual" || active === "study") {
-            okFilter = src === active;
-          } else if (active === "disposition") {
-            okFilter = hasDisp;
+          var okSource = true;
+          if (activeSource === "eval" || activeSource === "manual" || activeSource === "study") {
+            okSource = src === activeSource;
+          } else if (activeSource === "disposition") {
+            okSource = hasDisp;
           }
-          var visible = okFilter && (!q || text.indexOf(q) !== -1);
+          var okMode = activeMode === "all" || mode === activeMode;
+          var visible = okSource && okMode && (!q || text.indexOf(q) !== -1);
           row.style.display = visible ? "" : "none";
           if (visible) shown += 1;
         });
@@ -109,8 +129,15 @@
 
       buttons.forEach(function (btn) {
         btn.addEventListener("click", function () {
-          active = btn.getAttribute("data-sess-filter") || "all";
+          activeSource = btn.getAttribute("data-sess-filter") || "all";
           buttons.forEach(function (b) { b.classList.toggle("on", b === btn); });
+          apply();
+        });
+      });
+      modeButtons.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activeMode = btn.getAttribute("data-mode-filter") || "all";
+          modeButtons.forEach(function (b) { b.classList.toggle("on", b === btn); });
           apply();
         });
       });

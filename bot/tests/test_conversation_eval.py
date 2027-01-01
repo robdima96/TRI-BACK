@@ -14,6 +14,12 @@ from app.services.amie_kg import analyzer as analyzer_mod
 from app.services.amie_kg import reasoner as reasoner_mod
 from app.services.policy import hits_for_clinical_path
 from app.services.wording_checks import advice_failures, patient_text_banned
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 BENIGN_LOW_BACK: tuple[str, ...] = (
     "My lower back has been sore since yesterday.",
@@ -42,8 +48,11 @@ BENIGN_LOW_BACK: tuple[str, ...] = (
 
 
 def test_disposition_mode_defaults_and_rejects_legacy_aliases():
-    assert DEFAULT_DISPOSITION_MODE == "llm"
-    assert _normalize_disposition_mode("llm") == "llm"
+    assert DEFAULT_DISPOSITION_MODE == "amie_kg"
+    assert _normalize_disposition_mode("amie_kg") == "amie_kg"
+    assert _normalize_disposition_mode("llm") == "amie_kg"
+    assert _normalize_disposition_mode("amie_llm") == "amie_llm"
+    assert _normalize_disposition_mode("free_llm") == "free_llm"
     assert _normalize_disposition_mode("bayesian") == "bayesian"
     with pytest.raises(ValueError):
         _normalize_disposition_mode("agentic")
@@ -106,13 +115,13 @@ def test_hard_risk_and_benign_graph_turn(monkeypatch: pytest.MonkeyPatch):
                 "triage_level": "",
                 "cited_factors": [],
                 "rationale": "Gather baseline age.",
+                "draft_response": "How old are you?",
             }
         ),
         json.dumps(
             {
+                "critique": "Clear baseline age question.",
                 "patient_response": "How old are you?",
-                "named_factors": [],
-                "named_conditions": [],
             }
         ),
     ]

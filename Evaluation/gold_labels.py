@@ -1,9 +1,9 @@
 """Keep validated OSCE gold labels aligned with the current CSV.
 
-Session Lab and the auto eval skills call this before scoring cards whose
+Session Lab and evaluation runners call this before scoring cards whose
 ``conversion`` is ``osce_cards_validated_cases``. A mismatch fails closed:
-rebuild ``Evaluation/cards`` with ``gen_osce_json``. This module never writes
-cards.
+rebuild ``Evaluation/cards`` from the validated CSV via
+``patient_agent/build_cards.py``. This module never writes cards.
 
 Helpers live here so a public clone can import Session Lab without the
 gitignored ``patient_agent/`` tree.
@@ -22,7 +22,10 @@ HERE = Path(__file__).resolve().parent
 
 DEFAULT_CSV = HERE / "osce_cards_validated_cases.csv"
 DEFAULT_CARDS_DIR = HERE / "cards"
-REBUILD_HINT = "Rebuild Evaluation/cards with gen_osce_json before scoring."
+REBUILD_HINT = (
+    "Rebuild Evaluation/cards from the validated CSV via "
+    "patient_agent/build_cards.py before scoring."
+)
 
 CONVERSION_VALIDATED_CSV = "osce_cards_validated_cases"
 

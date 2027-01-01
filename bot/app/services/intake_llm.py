@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 
+from app.services.amie_kg.json_utils import _first_json_object
 from app.services.generator import generate_from_messages, generator_model_configured
 
 _log = logging.getLogger(__name__)
@@ -58,12 +59,15 @@ def _rephrase_prompt(
 
 
 def _parse_rephrase_text(raw: str) -> str:
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return raw.strip()
+    payload = _first_json_object(raw)
     if isinstance(payload, dict):
         return str(payload.get("text") or "").strip()
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError:
+        return (raw or "").strip()
+    if isinstance(decoded, dict):
+        return str(decoded.get("text") or "").strip()
     return ""
 
 

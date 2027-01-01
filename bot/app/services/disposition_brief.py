@@ -1,4 +1,4 @@
-"""Disposition evidence brief for AMIE Step 2 / Step 3 (LLM and Bayesian-assisted modes)."""
+"""Disposition evidence brief for AMIE Step 2 / Step 3 (AMIE-KG, AMIE LLM, Free LLM, and Bayesian-assisted modes)."""
 
 from __future__ import annotations
 
@@ -203,7 +203,7 @@ def build_disposition_brief(
     clinical_checklist: list[dict[str, Any]] | None = None,
     candidate_conditions: Sequence[str] | None = None,
     matched_factors: Sequence[str] | None = None,
-    inference_mode: str = "llm",
+    inference_mode: str = "amie_kg",
     question_reason: str | None = None,
     bayesian_primary: str | None = None,
     bayesian_level: str | None = None,
@@ -220,12 +220,15 @@ def build_disposition_brief(
 ) -> dict[str, Any]:
     """Build a machine-readable disposition brief for Step 2 / Step 3.
 
-    In default ``llm`` mode, ``primary_condition`` and ``minimum_triage_level``
-    stay blank unless Step 2 supplies ``concluded_condition`` / ``triage_level``.
-    In ``bayesian`` mode, Step 2's concluded condition and triage level are
-    recorded alongside advisory BN posteriors and moving-answer drivers.
+    In default ``amie_kg`` mode (and legacy alias ``llm``), ``primary_condition``
+    and ``minimum_triage_level`` stay blank unless Step 2 supplies
+    ``concluded_condition`` / ``triage_level``. In ``bayesian`` mode, Step 2's
+    concluded condition and triage level are recorded alongside advisory BN
+    posteriors and moving-answer drivers.
     """
     _ = clinical_checklist
+    raw_mode = (inference_mode or "amie_kg").strip().lower()
+    effective_mode = "amie_kg" if raw_mode in {"", "llm"} else raw_mode
     ranked = _parse_condition_risks(graph_traversal)
     if not ranked and candidate_conditions:
         ranked = [
@@ -238,7 +241,7 @@ def build_disposition_brief(
     critical_unmatched = [r for r in unmatched_rows if _is_critical_unmatched(r)]
     factor_names = list(matched_factors or [])
 
-    if inference_mode == "bayesian":
+    if effective_mode == "bayesian":
         brief = _bayesian_brief(
             ranked=ranked,
             evidence_factors=evidence_factors,
@@ -279,7 +282,7 @@ def build_disposition_brief(
             )
 
         brief = {
-            "inference_mode": "llm",
+            "inference_mode": effective_mode,
             "primary_condition": "",
             "primary_score": 0.0,
             "ranked_conditions": ranked,

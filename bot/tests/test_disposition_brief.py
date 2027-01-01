@@ -22,13 +22,36 @@ def test_llm_brief_does_not_prechoose_condition_or_floor():
         factor_matching_audit={"matched": [], "unmatched": []},
         matched_factors=["Recent trauma", "Fever"],
     )
-    assert brief["inference_mode"] == "llm"
+    assert brief["inference_mode"] == "amie_kg"
     assert brief["primary_condition"] == ""
     assert brief["minimum_triage_level"] == ""
     assert brief["graph_minimum_triage_level"] == ""
     assert brief["converged_conditions"] == []
     assert [r["condition"] for r in brief["ranked_conditions"]] == ["Fracture", "Infection"]
     assert brief["insufficient_evidence"] is False
+
+
+def test_brief_honors_non_bayesian_inference_modes_and_normalizes_legacy_llm():
+    legacy_brief = build_disposition_brief(
+        graph_traversal={},
+        factor_matching_audit=None,
+        inference_mode="llm",
+    )
+    assert legacy_brief["inference_mode"] == "amie_kg"
+
+    amie_llm_brief = build_disposition_brief(
+        graph_traversal={},
+        factor_matching_audit=None,
+        inference_mode="amie_llm",
+    )
+    assert amie_llm_brief["inference_mode"] == "amie_llm"
+
+    free_llm_brief = build_disposition_brief(
+        graph_traversal={},
+        factor_matching_audit=None,
+        inference_mode="free_llm",
+    )
+    assert free_llm_brief["inference_mode"] == "free_llm"
 
 
 def test_llm_brief_accepts_step2_concluded_decision():
@@ -60,7 +83,7 @@ def test_llm_brief_does_not_force_mechanical_when_nothing_ranked():
         factor_matching_audit={"matched": [], "unmatched": []},
         matched_factors=[],
     )
-    assert brief["inference_mode"] == "llm"
+    assert brief["inference_mode"] == "amie_kg"
     assert brief["primary_condition"] == ""
     assert brief["minimum_triage_level"] == ""
     assert brief["insufficient_evidence"] is True

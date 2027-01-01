@@ -49,3 +49,15 @@ def test_vertex_adc_ok_on_cloud_run_metadata(monkeypatch: pytest.MonkeyPatch):
             ok, detail = vertex_adc_status()
     assert ok is True
     assert "Cloud Run" in detail
+
+
+def test_adc_file_path_skips_none_win_path_and_uses_unix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.services.vertex_auth as va
+
+    unix_adc = tmp_path / "application_default_credentials.json"
+    unix_adc.write_text("{}", encoding="utf-8")
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setattr(va, "_ADC_WIN", None)
+    monkeypatch.setattr(va, "_ADC_UNIX", unix_adc)
+    assert va._adc_file_path() == unix_adc
+

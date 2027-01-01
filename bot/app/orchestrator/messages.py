@@ -44,17 +44,8 @@ def _text_content(content: str | list[str | dict] | Any) -> str:
     return str(content or "")
 
 
-def recent_conversation_turns(
-    state: Mapping[str, Any],
-    *,
-    max_turns: int = 4,
-    exclude_latest_user: str = "",
-    include_fallback_message: bool = False,
-) -> list[dict[str, str]]:
-    """Return up to the last ``max_turns`` user/assistant exchanges from ``state``.
-
-    Each item has ``{"role": "user" | "assistant", "content": str}``.
-    """
+def _extract_conversation_turns(state: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Flatten ``state['messages']`` into ``{"role": "user" | "assistant", "content": str}``."""
     raw_msgs = state.get("messages") or ()
     turns: list[dict[str, str]] = []
     for item in raw_msgs:
@@ -70,6 +61,24 @@ def recent_conversation_turns(
             turns.append({"role": "user", "content": content})
         elif role in {"ai", "assistant"}:
             turns.append({"role": "assistant", "content": content})
+    return turns
+
+
+def conversation_turns_from_state(
+    state: Mapping[str, Any],
+    *,
+    exclude_latest_user: str = "",
+    ensure_trailing_user: bool = False,
+    include_fallback_message: bool = False,
+) -> list[dict[str, str]]:
+    """Return full user/assistant conversation history from ``state`` without truncation.
+
+    Each item has ``{"role": "user" | "assistant", "content": str}``.
+    When ``ensure_trailing_user=True``, guarantees the returned list is non-empty
+    and ends with a ``"user"`` turn (using ``state["message"]`` /
+    ``state["message_normalized"]`` or a minimal fallback prompt).
+    """
+    turns = _extract_conversation_turns(state)
 
     if (
         exclude_latest_user
@@ -80,12 +89,40 @@ def recent_conversation_turns(
     ):
         turns.pop()
 
-    if not turns and include_fallback_message:
+    if ensure_trailing_user:
+        fallback_user = str(
+            state.get("message") or state.get("message_normalized") or ""
+        ).strip()
+        if not turns:
+            turns.append({"role": "user", "content": fallback_user or "(no message)"})
+        elif turns[-1]["role"] != "user":
+            turns.append({"role": "user", "content": fallback_user or "Please continue."})
+    elif not turns and include_fallback_message:
         latest = str(
             state.get("message_normalized") or state.get("message") or ""
         ).strip()
         if latest:
             turns.append({"role": "user", "content": latest})
 
+    return turns
+
+
+def recent_conversation_turns(
+    state: Mapping[str, Any],
+    *,
+    max_turns: int = 4,
+    exclude_latest_user: str = "",
+    include_fallback_message: bool = False,
+) -> list[dict[str, str]]:
+    """Return up to the last ``max_turns`` user/assistant exchanges from ``state``.
+
+    Each item has ``{"role": "user" | "assistant", "content": str}``.
+    """
+    turns = conversation_turns_from_state(
+        state,
+        exclude_latest_user=exclude_latest_user,
+        ensure_trailing_user=False,
+        include_fallback_message=include_fallback_message,
+    )
     limit = max(1, int(max_turns)) * 2
     return turns[-limit:]

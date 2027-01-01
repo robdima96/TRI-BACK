@@ -44,9 +44,11 @@ TRI_BACK_INTRO_MESSAGE = default_intro_message()
 
 
 def _normalize_eval_disposition_mode(raw: Any) -> str:
-    """Normalize saved/submitted disposition_mode to 'llm', 'bayesian', or 'free_llm'."""
-    value = str(raw or "llm").strip().lower()
-    return value if value in {"llm", "bayesian", "free_llm"} else "llm"
+    """Normalize saved/submitted disposition_mode to 'amie_kg', 'bayesian', 'amie_llm', or 'free_llm'."""
+    value = str(raw or "amie_kg").strip().lower()
+    if value == "llm":
+        return "amie_kg"
+    return value if value in {"amie_kg", "bayesian", "amie_llm", "free_llm"} else "amie_kg"
 
 
 @dataclass
@@ -67,7 +69,7 @@ class DialogueConfig:
     attempts: int = 3
     selection: str = "first_passing"
     bot_url: str = field(default_factory=default_bot_url)
-    disposition_mode: str = "llm"
+    disposition_mode: str = "amie_kg"
     triage_profile_id: str = "low_back"
     allow_persona_override: bool = False
     allow_stub: bool = False

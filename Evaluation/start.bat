@@ -54,6 +54,6 @@ exit /b 0
 
 :failed
 echo.
-echo Setup failed. Take a screenshot of this window and send it to Rob.
+echo Setup failed. Take a screenshot of this window and send it to the project maintainer.
 pause
 exit /b 1

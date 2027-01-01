@@ -244,17 +244,24 @@ class ChatState(AuthState):
         engagement = dict(engagement)
         engagement["feedback_up_count"] = up
         engagement["feedback_down_count"] = down
-        save_session(
-            self._file_id(),
-            study_id=self.study_id,
-            role=self.role,
-            group_id=self.group_id,
-            login_count=self.login_count,
-            login_at=self.login_at,
-            turn_count=self.turn_count,
-            messages=msg_dicts,
-            engagement=engagement,
-        )
+        try:
+            save_session(
+                self._file_id(),
+                study_id=self.study_id,
+                role=self.role,
+                group_id=self.group_id,
+                login_count=self.login_count,
+                login_at=self.login_at,
+                turn_count=self.turn_count,
+                messages=msg_dicts,
+                engagement=engagement,
+            )
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "message overlay save failed session=%s",
+                self._file_id(),
+                exc_info=True,
+            )
 
     def _copy_identity_from(self, auth: AuthState) -> bool:
         """Copy a just-finished AuthState login onto this ChatState instance."""
@@ -321,20 +328,21 @@ class ChatState(AuthState):
             self.loading = True
             self.error = ""
 
-        await asyncio.sleep(float(INTRO_DELAY_SEC))
+        try:
+            await asyncio.sleep(float(INTRO_DELAY_SEC))
 
-        async with self:
-            if not self._ensure_authenticated():
+            async with self:
+                if not self._ensure_authenticated():
+                    return
+                # Another tab / remount may have written the intro already.
+                self._load_chat_from_session()
+                if not should_play_intro(self.messages):
+                    return
+                self.messages = [build_intro_message()]
+                self._persist_messages()
+        finally:
+            async with self:
                 self.loading = False
-                return
-            # Another tab / remount may have written the intro already.
-            self._load_chat_from_session()
-            if not should_play_intro(self.messages):
-                self.loading = False
-                return
-            self.messages = [build_intro_message()]
-            self._persist_messages()
-            self.loading = False
 
     @rx.event
     def set_draft(self, value: str):
@@ -378,73 +386,83 @@ class ChatState(AuthState):
             login_at = self.login_at
 
         try:
-            adapter = get_presentation_adapter(group_id)
-            result = await adapter.send_message(session_id, text)
-        except Exception as exc:
+            try:
+                adapter = get_presentation_adapter(group_id)
+                result = await adapter.send_message(session_id, text)
+            except Exception as exc:
+                async with self:
+                    self.error = f"Could not reach chatbot backend: {exc}"
+                return
+
             async with self:
-                self.error = f"Could not reach chatbot backend: {exc}"
+                assistant = empty_message(
+                    message_id=f"msg_{turn_index:03d}",
+                    role="assistant",
+                    content=result.response,
+                    timestamp=_now_iso(),
+                    reasoning_text=result.reasoning_text or "",
+                    reasoning_steps=normalize_reasoning_steps(result.reasoning_steps),
+                    graph_json=result.graph_json or "",
+                    has_graph=result.has_graph,
+                    citations=normalize_citations(result.citations),
+                    question_mode=bool(result.question_mode),
+                )
+                self.messages = [*self.messages, assistant]
+                self.turn_count = turn_index + 1
+                self.escalated = result.escalated
+                self.safety_reason = result.safety_reason or ""
+
+                session = load_session(session_id) or {}
+                engagement = session.get("engagement") or {"turns": []}
+                engagement.setdefault("turns", []).append(
+                    {
+                        "turn_index": self.turn_count,
+                        "timestamp": _now_iso(),
+                        "user_word_count": words,
+                        "user_char_count": chars,
+                        "composer_to_send_ms": 0.0,
+                        "round_trip_ms": result.round_trip_ms,
+                        "idle_before_turn_sec": tracker.idle_before_turn_sec(),
+                    }
+                )
+                time_on_task = tracker.time_on_task_sec()
+                self._last_active_ts = tracker.last_active
+                self._active_accum_sec = tracker.active_accum
+                engagement = recompute_engagement(engagement, time_on_task_sec=time_on_task)
+                msg_dicts = _messages_to_session(self.messages)
+                up, down = feedback_tallies(msg_dicts)
+                engagement["feedback_up_count"] = up
+                engagement["feedback_down_count"] = down
+
+                # Clinical / disposition fields are written by the bot API into the
+                # same bot/data/sessions file. Study UI only patches engagement +
+                # study metadata so disposition audits are never wiped.
+                try:
+                    save_session(
+                        session_id,
+                        study_id=study_id,
+                        role=role,
+                        group_id=group_id,
+                        login_count=login_count,
+                        login_at=login_at,
+                        turn_count=self.turn_count,
+                        time_on_task_sec=time_on_task,
+                        messages=msg_dicts,
+                        engagement=engagement,
+                        citations=self._merge_citations(
+                            session.get("citations") or [], result.citations
+                        ),
+                    )
+                except OSError:
+                    logging.getLogger(__name__).warning(
+                        "turn overlay save failed session=%s turn=%s",
+                        session_id,
+                        self.turn_count,
+                        exc_info=True,
+                    )
+        finally:
+            async with self:
                 self.loading = False
-            return
-
-        async with self:
-            assistant = empty_message(
-                message_id=f"msg_{turn_index:03d}",
-                role="assistant",
-                content=result.response,
-                timestamp=_now_iso(),
-                reasoning_text=result.reasoning_text or "",
-                reasoning_steps=normalize_reasoning_steps(result.reasoning_steps),
-                graph_json=result.graph_json or "",
-                has_graph=result.has_graph,
-                citations=normalize_citations(result.citations),
-                question_mode=bool(result.question_mode),
-            )
-            self.messages = [*self.messages, assistant]
-            self.turn_count = turn_index + 1
-            self.escalated = result.escalated
-            self.safety_reason = result.safety_reason or ""
-
-            session = load_session(session_id) or {}
-            engagement = session.get("engagement") or {"turns": []}
-            engagement.setdefault("turns", []).append(
-                {
-                    "turn_index": self.turn_count,
-                    "timestamp": _now_iso(),
-                    "user_word_count": words,
-                    "user_char_count": chars,
-                    "composer_to_send_ms": 0.0,
-                    "round_trip_ms": result.round_trip_ms,
-                    "idle_before_turn_sec": tracker.idle_before_turn_sec(),
-                }
-            )
-            time_on_task = tracker.time_on_task_sec()
-            self._last_active_ts = tracker.last_active
-            self._active_accum_sec = tracker.active_accum
-            engagement = recompute_engagement(engagement, time_on_task_sec=time_on_task)
-            msg_dicts = _messages_to_session(self.messages)
-            up, down = feedback_tallies(msg_dicts)
-            engagement["feedback_up_count"] = up
-            engagement["feedback_down_count"] = down
-
-            # Clinical / disposition fields are written by the bot API into the
-            # same bot/data/sessions file. Study UI only patches engagement +
-            # study metadata so disposition audits are never wiped.
-            save_session(
-                session_id,
-                study_id=study_id,
-                role=role,
-                group_id=group_id,
-                login_count=login_count,
-                login_at=login_at,
-                turn_count=self.turn_count,
-                time_on_task_sec=time_on_task,
-                messages=msg_dicts,
-                engagement=engagement,
-                citations=self._merge_citations(
-                    session.get("citations") or [], result.citations
-                ),
-            )
-            self.loading = False
 
     @rx.event
     def rate_message(self, message_id: str, rating: str):
@@ -512,29 +530,31 @@ class ChatState(AuthState):
             group_id = self.group_id
 
         try:
-            adapter = get_presentation_adapter(group_id)
-            result = await adapter.rephrase_message(session_id, message_id)
-        except Exception as exc:
-            async with self:
-                self.error = f"Could not rephrase that question: {exc}"
-                self.loading = False
-            return
-
-        async with self:
-            self.messages = apply_rephrase_result(
-                list(self.messages),
-                message_id,
-                response=result.response,
-                rephrased=result.rephrased,
-            )
             try:
-                save_session(session_id, messages=_messages_to_session(self.messages))
-            except OSError:
-                logging.getLogger(__name__).warning(
-                    "rephrase overlay save failed session=%s message_id=%s",
-                    session_id,
+                adapter = get_presentation_adapter(group_id)
+                result = await adapter.rephrase_message(session_id, message_id)
+            except Exception as exc:
+                async with self:
+                    self.error = f"Could not rephrase that question: {exc}"
+                return
+
+            async with self:
+                self.messages = apply_rephrase_result(
+                    list(self.messages),
                     message_id,
-                    exc_info=True,
+                    response=result.response,
+                    rephrased=result.rephrased,
                 )
-            self.loading = False
-            self.error = ""
+                try:
+                    save_session(session_id, messages=_messages_to_session(self.messages))
+                except OSError:
+                    logging.getLogger(__name__).warning(
+                        "rephrase overlay save failed session=%s message_id=%s",
+                        session_id,
+                        message_id,
+                        exc_info=True,
+                    )
+                self.error = ""
+        finally:
+            async with self:
+                self.loading = False

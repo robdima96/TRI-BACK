@@ -34,22 +34,66 @@ def offer_closing_prompt(state: dict[str, Any]) -> bool:
     return True
 
 
+def _copy_posteriors(raw: Any) -> dict[str, float] | None:
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    out: dict[str, float] = {}
+    for key, value in raw.items():
+        name = str(key or "").strip()
+        if not name:
+            continue
+        try:
+            out[name] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return out or None
+
+
+def _copy_bayesian_drivers(raw: Any) -> dict[str, list[dict[str, Any]]] | None:
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    out: dict[str, list[dict[str, Any]]] = {}
+    for cond, rows in raw.items():
+        name = str(cond or "").strip()
+        if not name or not isinstance(rows, list):
+            continue
+        copied = [dict(row) for row in rows if isinstance(row, Mapping)]
+        if copied:
+            out[name] = copied
+    return out or None
+
+
 def snapshot_pending_disposition(outcome: Any) -> dict[str, Any]:
-    """Copy the already-railed close so Step 3 can reuse it after the prompt."""
+    """Copy the already-railed close so Step 3 (or KG-free arms) can reuse it after the prompt."""
     cited = getattr(outcome, "cited_factors", None) or []
     if not isinstance(cited, list):
         cited = []
-    return {
+    snap: dict[str, Any] = {
         "concluded_condition": str(getattr(outcome, "concluded_condition", "") or ""),
         "triage_level": str(getattr(outcome, "triage_level", "") or ""),
         "graph_minimum_triage_level": str(
             getattr(outcome, "graph_minimum_triage_level", "") or ""
         ),
         "agent_triage_level": str(getattr(outcome, "agent_triage_level", "") or ""),
+        "agent_below_floor_clamped": bool(
+            getattr(outcome, "agent_below_floor_clamped", False)
+        ),
+        "triage_escalated_by_agent": bool(
+            getattr(outcome, "triage_escalated_by_agent", False)
+        ),
         "cited_factors": [str(item) for item in cited if str(item).strip()],
         "rationale": str(getattr(outcome, "rationale", "") or ""),
         "thought": str(getattr(outcome, "thought", "") or ""),
+        "draft_response": str(getattr(outcome, "draft_response", "") or ""),
+        "rail_override_note": str(getattr(outcome, "rail_override_note", "") or ""),
     }
+    posteriors = _copy_posteriors(getattr(outcome, "posteriors", None))
+    if posteriors is not None:
+        snap["posteriors"] = posteriors
+    drivers = _copy_bayesian_drivers(getattr(outcome, "bayesian_drivers", None))
+    if drivers is not None:
+        snap["bayesian_drivers"] = drivers
+    return snap
 
 
 def pending_disposition_from_state(state: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -64,15 +108,26 @@ def pending_disposition_from_state(state: Mapping[str, Any]) -> dict[str, Any] |
     cited = raw.get("cited_factors") or []
     if not isinstance(cited, list):
         cited = []
-    return {
+    out: dict[str, Any] = {
         "concluded_condition": condition,
         "triage_level": level,
         "graph_minimum_triage_level": str(raw.get("graph_minimum_triage_level") or ""),
         "agent_triage_level": str(raw.get("agent_triage_level") or ""),
+        "agent_below_floor_clamped": bool(raw.get("agent_below_floor_clamped", False)),
+        "triage_escalated_by_agent": bool(raw.get("triage_escalated_by_agent", False)),
         "cited_factors": [str(item) for item in cited if str(item).strip()],
         "rationale": str(raw.get("rationale") or ""),
         "thought": str(raw.get("thought") or ""),
+        "draft_response": str(raw.get("draft_response") or ""),
+        "rail_override_note": str(raw.get("rail_override_note") or ""),
     }
+    posteriors = _copy_posteriors(raw.get("posteriors"))
+    if posteriors is not None:
+        out["posteriors"] = posteriors
+    drivers = _copy_bayesian_drivers(raw.get("bayesian_drivers"))
+    if drivers is not None:
+        out["bayesian_drivers"] = drivers
+    return out
 
 
 def apply_closing_prompt(

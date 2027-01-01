@@ -1,9 +1,16 @@
 """Escalation uses current-turn checklist only and persists top-level session flags."""
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.session_store import load_session
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 client = TestClient(app)
 

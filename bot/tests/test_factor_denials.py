@@ -21,7 +21,13 @@ from app.services.amie_kg.kg_board import (
     build_factor_matches_from_state,
 )
 from app.services.graphrag.orchestrator import traverse_from_turn
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.session_store import session_file_path
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 client = TestClient(app)
 
@@ -172,9 +178,10 @@ def test_factor_states_round_trip_checkpointer(monkeypatch: pytest.MonkeyPatch):
                 "triage_level": "",
                 "cited_factors": ["Bladder dysfunction"],
                 "rationale": "Need age.",
+                "draft_response": "How old are you?",
             }
         ),
-        json.dumps({"patient_response": "How old are you?", "named_factors": [], "named_conditions": []}),
+        json.dumps({"critique": "Clear age question.", "patient_response": "How old are you?"}),
         json.dumps(
             {
                 "thought": "Ask fever next.",
@@ -185,9 +192,10 @@ def test_factor_states_round_trip_checkpointer(monkeypatch: pytest.MonkeyPatch):
                 "triage_level": "",
                 "cited_factors": ["Bladder dysfunction"],
                 "rationale": "Screen fever.",
+                "draft_response": "Have you had any fever?",
             }
         ),
-        json.dumps({"patient_response": "Have you had any fever?", "named_factors": [], "named_conditions": []}),
+        json.dumps({"critique": "Clear fever question.", "patient_response": "Have you had any fever?"}),
     ]
     monkeypatch.setattr(analyzer_mod, "generate_from_messages", lambda *a, **kw: analyze_replies.pop(0))
     monkeypatch.setattr(reasoner_mod, "generate_from_messages", lambda *a, **kw: reason_replies.pop(0))
@@ -228,9 +236,10 @@ def test_factor_states_appear_in_session_json(monkeypatch: pytest.MonkeyPatch):
                 "triage_level": "",
                 "cited_factors": ["Bowel dysfunction"],
                 "rationale": "Need age.",
+                "draft_response": "How old are you?",
             }
         ),
-        json.dumps({"patient_response": "How old are you?", "named_factors": [], "named_conditions": []}),
+        json.dumps({"critique": "Clear age question.", "patient_response": "How old are you?"}),
     ]
     monkeypatch.setattr(reasoner_mod, "generate_from_messages", lambda *a, **kw: reason_replies.pop(0))
 

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
+import time
 
 import reflex as rx
 
@@ -27,6 +30,58 @@ from tri_back_study_app.config import (
 from tri_back_study_app.db.auth_tokens import create_token, get_valid_token, revoke_token
 from tri_back_study_app.session_store import init_session
 
+_LOGIN_ATTEMPTS_LOCK = threading.Lock()
+_LOGIN_FAILED_ATTEMPTS: dict[str, list[float]] = {}
+
+
+def _rate_limit_key(identifier: str) -> str:
+    return (identifier or "").strip().casefold() or "__anonymous__"
+
+
+def _prune_attempts_locked(key: str, now: float) -> list[float]:
+    window_start = now - LOGIN_RATE_WINDOW_SEC
+    attempts = [t for t in _LOGIN_FAILED_ATTEMPTS.get(key, ()) if t >= window_start]
+    if attempts:
+        _LOGIN_FAILED_ATTEMPTS[key] = attempts
+    else:
+        _LOGIN_FAILED_ATTEMPTS.pop(key, None)
+    return attempts
+
+
+def _is_rate_limited(identifier: str, *, now: float | None = None) -> bool:
+    key = _rate_limit_key(identifier)
+    ts = time.monotonic() if now is None else now
+    with _LOGIN_ATTEMPTS_LOCK:
+        attempts = _prune_attempts_locked(key, ts)
+        return len(attempts) >= LOGIN_RATE_LIMIT
+
+
+def _record_failed_attempt(identifier: str, *, now: float | None = None) -> int:
+    key = _rate_limit_key(identifier)
+    ts = time.monotonic() if now is None else now
+    with _LOGIN_ATTEMPTS_LOCK:
+        if len(_LOGIN_FAILED_ATTEMPTS) > 1000:
+            window_start = ts - LOGIN_RATE_WINDOW_SEC
+            stale = [
+                k
+                for k, vals in _LOGIN_FAILED_ATTEMPTS.items()
+                if not any(t >= window_start for t in vals)
+            ]
+            for k in stale:
+                _LOGIN_FAILED_ATTEMPTS.pop(k, None)
+        attempts = _prune_attempts_locked(key, ts)
+        attempts.append(ts)
+        _LOGIN_FAILED_ATTEMPTS[key] = attempts
+        return len(attempts)
+
+
+def _reset_failed_attempts(identifier: str | None = None) -> None:
+    with _LOGIN_ATTEMPTS_LOCK:
+        if identifier is None:
+            _LOGIN_FAILED_ATTEMPTS.clear()
+        else:
+            _LOGIN_FAILED_ATTEMPTS.pop(_rate_limit_key(identifier), None)
+
 
 class AuthState(rx.State):
     admin_selected_arm: int = 1
@@ -40,7 +95,6 @@ class AuthState(rx.State):
     login_error: str = ""
     logout_confirming: bool = False
     _logout_arm_id: int = 0
-    _failed_attempts: list[float] = []
     _is_authenticated: bool = False
     _study_id: str = ""
     _role: str = ""
@@ -129,13 +183,8 @@ class AuthState(rx.State):
         if not self._ensure_authenticated() or self._role != "admin":
             return rx.redirect("/")
 
-    def _rate_limited(self) -> bool:
-        import time
-
-        now = time.time()
-        window_start = now - LOGIN_RATE_WINDOW_SEC
-        self._failed_attempts = [t for t in self._failed_attempts if t >= window_start]
-        return len(self._failed_attempts) >= LOGIN_RATE_LIMIT
+    def _rate_limited(self, identifier: str = "") -> bool:
+        return _is_rate_limited(identifier)
 
     @rx.event(background=True)
     async def ping_bot_warmup(self):
@@ -144,18 +193,17 @@ class AuthState(rx.State):
 
     @rx.event
     async def login_participant_submit(self, form_data: dict):
-        if self._rate_limited():
-            self.login_error = "Too many attempts. Please wait and try again."
-            return
         study_id = (form_data.get("study_id") or "").strip()
         password = form_data.get("password") or ""
+        if self._rate_limited(study_id):
+            self.login_error = "Too many attempts. Please wait and try again."
+            return
         result = login_participant(study_id, password)
         if not result.ok:
-            import time
-
-            self._failed_attempts.append(time.time())
+            _record_failed_attempt(study_id)
             self.login_error = result.error or "Invalid credentials"
             return
+        _reset_failed_attempts(study_id)
         self._apply_login(result)
         from tri_back_study_app.state.chat_state import ChatState
 
@@ -167,11 +215,11 @@ class AuthState(rx.State):
 
     @rx.event
     async def login_admin_submit(self, form_data: dict):
-        if self._rate_limited():
-            self.login_error = "Too many attempts. Please wait and try again."
-            return
         username = (form_data.get("username") or "").strip()
         password = form_data.get("password") or ""
+        if self._rate_limited(username):
+            self.login_error = "Too many attempts. Please wait and try again."
+            return
         arm_raw = form_data.get("arm") or str(self.admin_selected_arm)
         try:
             selected_arm = int(arm_raw)
@@ -179,11 +227,10 @@ class AuthState(rx.State):
             selected_arm = self.admin_selected_arm
         result = login_admin(username, password, selected_arm)
         if not result.ok:
-            import time
-
-            self._failed_attempts.append(time.time())
+            _record_failed_attempt(username)
             self.login_error = result.error or "Invalid credentials"
             return
+        _reset_failed_attempts(username)
         self.admin_selected_arm = selected_arm
         self._apply_login(result)
         from tri_back_study_app.state.chat_state import ChatState
@@ -226,7 +273,15 @@ class AuthState(rx.State):
 
     def _end_session(self) -> None:
         """Revoke the cookie token and stamp the session file."""
-        stamp_session_json(self._file_id())
+        file_id = self._file_id()
+        try:
+            stamp_session_json(file_id)
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "logout session stamp failed session=%s",
+                file_id,
+                exc_info=True,
+            )
         revoke_token(self.auth_token)
         self.auth_token = ""
         self._clear_identity()

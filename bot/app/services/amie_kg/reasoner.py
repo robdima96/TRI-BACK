@@ -1,4 +1,4 @@
-"""AMIE Steps 2 & 3 — KG-Bounded Decide, Deterministic Safety Rails, Draft & Verify.
+"""AMIE Steps 2 & 3 — KG-Bounded Formulate & Decide, Safety Rails, Critique & Refine.
 
 Executes over the persistent ``kg_board`` produced by :mod:`app.services.amie_kg.kg_board`:
 
@@ -6,22 +6,26 @@ Executes over the persistent ``kg_board`` produced by :mod:`app.services.amie_kg
   - Budget/closing check setting ``force_advise=True`` when
     ``questions_remaining <= 0`` or when the closing symptom prompt was
     confirmed without new symptoms.
-  - Single structured LLM call (`DECIDE_SCHEMA`, 1 retry on malformed JSON or
-    invalid condition/level; fail closed if still invalid).
+  - Single structured LLM call (`DECIDE_SCHEMA`, including initial plain-language
+    ``draft_response``, 1 retry via :func:`invoke_structured_json`; fail closed
+    if still invalid).
   - Pure-Python ``enforce_safety_rails`` (validated ask targets & combined
-    bundling limit, validated advise provenance & condition minimum triage
-    floor, plus fail-closed advisory Bayesian context attachment in
-    ``bayesian`` mode).
+    bundling limit, validated advise provenance & shared
+    :func:`apply_triage_floor_rail`, stale-draft discard on any rail mutation,
+    plus fail-closed advisory Bayesian context attachment in ``bayesian`` mode).
   - Pre-disposition fixed ``closing_prompt`` check on ``advise``.
 - **Step 3 (`draft_and_verify_reply`)**:
-  - On ``ask``: drafts JSON (`DRAFT_ASK_SCHEMA`) with optional KG Clarification
-    Packet when ``patient_question`` is non-empty, checks via ``wording_checks``,
-    repairs up to ``settings.route_max_repair_calls``, fails closed otherwise.
+  - On ``ask``: critiques & refines the Step 2 ``draft_response`` (or writes
+    fresh on rail override) via :func:`run_critique_and_verify` at
+    ``temperature=0.2`` with optional KG Clarification Packet when
+    ``patient_question`` is non-empty, multi-factor ``max_reply_chars``, and KG
+    ontology provenance verification + targeted repair.
   - On ``advise``: optional Chroma RAG retrieval when ``settings.rag_load``,
     structural + concluded-condition ``GraphTraversalTrace`` (Arm 2 & Arm 3),
-    grounded ``disposition_brief``, drafts JSON (`DRAFT_ADVISE_SCHEMA`), verifies
-    acuity + provenance + chunk IDs via ``wording_checks``, repairs or fails
-    closed.
+    grounded ``disposition_brief``, critiques & refines via
+    :func:`run_critique_and_verify` at ``temperature=0.2`` (with
+    ``cited_chunk_ids`` when RAG chunks are present), verifies acuity +
+    provenance + chunk IDs, repairs or fails closed.
 """
 
 from __future__ import annotations
@@ -54,28 +58,32 @@ from app.orchestrator.closing_prompt import (
 )
 from app.orchestrator.dormant import DORMANT_PHASE, INTAKE_PHASE
 from app.schemas import ChunkMatch
-from app.services.amie_kg.json_utils import _first_json_object
+from app.services.amie_critique import (
+    build_critique_schema,
+    run_critique_and_verify,
+)
 from app.services.amie_kg.kg_board import build_kg_board
-from app.services.amie_kg.llm_adapter import call_llm_model
+from app.services.amie_kg.llm_adapter import invoke_structured_json
 from app.services.amie_kg.prompts import (
     build_decide_messages,
-    build_draft_advise_messages,
-    build_draft_ask_messages,
     build_kg_clarification_packet,
-    build_repair_messages,
+    build_kg_critique_messages,
 )
 from app.services.amie_kg.trace_schemas import AgentStep, AgentTrace, GraphHop, ToolCall
-from app.services.disposition_brief import (
-    _triage_rank,
-    build_disposition_brief,
+from app.services.clinical_rails import (
+    WordingRepairResult,
+    apply_triage_floor_rail,
+    build_wording_check_dict,
+    condition_minimum_triage_level,
+    max_reply_chars,
 )
+from app.services.disposition_brief import build_disposition_brief
 from app.services.generator import (
     DISPOSITION_MAX_NEW_TOKENS,
     GENERATOR_SYSTEM_FAILURE_REASON,
     GENERATOR_SYSTEM_FAILURE_TEXT,
     generate_from_messages,
 )
-from app.services.generator_backends import GenerationEmptyError
 from app.services.graphrag.condition_traversals import build_concluded_condition_trace
 from app.services.graphrag.inference import (
     BayesianNotConfiguredError,
@@ -92,9 +100,6 @@ from app.services.wording_checks import (
     VALID_ADVICE_LEVELS,
     advice_failures,
     intake_provenance_failures,
-    patient_text_banned,
-    phrase_is_affirmative,
-    question_recommends_care,
 )
 
 _log = logging.getLogger(__name__)
@@ -102,11 +107,6 @@ _log = logging.getLogger(__name__)
 DECIDE_MAX_NEW_TOKENS = 4096
 DRAFT_MAX_NEW_TOKENS = DISPOSITION_MAX_NEW_TOKENS
 
-_ASK_URGENT_PHRASES: tuple[str, ...] = (
-    "urgent care",
-    "urgent care clinic",
-    "same-day appointment",
-)
 _BULLET_LINE_RE = re.compile(r"^\s*[-*•]\s+")
 
 DECIDE_SCHEMA: dict[str, Any] = {
@@ -139,6 +139,7 @@ DECIDE_SCHEMA: dict[str, Any] = {
             "items": {"type": "string"},
         },
         "rationale": {"type": "string"},
+        "draft_response": {"type": "string"},
     },
     "required": [
         "thought",
@@ -150,51 +151,7 @@ DECIDE_SCHEMA: dict[str, Any] = {
         "triage_level",
         "cited_factors",
         "rationale",
-    ],
-}
-
-DRAFT_ASK_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "patient_response": {"type": "string"},
-        "named_factors": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-        "named_conditions": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-    },
-    "required": [
-        "patient_response",
-        "named_factors",
-        "named_conditions",
-    ],
-}
-
-DRAFT_ADVISE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "patient_response": {"type": "string"},
-        "named_factors": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-        "named_conditions": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-        "cited_chunk_ids": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-    },
-    "required": [
-        "patient_response",
-        "named_factors",
-        "named_conditions",
-        "cited_chunk_ids",
+        "draft_response",
     ],
 }
 
@@ -214,12 +171,14 @@ class ReasonerFailedError(RuntimeError):
         raw_response: str = "",
         attempts: int = 0,
         retry_reasons: Sequence[str] = (),
+        out_of_ontology_events: Sequence[dict[str, Any]] = (),
     ) -> None:
         super().__init__(message or status)
         self.status = status
         self.raw_response = raw_response
         self.attempts = attempts
         self.retry_reasons = list(retry_reasons)
+        self.out_of_ontology_events = [dict(ev) for ev in out_of_ontology_events]
 
 
 @dataclass
@@ -241,12 +200,16 @@ class DecideOutcome:
     agent_below_floor_clamped: bool = False
     cited_factors: list[str] = field(default_factory=list)
     rationale: str = ""
+    draft_response: str = ""
+    rail_draft_stale: bool = False
+    rail_override_note: str = ""
     question_reason: str = ""
     notes: list[str] = field(default_factory=list)
     posteriors: dict[str, float] | None = None
     bayesian_drivers: dict[str, list[dict[str, Any]]] | None = None
     raw_response: str = ""
     llm_calls: int = 0
+    out_of_ontology_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -255,43 +218,22 @@ class DraftResult:
 
     ok: bool
     patient_response: str
+    critique: str = ""
     status: str = "ok"
-    named_factors: list[str] = field(default_factory=list)
-    named_conditions: list[str] = field(default_factory=list)
     cited_chunk_ids: list[str] = field(default_factory=list)
     initial_failures: list[str] = field(default_factory=list)
     final_failures: list[str] = field(default_factory=list)
     repair_attempts: int = 0
     steps: list[AgentStep] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    wording_result: WordingRepairResult | None = None
     llm_calls: int = 0
     raw_response: str = ""
 
 
 # ---------------------------------------------------------------------------
-# Model invocation helpers
+# Helpers
 # ---------------------------------------------------------------------------
-
-
-def _call_model(
-    messages: list[dict[str, str]],
-    *,
-    schema: dict[str, Any],
-    model: Any = None,
-    max_new_tokens: int = DECIDE_MAX_NEW_TOKENS,
-    temperature: float = 0.1,
-    system_instruction: str | None = None,
-) -> str:
-    """Invoke injected ``model`` callable/object or default ``generate_from_messages``."""
-    return call_llm_model(
-        messages,
-        schema=schema,
-        model=model,
-        generate_fn=generate_from_messages,
-        unconfigured_error=lambda: ReasonerFailedError("error", "generator_not_configured"),
-        max_new_tokens=max_new_tokens,
-        temperature=temperature,
-        system_instruction=system_instruction,
-    )
 
 
 def _str_list(value: Any) -> list[str]:
@@ -305,22 +247,27 @@ def _str_list(value: Any) -> list[str]:
     return out
 
 
-# ---------------------------------------------------------------------------
-# Pure-Python Safety Rails (~90 lines)
-# ---------------------------------------------------------------------------
+def _raw_str_items(
+    mapping: Mapping[str, Any],
+    list_key: str,
+    singular_key: str,
+) -> list[str]:
+    out = _str_list(mapping.get(list_key))
+    singular = mapping.get(singular_key)
+    if isinstance(singular, str):
+        text = singular.strip()
+        if text and text not in out:
+            out.append(text)
+    elif isinstance(singular, list):
+        for text in _str_list(singular):
+            if text not in out:
+                out.append(text)
+    return out
 
 
-def condition_minimum_triage_level(
-    condition: str,
-    pack: DomainPack,
-) -> str:
-    """Return the minimum safe acuity floor for a canonical ontology condition."""
-    cond_cf = (condition or "").strip().casefold()
-    if any(c.casefold() == cond_cf for c in pack.time_critical_conditions):
-        return "emergency_care"
-    if any(c.casefold() == cond_cf for c in pack.other_high_acuity_conditions):
-        return "urgent_care"
-    return "routine_care"
+# ---------------------------------------------------------------------------
+# Pure-Python Safety Rails
+# ---------------------------------------------------------------------------
 
 
 def _reconstruct_factor_states(
@@ -387,10 +334,12 @@ def enforce_safety_rails(
     kg_board: Mapping[str, Any],
     pack: DomainPack | None = None,
     ontology: RedFlagOntology,
-    disposition_mode: str = "llm",
+    disposition_mode: str = "amie_kg",
     factor_states: Mapping[str, str] | None = None,
     force_advise: bool = False,
     triage_floor_clamp: bool | None = None,
+    attempt: int = 1,
+    out_of_ontology_events: list[dict[str, Any]] | None = None,
 ) -> DecideOutcome:
     """Thin deterministic safety and KG-provenance rails over Step 2 output."""
     active_pack = pack if pack is not None else get_domain_pack()
@@ -399,6 +348,9 @@ def enforce_safety_rails(
         bool(settings.triage_floor_clamp)
         if triage_floor_clamp is None
         else bool(triage_floor_clamp)
+    )
+    ooo_events: list[dict[str, Any]] = (
+        out_of_ontology_events if out_of_ontology_events is not None else []
     )
     bundling_allowed = bool(kg_board.get("bundling_allowed", True))
     kg_gaps = [g for g in (kg_board.get("kg_gaps") or ()) if isinstance(g, Mapping)]
@@ -427,7 +379,9 @@ def enforce_safety_rails(
 
     thought = str(raw_decision.get("thought") or "").strip()
     rationale = str(raw_decision.get("rationale") or "").strip()
-    decision = str(raw_decision.get("decision") or "").strip().casefold()
+    raw_draft = str(raw_decision.get("draft_response") or "").strip()
+    raw_decision_val = str(raw_decision.get("decision") or "").strip().casefold()
+    decision = raw_decision_val
     notes: list[str] = []
     auto_converted_from_ask = False
 
@@ -438,6 +392,31 @@ def enforce_safety_rails(
         notes.append("rail_override:force_advise")
 
     cond_by_cf = {c.casefold(): c for c in ontology.condition_set()}
+    all_factors_cf = {f.casefold() for f in ontology.all_factors}
+
+    raw_target_factors = _raw_str_items(raw_decision, "target_factors", "target_factor")
+    raw_target_slots = _str_list(raw_decision.get("target_slots"))
+    raw_target_conditions = _raw_str_items(
+        raw_decision, "target_conditions", "target_condition"
+    )
+    for raw_fac in raw_target_factors:
+        if raw_fac.casefold() not in all_factors_cf:
+            ooo_events.append(
+                {
+                    "stage": "step2_target_factor",
+                    "name": raw_fac,
+                    "attempt": attempt,
+                }
+            )
+    for raw_cond_target in raw_target_conditions:
+        if raw_cond_target.casefold() not in cond_by_cf:
+            ooo_events.append(
+                {
+                    "stage": "step2_target_condition",
+                    "name": raw_cond_target,
+                    "attempt": attempt,
+                }
+            )
 
     # Rail 2: Validate ask targets against unasked askable ontology factors,
     # open_hpi_slots, and combined bundling cap; compute auditable neighborhood state.
@@ -465,7 +444,7 @@ def enforce_safety_rails(
         max_targets = 3 if bundling_allowed else 1
 
         valid_factors: list[str] = []
-        for raw_fac in _str_list(raw_decision.get("target_factors")):
+        for raw_fac in raw_target_factors:
             canon = askable_by_cf.get(raw_fac.casefold())
             if canon and canon not in valid_factors:
                 valid_factors.append(canon)
@@ -475,7 +454,7 @@ def enforce_safety_rails(
                 notes.append("rail_clamp:single_factor")
 
         valid_slots: list[str] = []
-        for raw_slot in _str_list(raw_decision.get("target_slots")):
+        for raw_slot in raw_target_slots:
             canon_slot = slot_by_cf.get(raw_slot.casefold())
             if canon_slot and canon_slot not in valid_slots:
                 valid_slots.append(canon_slot)
@@ -524,7 +503,7 @@ def enforce_safety_rails(
                 }
 
             valid_conditions: list[str] = []
-            for raw_cond in _str_list(raw_decision.get("target_conditions")):
+            for raw_cond in raw_target_conditions:
                 canon_c = cond_by_cf.get(raw_cond.casefold())
                 if canon_c and canon_c not in valid_conditions:
                     valid_conditions.append(canon_c)
@@ -570,6 +549,34 @@ def enforce_safety_rails(
                 q_reason = "amie_kg:ask_factor"
             else:
                 q_reason = "amie_kg:ask_slot"
+
+            raw_factors_norm = list(dict.fromkeys(f.casefold() for f in raw_target_factors))
+            valid_factors_norm = [f.casefold() for f in valid_factors]
+            raw_slots_norm = list(dict.fromkeys(s.casefold() for s in raw_target_slots))
+            valid_slots_norm = [s.casefold() for s in valid_slots]
+            targets_mutated = (
+                valid_factors_norm != raw_factors_norm
+                or valid_slots_norm != raw_slots_norm
+            )
+            if targets_mutated:
+                target_parts: list[str] = []
+                if valid_factors:
+                    target_parts.append("KG factor(s): " + ", ".join(valid_factors))
+                if valid_slots:
+                    target_parts.append("HPI slot(s): " + ", ".join(valid_slots))
+                targets_desc = "; ".join(target_parts) if target_parts else "(none)"
+                rail_draft_stale = True
+                effective_draft = ""
+                rail_override_note = (
+                    "Safety rails modified the Step 2 ask targets "
+                    "(dropped invalid/recorded targets, applied the bundling cap, or applied fallback selection). "
+                    f"Ask ONLY about {targets_desc}."
+                )
+            else:
+                rail_draft_stale = False
+                effective_draft = raw_draft
+                rail_override_note = ""
+
             return DecideOutcome(
                 decision="ask",
                 thought=thought,
@@ -580,22 +587,38 @@ def enforce_safety_rails(
                 bundle_condition=bundle_cond,
                 cited_factors=cited_factors,
                 rationale=rationale,
+                draft_response=effective_draft,
+                rail_draft_stale=rail_draft_stale,
+                rail_override_note=rail_override_note,
                 question_reason=q_reason,
                 notes=notes,
                 posteriors=bayesian_posteriors,
                 bayesian_drivers=bayesian_drivers,
+                out_of_ontology_events=[dict(ev) for ev in ooo_events],
             )
 
     # Rail 3: Validate advise provenance and condition minimum triage floor.
-    # In Bayesian mode (Dec 17 design), the LLM reasons with advisory posteriors/drivers
+    # In advisory Bayesian mode, the LLM reasons with advisory posteriors/drivers
     # in Step 2 rather than being overridden by miss-cost thresholds; posteriors and
     # drivers are preserved on the outcome for audit/session logging only.
+    decision_flipped = raw_decision_val != "advise"
+    cond_autofilled = False
+    level_autofilled = False
+
     raw_level = str(raw_decision.get("triage_level") or "").strip()
     if raw_level.casefold() == "none":
         raw_level = ""
     raw_cond = str(raw_decision.get("concluded_condition") or "").strip()
     canon_cond = cond_by_cf.get(raw_cond.casefold())
     if canon_cond is None:
+        if raw_cond:
+            ooo_events.append(
+                {
+                    "stage": "step2_concluded_condition",
+                    "name": raw_cond,
+                    "attempt": attempt,
+                }
+            )
         if auto_converted_from_ask:
             ddx = kg_board.get("working_ddx") or ()
             fallback_cond = (
@@ -604,47 +627,72 @@ def enforce_safety_rails(
                 else active_pack.default_condition
             )
             canon_cond = cond_by_cf.get(fallback_cond.casefold(), active_pack.default_condition)
+            cond_autofilled = True
         else:
             raise InvalidDecisionError(f"invalid_concluded_condition:{raw_cond!r}")
 
     if raw_level not in VALID_ADVICE_LEVELS:
         if auto_converted_from_ask:
             raw_level = condition_minimum_triage_level(canon_cond, active_pack)
+            level_autofilled = True
         else:
             raise InvalidDecisionError(f"invalid_triage_level:{raw_level!r}")
 
-    floor_level = condition_minimum_triage_level(canon_cond, active_pack)
-    below_floor = _triage_rank(raw_level) < _triage_rank(floor_level)
-    if below_floor and clamp_enabled:
-        clamped = True
-        effective_level = floor_level
-        escalated = False
-        notes.append(f"rail_override:triage_floor_clamped:{raw_level}->{floor_level}")
-    elif below_floor:
-        clamped = False
-        effective_level = raw_level
-        escalated = False
-        notes.append(f"ablation:triage_floor_clamp_bypassed:{raw_level}<{floor_level}")
+    floor_res = apply_triage_floor_rail(
+        None,
+        concluded_condition=canon_cond,
+        raw_triage_level=raw_level,
+        pack=active_pack,
+        triage_floor_clamp=clamp_enabled,
+    )
+    if floor_res.note:
+        notes.append(floor_res.note)
+
+    override_parts: list[str] = []
+    if decision_flipped:
+        override_parts.append("Safety rails flipped the Step 2 decision from ask to advise.")
+    if cond_autofilled:
+        override_parts.append(f"Concluded condition was auto-filled to {canon_cond}.")
+    if level_autofilled:
+        override_parts.append(f"Triage level was set to {floor_res.effective_level}.")
+    if floor_res.clamped:
+        override_parts.append(
+            f"Triage level was clamped upward from {floor_res.agent_level} "
+            f"to {floor_res.effective_level} (minimum safe floor for {canon_cond})."
+        )
+
+    if override_parts:
+        rail_draft_stale = True
+        effective_draft = ""
+        rail_override_note = (
+            " ".join(override_parts)
+            + f" Write a fresh advise response for concluded_condition={canon_cond} "
+            f"with triage_level={floor_res.effective_level}."
+        )
     else:
-        clamped = False
-        effective_level = raw_level
-        escalated = _triage_rank(raw_level) > _triage_rank(floor_level)
+        rail_draft_stale = False
+        effective_draft = raw_draft
+        rail_override_note = ""
 
     return DecideOutcome(
         decision="advise",
         thought=thought,
         concluded_condition=canon_cond,
-        triage_level=effective_level,
-        graph_minimum_triage_level=floor_level,
-        agent_triage_level=raw_level,
-        triage_escalated_by_agent=escalated,
-        agent_below_floor_clamped=clamped,
+        triage_level=floor_res.effective_level,
+        graph_minimum_triage_level=floor_res.floor_level,
+        agent_triage_level=floor_res.agent_level,
+        triage_escalated_by_agent=floor_res.escalated,
+        agent_below_floor_clamped=floor_res.clamped,
         cited_factors=cited_factors,
         rationale=rationale,
+        draft_response=effective_draft,
+        rail_draft_stale=rail_draft_stale,
+        rail_override_note=rail_override_note,
         question_reason="amie_kg:advise_bayesian" if mode == "bayesian" else "amie_kg:advise",
         notes=notes,
         posteriors=bayesian_posteriors,
         bayesian_drivers=bayesian_drivers,
+        out_of_ontology_events=[dict(ev) for ev in ooo_events],
     )
 
 
@@ -679,6 +727,14 @@ def decide_next_action(
     )
     pending = pending_disposition_from_state(state) if closing_confirmed else None
     if pending is not None:
+        clamped = bool(pending.get("agent_below_floor_clamped", False))
+        escalated = bool(pending.get("triage_escalated_by_agent", False))
+        override_note = str(pending.get("rail_override_note") or "").strip()
+        saved_draft = (
+            ""
+            if (clamped or override_note)
+            else str(pending.get("draft_response") or "").strip()
+        )
         return DecideOutcome(
             decision="advise",
             thought=pending["thought"],
@@ -686,12 +742,19 @@ def decide_next_action(
             triage_level=pending["triage_level"],
             graph_minimum_triage_level=pending["graph_minimum_triage_level"],
             agent_triage_level=pending["agent_triage_level"],
+            triage_escalated_by_agent=escalated,
+            agent_below_floor_clamped=clamped,
             cited_factors=list(pending["cited_factors"]),
             rationale=pending["rationale"],
+            draft_response=saved_draft,
+            rail_draft_stale=bool(override_note),
+            rail_override_note=override_note,
             question_reason=(
                 "amie_kg:advise_bayesian" if mode == "bayesian" else "amie_kg:advise"
             ),
             notes=["closing_prompt:locked_pending"],
+            posteriors=pending.get("posteriors"),
+            bayesian_drivers=pending.get("bayesian_drivers"),
             llm_calls=0,
         )
 
@@ -705,114 +768,98 @@ def decide_next_action(
         force_advise=force_advise,
     )
 
-    last_raw = ""
-    last_error = ""
-    outcome: DecideOutcome | None = None
-    attempts = 0
-    max_attempts = 2
-    decide_retry_reasons: list[str] = []
+    out_of_ontology_events: list[dict[str, Any]] = []
+    step2_notes: list[str] = []
+    valid_conds = ", ".join(ontology.conditions)
 
-    while attempts < max_attempts:
-        attempts += 1
-        try:
-            last_raw = _call_model(
-                messages,
-                schema=DECIDE_SCHEMA,
-                model=model,
-                max_new_tokens=DECIDE_MAX_NEW_TOKENS,
-                temperature=0.1,
-                system_instruction=system_instruction,
-            )
-        except ReasonerFailedError:
-            raise
-        except GenerationEmptyError as exc:
-            if attempts < max_attempts:
-                _log.warning(
-                    "amie_kg decide empty/truncated generation on attempt %d; retrying once: %s",
-                    attempts,
-                    exc,
-                )
-                last_error = "generation_empty_or_truncated"
-                decide_retry_reasons.append(last_error)
-                messages = [
-                    *messages,
-                    {"role": "assistant", "content": "(truncated)"},
-                    {
-                        "role": "user",
-                        "content": (
-                            "Your previous response was empty or hit the output token limit. "
-                            "Return ONLY one concise valid JSON object matching DECIDE_SCHEMA "
-                            "with a 1-2 sentence thought."
-                        ),
-                    },
-                ]
-                continue
-            raise ReasonerFailedError(
-                "error",
-                f"decide_llm_error: {exc}",
-                raw_response=last_raw[:500],
-                attempts=attempts,
-                retry_reasons=decide_retry_reasons,
-            ) from exc
-        except Exception as exc:
-            _log.warning("amie_kg decide model call failed (attempt %d): %s", attempts, exc)
-            raise ReasonerFailedError(
-                "error",
-                f"decide_llm_error: {exc}",
-                raw_response=last_raw[:500],
-                attempts=attempts,
-                retry_reasons=decide_retry_reasons,
-            ) from exc
-
-        parsed = _first_json_object(last_raw or "")
+    def _validate_decide(parsed: dict[str, Any] | None) -> tuple[bool, Any]:
+        current_attempt = 1 + len(step2_notes)
         if not isinstance(parsed, dict):
-            last_error = "malformed_json"
-        else:
-            try:
-                outcome = enforce_safety_rails(
-                    parsed,
-                    kg_board=kg_board,
-                    pack=active_pack,
-                    ontology=ontology,
-                    disposition_mode=mode,
-                    factor_states=state.get("factor_states"),
-                    force_advise=force_advise,
-                    triage_floor_clamp=triage_floor_clamp_enabled(state),
-                )
-                outcome.raw_response = last_raw
-                outcome.llm_calls = attempts
-                break
-            except BayesianNotConfiguredError:
-                raise
-            except InvalidDecisionError as exc:
-                last_error = str(exc)
-
-        if attempts < max_attempts:
-            decide_retry_reasons.append(last_error)
-            _log.info("amie_kg decide invalid (%s) on attempt %d; retrying once", last_error, attempts)
-            valid_conds = ", ".join(ontology.conditions)
-            retry_msg = (
-                f"Your previous reply was invalid ({last_error}). "
-                "Return ONLY one valid JSON object matching DECIDE_SCHEMA. "
-                f'When decision="advise", concluded_condition MUST be one of: {valid_conds}, '
-                'and triage_level MUST be "routine_care", "urgent_care", or "emergency_care".'
+            return False, "malformed_json"
+        try:
+            cand = enforce_safety_rails(
+                parsed,
+                kg_board=kg_board,
+                pack=active_pack,
+                ontology=ontology,
+                disposition_mode=mode,
+                factor_states=state.get("factor_states"),
+                force_advise=force_advise,
+                triage_floor_clamp=triage_floor_clamp_enabled(state),
+                attempt=current_attempt,
+                out_of_ontology_events=out_of_ontology_events,
             )
-            messages = [
-                *messages,
-                {"role": "assistant", "content": (last_raw[:600] if last_raw else "(empty)")},
-                {"role": "user", "content": retry_msg},
-            ]
+            return True, cand
+        except BayesianNotConfiguredError:
+            raise
+        except InvalidDecisionError as exc:
+            return False, str(exc)
 
-    if outcome is None:
-        raise ReasonerFailedError(
-            "invalid_commit",
-            f"decide_failed:{last_error}",
-            raw_response=last_raw[:500],
-            attempts=attempts,
-            retry_reasons=decide_retry_reasons,
+    def _invalid_retry_prompt(err_tag: str, _parsed: dict[str, Any] | None) -> str:
+        return (
+            f"Your previous reply was invalid ({err_tag}). "
+            "Return ONLY one valid JSON object matching DECIDE_SCHEMA. "
+            f'When decision="advise", concluded_condition MUST be one of: {valid_conds}, '
+            'and triage_level MUST be "routine_care", "urgent_care", or "emergency_care".'
         )
 
-    for reason in decide_retry_reasons:
+    try:
+        json_res = invoke_structured_json(
+            messages,
+            schema=DECIDE_SCHEMA,
+            validator=_validate_decide,
+            model=model,
+            generate_fn=generate_from_messages,
+            unconfigured_error=lambda: ReasonerFailedError(
+                "error", "generator_not_configured"
+            ),
+            max_new_tokens=DECIDE_MAX_NEW_TOKENS,
+            temperature=0.1,
+            system_instruction=system_instruction,
+            max_attempts=2,
+            empty_retry_prompt=(
+                "Your previous response was empty or hit the output token limit. "
+                "Return ONLY one concise valid JSON object matching DECIDE_SCHEMA "
+                "with a 1-2 sentence thought."
+            ),
+            invalid_retry_prompt=_invalid_retry_prompt,
+            notes=step2_notes,
+            retry_note="step2_retry",
+            step_label="step2",
+            passthrough_exceptions=(ReasonerFailedError, BayesianNotConfiguredError),
+        )
+    except ReasonerFailedError as exc:
+        if out_of_ontology_events and not exc.out_of_ontology_events:
+            exc.out_of_ontology_events = [dict(ev) for ev in out_of_ontology_events]
+        raise
+
+    retry_reasons = list(json_res.retry_reasons[: max(0, json_res.attempts - 1)])
+
+    if not json_res.ok or not isinstance(json_res.value, DecideOutcome):
+        if json_res.error_kind in {"empty", "exception"} and json_res.exception is not None:
+            raise ReasonerFailedError(
+                "error",
+                f"decide_llm_error: {json_res.exception}",
+                raw_response=json_res.raw[:500],
+                attempts=json_res.attempts,
+                retry_reasons=retry_reasons,
+                out_of_ontology_events=out_of_ontology_events,
+            ) from json_res.exception
+        last_err = json_res.retry_reasons[-1] if json_res.retry_reasons else json_res.error
+        raise ReasonerFailedError(
+            "invalid_commit",
+            f"decide_failed:{last_err}",
+            raw_response=json_res.raw[:500],
+            attempts=json_res.attempts,
+            retry_reasons=retry_reasons,
+            out_of_ontology_events=out_of_ontology_events,
+        )
+
+    outcome: DecideOutcome = json_res.value
+    outcome.raw_response = json_res.raw
+    outcome.llm_calls = json_res.attempts
+    outcome.out_of_ontology_events = [dict(ev) for ev in out_of_ontology_events]
+    for reason in retry_reasons:
         outcome.notes.append(f"step2_retry:{reason}")
 
     if outcome.decision == "advise" and offer_closing_prompt(state):
@@ -828,12 +875,16 @@ def decide_next_action(
             agent_below_floor_clamped=outcome.agent_below_floor_clamped,
             cited_factors=list(outcome.cited_factors),
             rationale=outcome.rationale,
+            draft_response=outcome.draft_response,
+            rail_draft_stale=outcome.rail_draft_stale,
+            rail_override_note=outcome.rail_override_note,
             question_reason=CLOSING_SYMPTOM_PROMPT,
             notes=[*outcome.notes, "closing_prompt:offered"],
             posteriors=outcome.posteriors,
             bayesian_drivers=outcome.bayesian_drivers,
             raw_response=outcome.raw_response,
             llm_calls=outcome.llm_calls,
+            out_of_ontology_events=[dict(ev) for ev in outcome.out_of_ontology_events],
         )
 
     return outcome
@@ -842,13 +893,6 @@ def decide_next_action(
 # ---------------------------------------------------------------------------
 # Grounding, RAG, Trace & Disposition Brief helpers for Step 3
 # ---------------------------------------------------------------------------
-
-
-def _max_reply_chars(*, is_ask: bool, num_factors: int = 0) -> int:
-    base = int(settings.route_max_reply_chars)
-    if is_ask and num_factors > 1:
-        return min(3200, max(base, 600 + 160 * num_factors))
-    return base
 
 
 def _sanitize_checklist_text_for_grounding(
@@ -928,58 +972,6 @@ def _explored_gap_factors(kg_board: Mapping[str, Any]) -> list[str]:
     return explored
 
 
-def _ask_recommends_urgent(text: str) -> bool:
-    return any(phrase_is_affirmative(text, phrase) for phrase in _ASK_URGENT_PHRASES)
-
-
-def _verify_ask_draft(
-    text: str,
-    *,
-    outcome: DecideOutcome,
-    kg_board: Mapping[str, Any],
-    grounding_notes: str,
-    ontology: RedFlagOntology | None = None,
-    pack: DomainPack | None = None,
-    clarification_packet: str = "",
-) -> list[str]:
-    if not (text or "").strip():
-        return ["missing_patient_response"]
-    failures: list[str] = []
-    max_chars = _max_reply_chars(is_ask=True, num_factors=len(outcome.target_factors))
-    if len(text) > max_chars:
-        failures.append(f"too_long:{max_chars}")
-    if patient_text_banned(text, pack=pack):
-        failures.append("banned_patient_phrase")
-    if question_recommends_care(text, pack=pack) or _ask_recommends_urgent(text):
-        failures.append("ask_recommends_care")
-
-    confirmed = [str(f) for f in (kg_board.get("confirmed_factors") or ())]
-    denied = [str(f) for f in (kg_board.get("denied_factors") or ())]
-    explored = list(dict.fromkeys([*_explored_gap_factors(kg_board), *outcome.target_factors]))
-    ask_paths = [*_working_ddx_path_lines(kg_board), *outcome.target_factors]
-    if clarification_packet:
-        ask_paths.append(clarification_packet)
-
-    provenance_text = text
-    if len(outcome.target_factors) > 1:
-        provenance_text = "\n".join(
-            line for line in text.splitlines() if not _BULLET_LINE_RE.match(line)
-        )
-    failures.extend(
-        intake_provenance_failures(
-            provenance_text,
-            observed_factors=confirmed,
-            denied_factors=denied,
-            explored_factors=explored,
-            path_lines=ask_paths,
-            checklist_notes=grounding_notes,
-            ontology=ontology,
-            pack=pack,
-        )
-    )
-    return list(dict.fromkeys(failures))
-
-
 def _join_and_labels(items: Sequence[str]) -> str:
     cleaned = [str(item or "").strip() for item in items if str(item or "").strip()]
     if not cleaned:
@@ -1052,56 +1044,6 @@ def build_decide_reasoning_steps(
         steps.append({"title": "Final assessment", "summary": final_text})
 
     return steps
-
-
-def _verify_advise_draft(
-    text: str,
-    *,
-    brief: dict[str, Any],
-    kg_board: Mapping[str, Any],
-    grounding_notes: str,
-    cited_chunk_ids: Sequence[str],
-    valid_chunk_ids: frozenset[str],
-    ontology: RedFlagOntology | None = None,
-    pack: DomainPack | None = None,
-) -> list[str]:
-    if not (text or "").strip():
-        return ["missing_patient_response"]
-    failures = advice_failures(
-        text,
-        brief=brief,
-        checklist_notes=grounding_notes,
-        ontology=ontology,
-        pack=pack,
-    )
-    max_chars = _max_reply_chars(is_ask=False)
-    if len(text) > max_chars:
-        failures.append(f"too_long:{max_chars}")
-
-    confirmed = [str(f) for f in (kg_board.get("confirmed_factors") or ())]
-    denied = [str(f) for f in (kg_board.get("denied_factors") or ())]
-    explored = _explored_gap_factors(kg_board)
-    ground_paths = [
-        *_working_ddx_path_lines(kg_board),
-        str(brief.get("primary_condition") or ""),
-        *confirmed,
-    ]
-    failures.extend(
-        intake_provenance_failures(
-            text,
-            observed_factors=confirmed,
-            denied_factors=denied,
-            explored_factors=explored,
-            path_lines=ground_paths,
-            checklist_notes=grounding_notes,
-            ontology=ontology,
-            pack=pack,
-        )
-    )
-    for cid in cited_chunk_ids:
-        if cid not in valid_chunk_ids:
-            failures.append(f"invalid_chunk_id:{cid}")
-    return list(dict.fromkeys(failures))
 
 
 def _write_posteriors_on_graph(
@@ -1232,7 +1174,7 @@ def _prepare_advise_artifacts(
             payload["bayesian_primary_condition"] = outcome.concluded_condition
             payload["bayesian_triage_level"] = outcome.triage_level
         else:
-            payload["inference"] = "llm"
+            payload["inference"] = mode
         state["graph_traversal"] = payload
         state["candidate_conditions"] = list(concluded_trace.candidate_conditions)
         state["matched_factors"] = list(concluded_trace.matched_factors)
@@ -1286,7 +1228,7 @@ def _prepare_advise_artifacts(
 
 
 # ---------------------------------------------------------------------------
-# AMIE Step 3 — Draft & Verify
+# AMIE Step 3 — Critique & Refine + Verify
 # ---------------------------------------------------------------------------
 
 
@@ -1302,30 +1244,53 @@ def draft_and_verify_reply(
     valid_chunk_ids: frozenset[str] = frozenset(),
     model: Any = None,
 ) -> DraftResult:
-    """Draft the Step 3 JSON reply and verify/repair with ``wording_checks``."""
+    """Critique & refine the Step 2 draft and verify/repair with KG provenance rails."""
     active_pack = pack if pack is not None else pack_from_state(state)
     system_instruction = active_pack.load_system_instruction()
     is_advise = outcome.decision == "advise"
-    schema = DRAFT_ADVISE_SCHEMA if is_advise else DRAFT_ASK_SCHEMA
     grounding_notes = _build_grounding_notes(
         state,
         kg_board,
         ontology,
         pack=active_pack,
     )
-    clarification_packet = ""
+    effective_max_chars = max_reply_chars(
+        decision=outcome.decision,
+        num_targets=len(outcome.target_factors),
+    )
 
+    effective_valid_chunks: set[str] = {
+        str(cid).strip() for cid in valid_chunk_ids if str(cid).strip()
+    }
+    for match in chunk_matches:
+        cid = str(
+            match.get("chunk_id")
+            if isinstance(match, Mapping)
+            else getattr(match, "chunk_id", "")
+            or ""
+        ).strip()
+        if cid:
+            effective_valid_chunks.add(cid)
+    sorted_valid_chunk_ids = sorted(effective_valid_chunks)
+    expect_chunk_ids = bool(is_advise and chunk_matches)
+
+    clarification_packet = ""
     if is_advise:
         assert brief is not None
-        messages = build_draft_advise_messages(
+        messages = build_kg_critique_messages(
             state,
             kg_board=kg_board,
+            decision="advise",
+            draft_response=outcome.draft_response,
+            rail_override_note=outcome.rail_override_note,
             concluded_condition=outcome.concluded_condition,
             triage_level=outcome.triage_level,
             cited_factors=outcome.cited_factors,
             rationale=outcome.rationale,
+            ontology=ontology,
             pack=active_pack,
             chunk_matches=chunk_matches,
+            max_chars=effective_max_chars,
         )
     else:
         patient_q = str(state.get("patient_question") or "").strip()
@@ -1344,9 +1309,12 @@ def draft_and_verify_reply(
                 asked_factors=prior_asked,
                 target_factors=outcome.target_factors,
             )
-        messages = build_draft_ask_messages(
+        messages = build_kg_critique_messages(
             state,
             kg_board=kg_board,
+            decision="ask",
+            draft_response=outcome.draft_response,
+            rail_override_note=outcome.rail_override_note,
             target_factors=outcome.target_factors,
             target_slots=outcome.target_slots,
             ontology=ontology,
@@ -1354,170 +1322,156 @@ def draft_and_verify_reply(
             patient_question=patient_q,
             clarification_packet=clarification_packet,
             graph_client=graph_client,
+            max_chars=effective_max_chars,
         )
 
-    max_repairs = max(0, int(settings.route_max_repair_calls))
-    max_attempts = 1 + max_repairs
-    steps: list[AgentStep] = []
-    initial_failures: list[str] = []
-    last_failures: list[str] = []
-    last_raw = ""
-    llm_calls = 0
+    confirmed = [str(f) for f in (kg_board.get("confirmed_factors") or ())]
+    denied = [str(f) for f in (kg_board.get("denied_factors") or ())]
+    explored_base = _explored_gap_factors(kg_board)
+    ddx_paths = _working_ddx_path_lines(kg_board)
 
-    for attempt in range(max_attempts):
-        llm_calls += 1
-        try:
-            last_raw = _call_model(
-                messages,
-                schema=schema,
-                model=model,
-                max_new_tokens=DRAFT_MAX_NEW_TOKENS,
-                temperature=0.2 if is_advise else 0.4,
-                system_instruction=system_instruction,
-            )
-        except ReasonerFailedError:
-            raise
-        except GenerationEmptyError as exc:
-            failures = ["invalid_json"]
-            if attempt == 0:
-                initial_failures = list(failures)
-            last_failures = list(failures)
-            steps.append(
-                AgentStep(
-                    step=attempt + 1,
-                    raw=last_raw,
-                    status=("wording_failed" if attempt == max_attempts - 1 else "repair"),
-                    thought=str(exc)[:200],
-                )
-            )
-            if attempt + 1 < max_attempts:
-                messages = build_repair_messages(
-                    messages,
-                    previous_raw="(truncated)",
-                    failures=["invalid_json"],
-                    mode="advise" if is_advise else "ask",
-                    triage_level=outcome.triage_level if is_advise else "",
-                    valid_chunk_ids=sorted(valid_chunk_ids),
-                    pack=active_pack,
-                )
-                continue
-            return DraftResult(
-                ok=False,
-                patient_response="",
-                status="error",
-                initial_failures=initial_failures,
-                final_failures=[f"draft_llm_error:{exc}"],
-                repair_attempts=attempt,
-                steps=steps,
-                llm_calls=llm_calls,
-                raw_response=last_raw,
-            )
-        except Exception as exc:
-            _log.warning("amie_kg draft model call failed (attempt %d): %s", attempt + 1, exc)
-            return DraftResult(
-                ok=False,
-                patient_response="",
-                status="error",
-                initial_failures=initial_failures,
-                final_failures=[f"draft_llm_error:{exc}"],
-                repair_attempts=attempt,
-                steps=steps,
-                llm_calls=llm_calls,
-                raw_response=last_raw,
-            )
-
-        parsed = _first_json_object(last_raw or "")
-        if not isinstance(parsed, dict):
-            failures = ["invalid_json"]
-            text = ""
-            named_factors: list[str] = []
-            named_conditions: list[str] = []
-            cited_chunks: list[str] = []
-        else:
-            raw_text = parsed.get("patient_response")
-            text = raw_text.strip() if isinstance(raw_text, str) else ""
-            named_factors = _str_list(parsed.get("named_factors"))
-            named_conditions = _str_list(parsed.get("named_conditions"))
-            cited_chunks = _str_list(parsed.get("cited_chunk_ids")) if is_advise else []
-            if is_advise:
-                assert brief is not None
-                failures = _verify_advise_draft(
-                    text,
+    def _kg_extra_checker(
+        candidate_text: str,
+        candidate_chunks: Sequence[str],
+    ) -> list[str]:
+        extra: list[str] = []
+        if is_advise:
+            assert brief is not None
+            extra.extend(
+                advice_failures(
+                    candidate_text,
                     brief=brief,
-                    kg_board=kg_board,
-                    grounding_notes=grounding_notes,
-                    cited_chunk_ids=cited_chunks,
-                    valid_chunk_ids=valid_chunk_ids,
+                    checklist_notes=grounding_notes,
                     ontology=ontology,
                     pack=active_pack,
                 )
-            else:
-                failures = _verify_ask_draft(
-                    text,
-                    outcome=outcome,
-                    kg_board=kg_board,
-                    grounding_notes=grounding_notes,
+            )
+            ground_paths = [
+                *ddx_paths,
+                str(brief.get("primary_condition") or ""),
+                *confirmed,
+            ]
+            extra.extend(
+                intake_provenance_failures(
+                    candidate_text,
+                    observed_factors=confirmed,
+                    denied_factors=denied,
+                    explored_factors=explored_base,
+                    path_lines=ground_paths,
+                    checklist_notes=grounding_notes,
                     ontology=ontology,
                     pack=active_pack,
-                    clarification_packet=clarification_packet,
                 )
+            )
+            for cid in candidate_chunks:
+                if cid not in effective_valid_chunks:
+                    extra.append(f"invalid_chunk_id:{cid}")
+        else:
+            explored = list(dict.fromkeys([*explored_base, *outcome.target_factors]))
+            ask_paths = [*ddx_paths, *outcome.target_factors]
+            if clarification_packet:
+                ask_paths.append(clarification_packet)
+            provenance_text = candidate_text
+            if len(outcome.target_factors) > 1:
+                provenance_text = "\n".join(
+                    line
+                    for line in candidate_text.splitlines()
+                    if not _BULLET_LINE_RE.match(line)
+                )
+            extra.extend(
+                intake_provenance_failures(
+                    provenance_text,
+                    observed_factors=confirmed,
+                    denied_factors=denied,
+                    explored_factors=explored,
+                    path_lines=ask_paths,
+                    checklist_notes=grounding_notes,
+                    ontology=ontology,
+                    pack=active_pack,
+                )
+            )
+        return list(dict.fromkeys(extra))
 
-        if attempt == 0:
-            initial_failures = list(failures)
-        last_failures = list(failures)
+    action_args: dict[str, Any] = {}
+    if is_advise:
+        action_args = {
+            "concluded_condition": outcome.concluded_condition,
+            "triage_level": outcome.triage_level,
+        }
+    else:
+        action_args = {
+            "target_factors": list(outcome.target_factors),
+            "target_slots": list(outcome.target_slots),
+        }
+    if outcome.rail_draft_stale:
+        action_args["rail_draft_stale"] = True
 
-        step_status = (
-            ("recovered_after_repair" if attempt > 0 else "ok")
-            if not failures
-            else ("wording_failed" if attempt == max_attempts - 1 else "repair")
+    crit_res = run_critique_and_verify(
+        messages,
+        decision=outcome.decision,
+        triage_level=outcome.triage_level if is_advise else "",
+        pack=active_pack,
+        max_chars=effective_max_chars,
+        extra_checker=_kg_extra_checker,
+        expect_chunk_ids=expect_chunk_ids,
+        valid_chunk_ids=sorted_valid_chunk_ids,
+        action_arguments=action_args,
+        model=model,
+        generate_fn=generate_from_messages,
+        unconfigured_error=lambda: ReasonerFailedError(
+            "error", "generator_not_configured"
+        ),
+        system_instruction=system_instruction,
+        max_new_tokens=DRAFT_MAX_NEW_TOKENS,
+        temperature=0.2,
+        retry_note="step3_retry",
+        step_label="step3",
+        passthrough_exceptions=(ReasonerFailedError,),
+    )
+
+    wording = crit_res.wording_result
+    if crit_res.ok:
+        return DraftResult(
+            ok=True,
+            patient_response=crit_res.patient_response,
+            critique=crit_res.critique,
+            status=crit_res.status,
+            cited_chunk_ids=list(crit_res.cited_chunk_ids),
+            initial_failures=list(wording.initial_failures) if wording else [],
+            final_failures=[],
+            repair_attempts=crit_res.repair_attempts,
+            steps=list(crit_res.steps),
+            notes=list(crit_res.notes),
+            wording_result=wording,
+            llm_calls=crit_res.llm_calls,
+            raw_response=crit_res.raw_response,
         )
-        steps.append(
-            AgentStep(
-                step=attempt + 1,
-                raw=last_raw,
-                status=step_status,
-                thought=("; ".join(failures) if failures else None),
-            )
+
+    if wording is not None:
+        initial_failures = list(wording.initial_failures)
+        final_failures = list(wording.final_failures)
+    else:
+        initial_failures = ["invalid_json"]
+        final_failures = (
+            [f"draft_llm_error:{crit_res.detail}"]
+            if crit_res.detail
+            else ["invalid_json"]
         )
 
-        if not failures:
-            return DraftResult(
-                ok=True,
-                patient_response=text,
-                status="recovered_after_repair" if attempt > 0 else "ok",
-                named_factors=named_factors,
-                named_conditions=named_conditions,
-                cited_chunk_ids=cited_chunks,
-                initial_failures=initial_failures,
-                final_failures=[],
-                repair_attempts=attempt,
-                steps=steps,
-                llm_calls=llm_calls,
-                raw_response=last_raw,
-            )
-
-        if attempt + 1 < max_attempts:
-            messages = build_repair_messages(
-                messages,
-                previous_raw=last_raw[:800],
-                failures=failures,
-                mode="advise" if is_advise else "ask",
-                triage_level=outcome.triage_level if is_advise else "",
-                valid_chunk_ids=sorted(valid_chunk_ids),
-                pack=active_pack,
-            )
-
-    final_status = "invalid_reply" if last_failures == ["invalid_json"] else "wording_failed"
     return DraftResult(
         ok=False,
         patient_response="",
-        status=final_status,
+        critique=crit_res.critique,
+        status=crit_res.status,
+        cited_chunk_ids=[],
         initial_failures=initial_failures,
-        final_failures=last_failures,
-        repair_attempts=max_repairs,
-        steps=steps,
-        llm_calls=llm_calls,
-        raw_response=last_raw,
+        final_failures=final_failures,
+        repair_attempts=crit_res.repair_attempts,
+        steps=list(crit_res.steps),
+        notes=list(crit_res.notes),
+        wording_result=wording,
+        llm_calls=crit_res.llm_calls,
+        raw_response=crit_res.raw_response,
     )
 
 
@@ -1644,6 +1598,10 @@ def _record_decide_on_trace(trace: AgentTrace, outcome: DecideOutcome) -> None:
     trace.triage_escalated_by_agent = bool(outcome.triage_escalated_by_agent)
     trace.agent_below_floor_clamped = bool(outcome.agent_below_floor_clamped)
     trace.agent_triage_reason = outcome.rationale
+    if outcome.out_of_ontology_events:
+        trace.out_of_ontology_events.extend(
+            dict(ev) for ev in outcome.out_of_ontology_events
+        )
 
 
 def _fail_closed(
@@ -1653,6 +1611,7 @@ def _fail_closed(
     status: str,
     detail: str = "",
     failures: Sequence[str] = (),
+    wording_check: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     trace.status = status  # type: ignore[assignment]
     trace.stop_reason = status
@@ -1672,11 +1631,15 @@ def _fail_closed(
     state["asked_bundle_condition"] = None
     state["evidence"] = []
     state["reasoning_steps"] = []
-    state["wording_check"] = {
-        "passed": False,
-        "failures": list(failures),
-        "fallback": False,
-    }
+    state["wording_check"] = (
+        dict(wording_check)
+        if wording_check is not None
+        else {
+            "passed": False,
+            "failures": list(failures),
+            "fallback": False,
+        }
+    )
     state["agent_trace"] = trace.model_dump()
     return state
 
@@ -1729,6 +1692,10 @@ def reason_and_reply(
         trace.steps_taken += exc.attempts
         for reason in exc.retry_reasons:
             trace.notes.append(f"step2_retry:{reason}")
+        if exc.out_of_ontology_events:
+            trace.out_of_ontology_events.extend(
+                dict(ev) for ev in exc.out_of_ontology_events
+            )
         return _fail_closed(
             state,
             trace,
@@ -1776,23 +1743,23 @@ def reason_and_reply(
     trace.steps_taken += draft.llm_calls
     for step in draft.steps:
         _append_step(trace, step)
-    if draft.repair_attempts > 0:
-        trace.notes.append(f"step3_wording_repair:{draft.repair_attempts}")
-    if draft.initial_failures:
-        trace.notes.append("wording_failed:" + ",".join(draft.initial_failures))
+    if draft.notes:
+        trace.notes.extend(draft.notes)
+    wording_check_dict = (
+        build_wording_check_dict(draft.wording_result)
+        if draft.wording_result is not None
+        else None
+    )
     if not draft.ok:
-        if draft.final_failures:
-            trace.notes.append("repair_failed:" + ",".join(draft.final_failures))
         return _fail_closed(
             state,
             trace,
             status=draft.status,
             detail=draft.raw_response[:500],
             failures=draft.final_failures,
+            wording_check=wording_check_dict,
         )
 
-    trace.named_factors = list(draft.named_factors)
-    trace.named_conditions = list(draft.named_conditions)
     trace.cited_chunk_ids = list(draft.cited_chunk_ids)
     for cid in draft.cited_chunk_ids:
         if cid not in trace.used_chunk_ids:
@@ -1807,11 +1774,15 @@ def reason_and_reply(
     state["safety_reason"] = None
     state["escalated"] = False
     state["closing_prompt"] = False
-    state["wording_check"] = {
-        "passed": True,
-        "failures": list(draft.initial_failures),
-        "fallback": False,
-    }
+    state["wording_check"] = (
+        wording_check_dict
+        if wording_check_dict is not None
+        else {
+            "passed": True,
+            "failures": list(draft.initial_failures),
+            "fallback": False,
+        }
+    )
 
     if outcome.decision == "ask":
         release_closing_wait(state)
@@ -1870,13 +1841,12 @@ def reason_and_reply(
 __all__ = [
     "DECIDE_MAX_NEW_TOKENS",
     "DECIDE_SCHEMA",
-    "DRAFT_ADVISE_SCHEMA",
-    "DRAFT_ASK_SCHEMA",
     "DRAFT_MAX_NEW_TOKENS",
     "DecideOutcome",
     "DraftResult",
     "InvalidDecisionError",
     "ReasonerFailedError",
+    "build_critique_schema",
     "build_decide_reasoning_steps",
     "condition_minimum_triage_level",
     "decide_next_action",

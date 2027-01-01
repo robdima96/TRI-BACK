@@ -7,7 +7,7 @@ Single phrase-validation gate for all patient-visible surfaces in TRI-BACK:
   ensuring e.g. ``"don't rely on self-care"`` satisfies no-self-care rules.
 - Whole-token clinical abbreviation and jargon bans driven by the active
   :class:`~app.domains.base.DomainPack` (``knowledge graph``, ``ontology``;
-  ``ER``/``ED`` bounded so ordinary words like ``process`` never false-match)
+  ``CES`` and ``ER``/``ED`` bounded so ordinary words like ``process`` never false-match)
   and probability/percent bans.
 - Triage-acuity level obligations (:func:`advice_failures`) for ``routine_care``,
   ``urgent_care`` (same-day / today), and ``emergency_care`` (now / immediately /
@@ -373,17 +373,28 @@ def explain_advice_failures(
 def advice_failures(
     text: str,
     *,
-    brief: dict | None,
+    brief: dict | None = None,
+    triage_level: str | None = None,
     intake_summary: str | None = None,
     checklist_notes: str | None = None,
     ontology: RedFlagOntology | None = None,
     pack: DomainPack | None = None,
+    check_provenance: bool = True,
 ) -> list[str]:
     """Rules the draft broke. Empty means the draft may be sent."""
-    if advice_level_is_invalid(brief):
+    effective_brief = (
+        brief
+        if brief is not None
+        else (
+            {"minimum_triage_level": triage_level}
+            if triage_level is not None
+            else None
+        )
+    )
+    if advice_level_is_invalid(effective_brief):
         return ["invalid_level"]
     failures: list[str] = []
-    level = raw_advice_level(brief)
+    level = raw_advice_level(effective_brief)
     if level == "emergency_care":
         failures.extend(_emergency_failures(text))
     elif level == "urgent_care":
@@ -394,16 +405,17 @@ def advice_failures(
         failures.append("probability")
     if patient_text_banned(text, pack=pack):
         failures.append("banned_patient_phrase")
-    failures.extend(
-        _ungrounded_labels(
-            text,
-            brief=brief,
-            intake_summary=intake_summary,
-            checklist_notes=checklist_notes,
-            ontology=ontology,
-            pack=pack,
+    if check_provenance:
+        failures.extend(
+            _ungrounded_labels(
+                text,
+                brief=effective_brief,
+                intake_summary=intake_summary,
+                checklist_notes=checklist_notes,
+                ontology=ontology,
+                pack=pack,
+            )
         )
-    )
     return failures
 
 

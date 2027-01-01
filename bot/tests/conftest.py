@@ -30,8 +30,8 @@ _force_env("GENERATOR_DIR", "__pytest_no_generator__")
 _force_env("GENERATOR_BACKEND", "local")
 os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
 
-# LLM disposition & unranked graph inference in unit tests unless a test opts into bayesian.
-_force_env("DISPOSITION_MODE", "llm")
+# AMIE-KG disposition & unranked graph inference in unit tests unless a test opts into bayesian.
+_force_env("DISPOSITION_MODE", "amie_kg")
 _force_env("GRAPH_INFERENCE", "unranked")
 
 # Public-host API key must not break local chat route tests.

@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 
+import pytest
+
 from app.domains import (
     DEFAULT_DOMAIN_ID,
     PROFILE_SYMPTOM_SOURCE,
@@ -26,6 +28,11 @@ from app.services.graphrag.pack_paths import (
     DEFAULT_INVENTORY_PATH,
 )
 from app.services.wording_checks import has_banned_abbreviation
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def test_low_back_is_the_default_domain_pack():
@@ -215,12 +222,11 @@ def test_draft_ask_computes_clarification_packet_once(monkeypatch):
         ontology=ontology,
         model=lambda _m: json.dumps(
             {
+                "critique": "Answers the patient question plainly and asks the target question.",
                 "patient_response": (
                     "Saddle numbness means losing feeling where you would sit on a bicycle saddle. "
                     "Have you noticed any numbness in your groin or buttocks?"
                 ),
-                "named_factors": ["Saddle anaesthesia"],
-                "named_conditions": [],
             }
         ),
     )

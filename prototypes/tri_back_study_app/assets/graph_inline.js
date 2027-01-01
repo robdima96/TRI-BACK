@@ -1,14 +1,18 @@
-/* Study Arm 3 & Evaluation: Interactive GraphRAG traversal orchestrator.
- * Supports Basic (grouped radial), Tree (turn-by-turn narrowing), and Replay
- * (turn-by-turn scrubber) views, click-to-expand gray condition neighborhoods,
- * zoom controls, and a clickable Evidence & DOI Inspector Drawer.
+/* Study Arm 3 & Evaluation: Interactive GraphRAG traversal panel.
+ * Renders the grouped radial knowledge-graph view with click-to-expand gray
+ * condition neighborhoods, zoom controls, and a clickable Evidence & DOI
+ * Inspector Drawer.
  *
  * Presentation kernel: shared TriBackCy (colors, metrics, stylesheet, prepareElements).
+ *
+ * Archived Tree (turn-by-turn narrowing) and Replay (step-by-step scrubber)
+ * views are preserved in prototypes/tri_back_study_app/archive/graph_inline_multiview.js.
  */
 (function () {
   "use strict";
 
-  const VALID_STYLES = { basic: true, tree: true, replay: true };
+  // Archived multi-view style registry (see archive/graph_inline_multiview.js):
+  // const VALID_STYLES = { basic: true, tree: true, replay: true };
 
   const REL_LABELS = {
     RISK_FACTOR_FOR: "Risk factor for",
@@ -37,18 +41,6 @@
       return cleaned;
     }
     return "";
-  }
-
-  function coerceTurn(value, fallback) {
-    const n = Number(value);
-    if (Number.isFinite(n) && n >= 1) {
-      return Math.floor(n);
-    }
-    return fallback;
-  }
-
-  function isConcludedConditionData(d) {
-    return d && d.nodeType === "Condition" && d.scope !== "other";
   }
 
   function formatRelLabel(rel) {
@@ -156,62 +148,6 @@
     return '<div class="citation-list">' + cards + "</div>";
   }
 
-  function computeTimelineMeta(payload, allElements) {
-    const rawTl = Array.isArray(payload && payload.turnTimeline)
-      ? payload.turnTimeline
-      : [];
-    const byTurn = Object.create(null);
-    let maxTurn = 0;
-
-    rawTl.forEach(function (entry, idx) {
-      if (!entry || typeof entry !== "object") return;
-      const t = coerceTurn(entry.turn, idx + 1);
-      if (t > maxTurn) maxTurn = t;
-      byTurn[t] = {
-        turn: t,
-        recordedFactors: Array.isArray(entry.recordedFactors)
-          ? entry.recordedFactors
-          : [],
-        askedFactors: Array.isArray(entry.askedFactors) ? entry.askedFactors : [],
-        newConditions: Array.isArray(entry.newConditions) ? entry.newConditions : [],
-        caption: String(entry.caption || "").trim(),
-      };
-    });
-
-    let hasNonConcludedNodes = false;
-    (allElements || []).forEach(function (el) {
-      const d = (el && el.data) || {};
-      if (d.source && d.target) return;
-      if (d.nodeType === "TurnLabel") return;
-      if (isConcludedConditionData(d)) return;
-      hasNonConcludedNodes = true;
-      const ft = coerceTurn(d.firstTurn, 1);
-      if (ft > maxTurn) maxTurn = ft;
-    });
-
-    if (!hasNonConcludedNodes && rawTl.length === 0) {
-      return { maxTurn: 0, byTurn: byTurn };
-    }
-
-    if (maxTurn < 1) maxTurn = 1;
-
-    for (let t = 1; t <= maxTurn; t += 1) {
-      if (!byTurn[t]) {
-        byTurn[t] = {
-          turn: t,
-          recordedFactors: [],
-          askedFactors: [],
-          newConditions: [],
-          caption: "Exam turn " + t + ".",
-        };
-      } else if (!byTurn[t].caption) {
-        byTurn[t].caption = "Exam turn " + t + ".";
-      }
-    }
-
-    return { maxTurn: maxTurn, byTurn: byTurn };
-  }
-
   function sortNodesDeterministically(list) {
     const polRank = { affirmed: 0, denied: 1, asked: 2, mediator: 3, "": 4 };
     return list.slice().sort(function (a, b) {
@@ -278,7 +214,7 @@
   }
 
   /**
-   * Grouped Radial Layout (used by Basic and Replay).
+   * Grouped Radial Layout.
    * Concluded condition at center, mediators inner ring, concluded factors
    * inner-mid ring, grey conditions outer ring ordered by neighbor angle,
    * grey factors fanned around their grey conditions + overlap relaxation.
@@ -509,212 +445,8 @@
     });
   }
 
-  /**
-   * Progressively Narrowing Turn-by-Turn Tree Layout (used by Tree).
-   * Bottom row = Turn 1 (widest base) -> upward turn by turn -> optional Mediator row
-   * -> top Apex = Concluded Condition diamond centered at x = 0.
-   * Non-interactive TurnLabel nodes sit cleanly along the left margin of each row.
-   */
-  function computeTreeLayout(preparedElements, timelineMeta) {
-    const nodes = [];
-    const edges = [];
-    const adj = Object.create(null);
-
-    preparedElements.forEach(function (el) {
-      const d = el.data || {};
-      if (d.source && d.target) {
-        edges.push(el);
-        (adj[d.source] = adj[d.source] || []).push(d.target);
-        (adj[d.target] = adj[d.target] || []).push(d.source);
-      } else {
-        nodes.push(el);
-      }
-    });
-
-    const apexNodes = [];
-    const mediatorNodes = [];
-    const byTurn = Object.create(null);
-
-    nodes.forEach(function (el) {
-      const d = el.data || {};
-      if (isConcludedConditionData(d)) {
-        apexNodes.push(el);
-        return;
-      }
-      if (
-        d.nodeType === "Factor" &&
-        d.scope !== "other" &&
-        String(d.polarity || "").toLowerCase() === "mediator"
-      ) {
-        mediatorNodes.push(el);
-        return;
-      }
-      const t = coerceTurn(d.firstTurn, 1);
-      (byTurn[t] = byTurn[t] || []).push(el);
-    });
-
-    const activeTurns = Object.keys(byTurn)
-      .map(function (k) {
-        return Number(k);
-      })
-      .sort(function (a, b) {
-        return a - b;
-      });
-
-    // Build ordered list of rows from TOP (Apex, y = 0) down to BOTTOM (Turn 1)
-    const rows = [];
-    if (apexNodes.length > 0) {
-      rows.push({
-        label: "Final match",
-        nodes: sortNodesDeterministically(apexNodes),
-        isApex: true,
-      });
-    }
-    if (mediatorNodes.length > 0) {
-      rows.push({
-        label: "Pathway",
-        nodes: sortNodesDeterministically(mediatorNodes),
-        isApex: false,
-      });
-    }
-    // Descending turns so highest turn sits nearest Apex and Turn 1 forms the wide base
-    for (let i = activeTurns.length - 1; i >= 0; i -= 1) {
-      const t = activeTurns[i];
-      const rawRow = byTurn[t] || [];
-      // Put concluded-slice factors near center, scope='other' conditions/factors on flanks
-      const core = sortNodesDeterministically(
-        rawRow.filter(function (el) {
-          return (el.data && el.data.scope) !== "other";
-        })
-      );
-      const otherCond = rawRow
-        .filter(function (el) {
-          return el.data && el.data.scope === "other" && el.data.nodeType === "Condition";
-        })
-        .sort(function (a, b) {
-          return String(a.data.label || "").localeCompare(String(b.data.label || ""));
-        });
-      const otherFac = sortNodesDeterministically(
-        rawRow.filter(function (el) {
-          return el.data && el.data.scope === "other" && el.data.nodeType !== "Condition";
-        })
-      );
-
-      // Pair each non-concluded factor beside its linked non-concluded condition on the same flank
-      const rowOtherCondById = Object.create(null);
-      otherCond.forEach(function (el) {
-        rowOtherCondById[el.data.id] = el;
-      });
-      const facByCond = Object.create(null);
-      const looseOtherFac = [];
-      otherFac.forEach(function (el) {
-        const neighbors = adj[el.data.id] || [];
-        let matchedCondId = null;
-        for (let k = 0; k < neighbors.length; k += 1) {
-          if (rowOtherCondById[neighbors[k]]) {
-            matchedCondId = neighbors[k];
-            break;
-          }
-        }
-        if (matchedCondId) {
-          (facByCond[matchedCondId] = facByCond[matchedCondId] || []).push(el);
-        } else {
-          looseOtherFac.push(el);
-        }
-      });
-
-      const clusters = [];
-      otherCond.forEach(function (condEl) {
-        const attached = facByCond[condEl.data.id] || [];
-        clusters.push(attached.concat([condEl]));
-      });
-      looseOtherFac.forEach(function (facEl) {
-        clusters.push([facEl]);
-      });
-
-      const leftFlank = [];
-      const rightFlank = [];
-      clusters.forEach(function (cluster, idx) {
-        if (idx % 2 === 0) {
-          cluster.forEach(function (el) {
-            leftFlank.push(el);
-          });
-        } else {
-          cluster.forEach(function (el) {
-            rightFlank.push(el);
-          });
-        }
-      });
-      const ordered = leftFlank.reverse().concat(core, rightFlank);
-      rows.push({
-        label: "Turn " + t,
-        nodes: ordered,
-        isApex: false,
-      });
-    }
-
-    const rowGap = 250;
-    const totalRows = Math.max(1, rows.length);
-    const positions = Object.create(null);
-    let minLeftX = 0;
-
-    rows.forEach(function (row, rowIdx) {
-      const y = rowIdx * rowGap;
-      const list = row.nodes;
-      if (!list.length) return;
-      // Progressive narrowing: bottom rows have slightly roomier gap than near-apex rows
-      const depthRatio = totalRows > 1 ? rowIdx / (totalRows - 1) : 0;
-      const baseGap = 36 + Math.round(depthRatio * 24);
-
-      const sizes = list.map(function (el) {
-        return (el.data && el.data.size) || 120;
-      });
-      let totalWidth = 0;
-      sizes.forEach(function (s, idx) {
-        totalWidth += s;
-        if (idx > 0) totalWidth += baseGap;
-      });
-
-      let cursorX = -totalWidth / 2;
-      list.forEach(function (el, idx) {
-        const s = sizes[idx];
-        const centerX = cursorX + s / 2;
-        positions[el.data.id] = { x: Math.round(centerX), y: Math.round(y) };
-        if (centerX - s / 2 < minLeftX) {
-          minLeftX = centerX - s / 2;
-        }
-        cursorX += s + baseGap;
-      });
-    });
-
-    const positioned = preparedElements.map(function (el) {
-      if (el.data && el.data.source && el.data.target) return el;
-      const pos = positions[el.data.id] || { x: 0, y: 0 };
-      return Object.assign({}, el, { position: pos });
-    });
-
-    // Add non-interactive TurnLabel nodes aligned along the left margin
-    const labelX = Math.round(minLeftX - 110);
-    const labelEls = rows.map(function (row, rowIdx) {
-      return {
-        data: {
-          id: "__turn_label_" + rowIdx,
-          label: row.label,
-          nodeType: "TurnLabel",
-          color: "transparent",
-          borderColor: "transparent",
-          textColor: "#475569",
-          size: 24,
-          textMaxWidth: 140,
-        },
-        position: { x: labelX, y: Math.round(rowIdx * rowGap) },
-        selectable: false,
-        grabbable: false,
-      };
-    });
-
-    return positioned.concat(labelEls);
-  }
+  // Archived: computeTimelineMeta and computeTreeLayout moved to
+  // prototypes/tri_back_study_app/archive/graph_inline_multiview.js.
 
   function fitGraph(cy, targetCollection) {
     if (!cy) return;
@@ -734,38 +466,19 @@
     const allElements = Array.isArray(payload && payload.elements)
       ? payload.elements
       : [];
-    const styleConfig = (payload && payload.styleConfig) || {};
-    const allowSwitch = styleConfig.allowSwitch !== false;
-    const initialStyle = VALID_STYLES[styleConfig.defaultStyle]
-      ? styleConfig.defaultStyle
-      : "basic";
     const hasOtherPaths =
       Boolean(payload && payload.hasOtherPaths) ||
       allElements.some(function (el) {
         return el && el.data && !el.data.source && el.data.scope === "other";
       });
     const hasMediators = Boolean(payload && payload.hasMediators);
-    const timelineMeta = computeTimelineMeta(payload, allElements);
-    const totalReplaySteps = timelineMeta.maxTurn + 1;
 
     const state = {
-      style: initialStyle,
-      replayStep: 1,
-      isPlaying: false,
-      playTimer: null,
       selectedId: null,
       expandedConditionId: null,
       cy: null,
       destroyed: false,
     };
-
-    const styleSwitcherHtml = allowSwitch
-      ? '<div class="traversal-pill-group" role="tablist" aria-label="Graph view mode">' +
-        '<button type="button" class="traversal-pill-btn" data-style="basic">Basic</button>' +
-        '<button type="button" class="traversal-pill-btn" data-style="tree">Tree</button>' +
-        '<button type="button" class="traversal-pill-btn" data-style="replay">Replay</button>' +
-        "</div>"
-      : "";
 
     const otherLegendHtml = hasOtherPaths
       ? '<span class="legend-item"><span class="legend-swatch legend-other"></span>Other screened paths</span>'
@@ -774,35 +487,24 @@
       ? '<span class="legend-item"><span class="legend-swatch legend-mediator"></span>Pathway mediator</span>'
       : "";
 
+    // Archived view-mode switcher (Basic / Tree / Replay) and step-by-step
+    // replay bar are preserved in archive/graph_inline_multiview.js.
     root.innerHTML =
       '<div class="traversal-panel">' +
       '  <div class="traversal-toolbar">' +
-      '    <div class="traversal-toolbar-group">' +
-      styleSwitcherHtml +
+      '    <div class="traversal-legend">' +
+      '      <span class="legend-item"><span class="legend-swatch legend-condition"></span>Closest symptom match</span>' +
+      '      <span class="legend-item"><span class="legend-swatch legend-affirmed"></span>Affirmed</span>' +
+      '      <span class="legend-item"><span class="legend-swatch legend-asked"></span>Uncertain</span>' +
+      '      <span class="legend-item"><span class="legend-swatch legend-denied"></span>Asked &amp; denied</span>' +
+      otherLegendHtml +
+      mediatorLegendHtml +
       "    </div>" +
       '    <div class="traversal-zoom-group" aria-label="Zoom controls">' +
       '      <button type="button" class="traversal-zoom-btn" data-zoom="in" title="Zoom in">+</button>' +
       '      <button type="button" class="traversal-zoom-btn" data-zoom="out" title="Zoom out">&minus;</button>' +
       '      <button type="button" class="traversal-zoom-btn" data-zoom="reset" title="Reset view">Reset</button>' +
       "    </div>" +
-      "  </div>" +
-      '  <div class="traversal-legend">' +
-      '    <span class="legend-item"><span class="legend-swatch legend-condition"></span>Closest symptom match</span>' +
-      '    <span class="legend-item"><span class="legend-swatch legend-affirmed"></span>Affirmed</span>' +
-      '    <span class="legend-item"><span class="legend-swatch legend-asked"></span>Uncertain</span>' +
-      '    <span class="legend-item"><span class="legend-swatch legend-denied"></span>Asked &amp; denied</span>' +
-      otherLegendHtml +
-      mediatorLegendHtml +
-      "  </div>" +
-      '  <div class="traversal-replay-bar" hidden>' +
-      '    <div class="replay-controls">' +
-      '      <button type="button" class="replay-btn" data-replay="prev">Prev</button>' +
-      '      <button type="button" class="replay-btn primary" data-replay="play">Play</button>' +
-      '      <button type="button" class="replay-btn" data-replay="next">Next</button>' +
-      '      <button type="button" class="replay-btn" data-replay="reset">Reset</button>' +
-      "    </div>" +
-      '    <span class="replay-step-badge"></span>' +
-      '    <span class="replay-caption"></span>' +
       "  </div>" +
       '  <div class="traversal-body">' +
       '    <div class="traversal-graph-wrap">' +
@@ -818,28 +520,6 @@
 
     const graphEl = root.querySelector(".traversal-graph");
     const inspectorEl = root.querySelector(".traversal-inspector");
-    const replayBarEl = root.querySelector(".traversal-replay-bar");
-    const replayBadgeEl = root.querySelector(".replay-step-badge");
-    const replayCaptionEl = root.querySelector(".replay-caption");
-
-    function stopPlayback() {
-      if (state.playTimer !== null) {
-        clearInterval(state.playTimer);
-        state.playTimer = null;
-      }
-      state.isPlaying = false;
-      const playBtn = root.querySelector('[data-replay="play"]');
-      if (playBtn) playBtn.textContent = "Play";
-    }
-
-    function updateToolbarUI() {
-      root.querySelectorAll("[data-style]").forEach(function (btn) {
-        btn.classList.toggle("active", btn.getAttribute("data-style") === state.style);
-      });
-      if (replayBarEl) {
-        replayBarEl.hidden = state.style !== "replay";
-      }
-    }
 
     function setInspectorHint() {
       if (!inspectorEl) return;
@@ -855,167 +535,6 @@
           ele.data("dimmed", "no");
         });
       });
-    }
-
-    function computeConcludedScreenTurn(condNode, fallbackTurn) {
-      let earliest = null;
-      condNode.connectedEdges().forEach(function (edge) {
-        if (edge.data("preview") === "yes") return;
-        const other =
-          edge.source().id() === condNode.id() ? edge.target() : edge.source();
-        if (!other || !other.isNode()) return;
-        const od = other.data();
-        if (od.nodeType === "TurnLabel" || od.preview === "yes") return;
-        const t = coerceTurn(od.firstTurn, 1);
-        if (earliest === null || t < earliest) earliest = t;
-      });
-      return earliest !== null ? earliest : fallbackTurn;
-    }
-
-    function applyReplayVisibility(step) {
-      if (!state.cy) return;
-      const maxTurn = timelineMeta.maxTurn;
-      const clamped = Math.max(1, Math.min(totalReplaySteps, step));
-      state.replayStep = clamped;
-      const isFinalStep = clamped >= totalReplaySteps;
-
-      state.cy.batch(function () {
-        const visibleNodeIds = Object.create(null);
-        const changedOnTurnIds = Object.create(null);
-
-        state.cy.nodes().forEach(function (node) {
-          const d = node.data();
-          if (d.nodeType === "TurnLabel") return;
-
-          if (d.nodeType === "Factor") {
-            if (d._finalPolarity == null) {
-              node.data("_finalPolarity", String(d.polarity || ""));
-            }
-            const finalPol = String(
-              node.data("_finalPolarity") || ""
-            ).toLowerCase();
-            const effTurn = coerceTurn(d.firstTurn, 1);
-            const recT = coerceTurn(d.recordedTurn, null);
-            const askT = coerceTurn(d.askedTurn, null);
-            const show = effTurn <= clamped;
-            node.style("display", show ? "element" : "none");
-            node.data("replayPending", "no");
-
-            // While replaying earlier turns before a factor was affirmed/denied,
-            // display it as blue ("asked") from askedTurn until recordedTurn.
-            let effectivePol = finalPol;
-            if (
-              !isFinalStep &&
-              (finalPol === "affirmed" || finalPol === "denied") &&
-              recT !== null &&
-              clamped < recT &&
-              askT !== null &&
-              askT <= clamped
-            ) {
-              effectivePol = "asked";
-            }
-            node.data("polarity", effectivePol);
-
-            if (show) {
-              visibleNodeIds[node.id()] = effTurn;
-              if (
-                effTurn === clamped ||
-                (recT !== null && recT === clamped && askT !== null && askT < recT)
-              ) {
-                changedOnTurnIds[node.id()] = true;
-              }
-            }
-            return;
-          }
-
-          if (isConcludedConditionData(d)) {
-            if (d._screenTurn == null) {
-              node.data(
-                "_screenTurn",
-                computeConcludedScreenTurn(node, maxTurn + 1)
-              );
-            }
-            const screenTurn = coerceTurn(node.data("_screenTurn"), maxTurn + 1);
-            const show = isFinalStep || screenTurn <= clamped;
-            node.style("display", show ? "element" : "none");
-            // Keep the concluded condition visually neutral (grey screened candidate)
-            // until the final reveal step so factors connected to it never float
-            // disconnected while still avoiding spoiling the match early.
-            node.data("replayPending", isFinalStep ? "no" : "yes");
-            if (show) {
-              visibleNodeIds[node.id()] = screenTurn;
-              if (!isFinalStep && screenTurn === clamped) {
-                changedOnTurnIds[node.id()] = true;
-              }
-            }
-            return;
-          }
-
-          const effTurn = coerceTurn(d.firstTurn, 1);
-          const show = effTurn <= clamped;
-          node.style("display", show ? "element" : "none");
-          node.data("replayPending", "no");
-          if (show) {
-            visibleNodeIds[node.id()] = effTurn;
-            if (effTurn === clamped) {
-              changedOnTurnIds[node.id()] = true;
-            }
-          }
-        });
-
-        state.cy.edges().forEach(function (edge) {
-          const srcVis = visibleNodeIds[edge.source().id()] != null;
-          const tgtVis = visibleNodeIds[edge.target().id()] != null;
-          edge.style("display", srcVis && tgtVis ? "element" : "none");
-          const isConcludedEdge = edge.data("scope") !== "other";
-          edge.data("replayPending", !isFinalStep && isConcludedEdge ? "yes" : "no");
-        });
-
-        if (!state.selectedId) {
-          state.cy.elements().forEach(function (ele) {
-            ele.data("focus", "no");
-            ele.data("dimmed", "no");
-          });
-          if (isFinalStep) {
-            state.cy.nodes().forEach(function (node) {
-              if (isConcludedConditionData(node.data())) {
-                node.data("focus", "yes");
-              }
-            });
-            state.cy.edges(":visible").forEach(function (e) {
-              if (e.data("scope") !== "other") {
-                e.data("focus", "yes");
-              }
-            });
-          } else {
-            state.cy.nodes(":visible").forEach(function (node) {
-              if (changedOnTurnIds[node.id()]) {
-                node.data("focus", "yes");
-              }
-            });
-          }
-        }
-      });
-
-      if (replayBadgeEl) {
-        replayBadgeEl.textContent = "Step " + clamped + " / " + totalReplaySteps;
-      }
-      if (replayCaptionEl) {
-        if (isFinalStep) {
-          const cond = String((payload && payload.condition) || "Closest symptom match");
-          replayCaptionEl.textContent =
-            "Final match: " + cond + " — full screening map revealed.";
-        } else {
-          const entry = timelineMeta.byTurn[clamped];
-          replayCaptionEl.textContent =
-            (entry && entry.caption) || "Exam turn " + clamped + ".";
-        }
-      }
-
-      const prevBtn = root.querySelector('[data-replay="prev"]');
-      const nextBtn = root.querySelector('[data-replay="next"]');
-      if (prevBtn) prevBtn.disabled = clamped <= 1;
-      if (nextBtn) nextBtn.disabled = clamped >= totalReplaySteps;
     }
 
     function isGrayConditionNode(ele) {
@@ -1094,17 +613,10 @@
       if (!previewFactorItems.length && !previewLinkEdges.length) return;
 
       const condPos = condNode.position();
-      let baseAngle;
-      if (state.style === "tree") {
-        if (condPos.x < -10) baseAngle = Math.PI;
-        else if (condPos.x > 10) baseAngle = 0;
-        else baseAngle = Math.PI / 2;
-      } else {
-        baseAngle =
-          Math.hypot(condPos.x, condPos.y) > 10
-            ? Math.atan2(condPos.y, condPos.x)
-            : -Math.PI / 2;
-      }
+      const baseAngle =
+        Math.hypot(condPos.x, condPos.y) > 10
+          ? Math.atan2(condPos.y, condPos.x)
+          : -Math.PI / 2;
 
       const rawPreviewNodes = [];
       const rawPreviewEdges = [];
@@ -1248,11 +760,7 @@
     function clearSelection() {
       collapseConditionNeighborhood();
       state.selectedId = null;
-      if (state.style === "replay") {
-        applyReplayVisibility(state.replayStep);
-      } else {
-        clearFocusAndDimming();
-      }
+      clearFocusAndDimming();
       setInspectorHint();
     }
 
@@ -1260,7 +768,6 @@
       if (!state.cy || !ele || ele.empty()) return;
       state.cy.batch(function () {
         state.cy.elements().forEach(function (item) {
-          if (item.isNode() && item.data("nodeType") === "TurnLabel") return;
           item.data("focus", "no");
           item.data("dimmed", "yes");
         });
@@ -1275,7 +782,6 @@
         }
 
         focusSet.forEach(function (item) {
-          if (item.isNode() && item.data("nodeType") === "TurnLabel") return;
           item.data("dimmed", "no");
           if (item.data("preview") !== "yes") {
             item.data("focus", "yes");
@@ -1290,18 +796,13 @@
       const scopeIsOther = d.scope === "other";
 
       if (d.nodeType === "Condition") {
-        const isPendingReveal = d.replayPending === "yes";
-        const scopeBadge = isPendingReveal
-          ? '<span class="status-pill other">Screened candidate</span>'
-          : scopeIsOther
-            ? '<span class="status-pill other">Screened alternative</span>'
-            : '<span class="status-pill concluded">Closest symptom match</span>';
+        const scopeBadge = scopeIsOther
+          ? '<span class="status-pill other">Screened alternative</span>'
+          : '<span class="status-pill concluded">Closest symptom match</span>';
 
-        const intro = isPendingReveal
-          ? "This condition is being screened during the exam because one or more features connect to it in the clinical knowledge graph."
-          : scopeIsOther
-            ? "This condition was also screened during your check because one or more features connect to it in the clinical knowledge graph."
-            : "This condition is the closest match to the symptoms and risk factors discussed during your check. It guides urgency, not a formal diagnosis.";
+        const intro = scopeIsOther
+          ? "This condition was also screened during your check because one or more features connect to it in the clinical knowledge graph."
+          : "This condition is the closest match to the symptoms and risk factors discussed during your check. It guides urgency, not a formal diagnosis.";
 
         const visibleEdges = node.connectedEdges(":visible");
         const edgeCits = [];
@@ -1367,10 +868,7 @@
         if (!other.isNode() || other.data("preview") === "yes") return;
         if (other.data("nodeType") === "Condition" && !seenCondIds[other.id()]) {
           seenCondIds[other.id()] = true;
-          const cls =
-            other.data("scope") === "other" || other.data("replayPending") === "yes"
-              ? "other"
-              : "concluded";
+          const cls = other.data("scope") === "other" ? "other" : "concluded";
           condChips.push(
             '<button type="button" class="inspector-chip ' +
               cls +
@@ -1391,10 +889,7 @@
               !seenCondIds[next.id()]
             ) {
               seenCondIds[next.id()] = true;
-              const cls =
-                next.data("scope") === "other" || next.data("replayPending") === "yes"
-                  ? "other"
-                  : "concluded";
+              const cls = next.data("scope") === "other" ? "other" : "concluded";
               condChips.push(
                 '<button type="button" class="inspector-chip ' +
                   cls +
@@ -1513,8 +1008,6 @@
       if (!ele || ele.empty()) return;
       if (ele.style("display") === "none") return;
       if (ele.data("preview") === "yes") return;
-      if (ele.isNode() && ele.data("nodeType") === "TurnLabel") return;
-      if (state.isPlaying) stopPlayback();
       state.selectedId = ele.id();
       if (isGrayConditionNode(ele)) {
         expandConditionNeighborhood(ele);
@@ -1529,12 +1022,10 @@
       }
     }
 
-    function mountCurrentView() {
-      stopPlayback();
+    function mountView() {
       state.selectedId = null;
       state.expandedConditionId = null;
       setInspectorHint();
-      updateToolbarUI();
 
       if (state.cy) {
         try {
@@ -1557,10 +1048,9 @@
       graphEl.innerHTML = "";
 
       const prepared = TriBackCy.prepareElements(allElements, { variant: "arm3" });
-      const positioned =
-        state.style === "tree"
-          ? computeTreeLayout(prepared, timelineMeta)
-          : computeRadialLayout(prepared);
+      // Archived layout switch (Tree / Replay) — see archive/graph_inline_multiview.js:
+      // const positioned = state.style === "tree" ? computeTreeLayout(prepared, timelineMeta) : computeRadialLayout(prepared);
+      const positioned = computeRadialLayout(prepared);
 
       const cy = cytoscape({
         container: graphEl,
@@ -1580,7 +1070,6 @@
 
       cy.on("tap", "node", function (evt) {
         const target = evt.target;
-        if (target.data("nodeType") === "TurnLabel") return;
         if (target.data("preview") === "yes") {
           clearSelection();
           return;
@@ -1602,45 +1091,7 @@
         }
       });
 
-      if (state.style === "replay") {
-        // Fit the full graph coordinates once so nodes remain spatially stable across steps
-        fitGraph(cy, cy.elements());
-        state.replayStep = 1;
-        applyReplayVisibility(1);
-      } else {
-        fitGraph(cy, cy.elements());
-      }
-    }
-
-    function startPlayback() {
-      if (state.style !== "replay") return;
-      stopPlayback();
-      collapseConditionNeighborhood();
-      if (state.replayStep >= totalReplaySteps) {
-        state.replayStep = 1;
-        applyReplayVisibility(1);
-      } else {
-        applyReplayVisibility(state.replayStep);
-      }
-      if (totalReplaySteps <= 1) return;
-      state.isPlaying = true;
-      const playBtn = root.querySelector('[data-replay="play"]');
-      if (playBtn) playBtn.textContent = "Pause";
-
-      state.playTimer = setInterval(function () {
-        if (state.destroyed || !document.body.contains(root)) {
-          destroy();
-          return;
-        }
-        if (state.replayStep >= totalReplaySteps) {
-          stopPlayback();
-          return;
-        }
-        applyReplayVisibility(state.replayStep + 1);
-        if (state.replayStep >= totalReplaySteps) {
-          stopPlayback();
-        }
-      }, 1400);
+      fitGraph(cy, cy.elements());
     }
 
     // Delegated click handler inside this panel (cleaned up on destroy)
@@ -1648,15 +1099,8 @@
       const target = evt.target;
       if (!target || typeof target.closest !== "function") return;
 
-      const styleBtn = target.closest("[data-style]");
-      if (styleBtn) {
-        const nextStyle = styleBtn.getAttribute("data-style");
-        if (VALID_STYLES[nextStyle] && nextStyle !== state.style) {
-          state.style = nextStyle;
-          mountCurrentView();
-        }
-        return;
-      }
+      // Archived [data-style] and [data-replay] click handlers live in
+      // archive/graph_inline_multiview.js.
 
       const zoomBtn = target.closest("[data-zoom]");
       if (zoomBtn && state.cy) {
@@ -1674,42 +1118,7 @@
           });
         } else if (action === "reset") {
           clearSelection();
-          fitGraph(state.cy, state.style === "replay" ? state.cy.elements() : state.cy.elements(":visible"));
-        }
-        return;
-      }
-
-      const replayBtn = target.closest("[data-replay]");
-      if (replayBtn && state.style === "replay") {
-        const action = replayBtn.getAttribute("data-replay");
-        if (action === "prev") {
-          stopPlayback();
-          collapseConditionNeighborhood();
-          state.selectedId = null;
-          setInspectorHint();
-          applyReplayVisibility(state.replayStep - 1);
-        } else if (action === "next") {
-          stopPlayback();
-          collapseConditionNeighborhood();
-          state.selectedId = null;
-          setInspectorHint();
-          applyReplayVisibility(state.replayStep + 1);
-        } else if (action === "play") {
-          if (state.isPlaying) {
-            stopPlayback();
-          } else {
-            collapseConditionNeighborhood();
-            state.selectedId = null;
-            setInspectorHint();
-            startPlayback();
-          }
-        } else if (action === "reset") {
-          stopPlayback();
-          collapseConditionNeighborhood();
-          state.selectedId = null;
-          setInspectorHint();
-          applyReplayVisibility(1);
-          fitGraph(state.cy, state.cy.elements());
+          fitGraph(state.cy, state.cy.elements(":visible"));
         }
         return;
       }
@@ -1732,7 +1141,6 @@
     function destroy() {
       state.destroyed = true;
       root.removeEventListener("click", onRootClick);
-      stopPlayback();
       if (state.cy) {
         try {
           state.cy.destroy();
@@ -1743,7 +1151,7 @@
       }
     }
 
-    mountCurrentView();
+    mountView();
 
     return { destroy: destroy };
   }

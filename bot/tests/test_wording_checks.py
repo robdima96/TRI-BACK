@@ -2,8 +2,11 @@
 
 import json
 
+import pytest
+
 from app.config import settings
 from app.services.generator import GENERATOR_SYSTEM_FAILURE_TEXT
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.services.policy import apply_policy
 from app.services.wording_checks import (
     advice_failures,
@@ -13,6 +16,11 @@ from app.services.wording_checks import (
     patient_text_banned,
     phrase_is_affirmative,
     question_recommends_care,
+)
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
 )
 
 
@@ -89,17 +97,16 @@ def test_reasoner_at_cap_with_time_critical_open_advises_with_verified_wording(m
                 "triage_level": "emergency_care",
                 "cited_factors": ["Neuro sensory deficit"],
                 "rationale": "Sensory deficit warrants immediate emergency evaluation.",
+                "draft_response": "Please go to the emergency department right away.",
             }
         ),
         json.dumps(
             {
+                "critique": "Clear emergency recommendation with immediate timing.",
                 "patient_response": (
                     "Because of your sensory changes, please go to the emergency department "
                     "right away for an immediate evaluation."
                 ),
-                "named_factors": ["Neuro sensory deficit"],
-                "named_conditions": [],
-                "cited_chunk_ids": [],
             }
         ),
     ]

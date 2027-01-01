@@ -4,11 +4,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.config import settings
+from app.config import Settings, _normalize_openai_auth, settings
 from app.services.generator import (
     GENERATOR_SYSTEM_FAILURE_TEXT,
     _generate_local_messages,
     default_system_instruction,
+    effective_decoding_metadata,
     generate_from_messages,
     generator_model_configured,
     generator_status_detail,
@@ -20,16 +21,23 @@ from app.services.generator_backends import (
     GenerationTruncatedError,
     _extract_response_text,
     _split_system_messages,
+    _strip_reasoning_blocks,
     _to_contents,
     _to_openai_strict_schema,
+    add_usage,
+    begin_turn_usage,
     bumped_output_tokens,
     clear_openai_schema_fallback_cache,
+    current_turn_schema_mode,
+    current_turn_usage,
+    end_turn_usage,
     generate_openai_compat,
     generate_vertex,
     normalize_system_messages,
     vertex_location_is_regional,
     vertex_location_problem,
 )
+from app.services.vertex_auth import clear_adc_token_cache, mint_adc_bearer_token
 
 
 @pytest.fixture
@@ -38,6 +46,10 @@ def vertex_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "generator_model", "gemini-3.5-flash-lite")
     monkeypatch.setattr(settings, "vertex_project_id", "test-project")
     monkeypatch.setattr(settings, "vertex_location", "us")
+    monkeypatch.setattr(settings, "thinking_level", "MINIMAL")
+    monkeypatch.setattr(settings, "vertex_send_temperature", False)
+    monkeypatch.setattr(settings, "generator_temperature", None)
+    monkeypatch.setattr(settings, "generator_seed", None)
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
 
 
@@ -588,16 +600,23 @@ def test_generate_vertex_logs_near_cap_usage(vertex_settings, monkeypatch, caplo
 @pytest.fixture
 def openai_settings(monkeypatch: pytest.MonkeyPatch):
     clear_openai_schema_fallback_cache()
+    clear_adc_token_cache()
     monkeypatch.setattr(settings, "generator_backend", "openai_compat")
     monkeypatch.setattr(settings, "generator_model", "gpt-4o-mini")
     monkeypatch.setattr(settings, "openai_base_url", "https://api.example.test/v1")
     monkeypatch.setattr(settings, "openai_api_key", "sk-test")
+    monkeypatch.setattr(settings, "openai_auth", "api_key")
+    monkeypatch.setattr(settings, "openai_timeout_sec", 300.0)
     monkeypatch.setattr(settings, "openai_strict_schema", True)
+    monkeypatch.setattr(settings, "openai_enable_thinking", None)
+    monkeypatch.setattr(settings, "generator_temperature", None)
+    monkeypatch.setattr(settings, "generator_seed", None)
     import app.services.generator_backends as gb
 
     monkeypatch.setattr(gb, "_RETRY_SLEEP_SEC", 0)
     yield
     clear_openai_schema_fallback_cache()
+    clear_adc_token_cache()
 
 
 def _fake_http_response(
@@ -1134,4 +1153,506 @@ def test_generate_local_messages_normalizes_system_turns_and_bumps_max_new_token
     )
     assert out_plain == "Partial plain prose"
     assert mdl_plain.seen_max_new_tokens == [4]
+
+
+# ---------------------------------------------------------------------------
+# Wave 1A: ADC auth, timeout, thinking controls, decoding parity & usage
+# ---------------------------------------------------------------------------
+
+
+def test_config_defaults_and_openai_auth_normalization():
+    s = Settings()
+    assert s.openai_auth == "api_key"
+    assert s.openai_timeout_sec == 300.0
+    assert s.openai_enable_thinking is None
+    assert s.generator_temperature is None
+    assert s.generator_seed is None
+    assert s.vertex_send_temperature is False
+
+    assert _normalize_openai_auth(None) == "api_key"
+    assert _normalize_openai_auth("API_KEY") == "api_key"
+    assert _normalize_openai_auth(" adc ") == "adc"
+    with pytest.raises(ValueError, match="TRI_BACK_OPENAI_AUTH"):
+        _normalize_openai_auth("oauth")
+
+
+def test_mint_adc_bearer_token_caches_and_refreshes_only_when_needed():
+    clear_adc_token_cache()
+
+    class FakeCreds:
+        def __init__(self) -> None:
+            self.token: str | None = None
+            self.valid = False
+            self.expired = True
+            self.refresh_calls = 0
+
+        def refresh(self, _request) -> None:
+            self.refresh_calls += 1
+            self.token = f"fake-adc-token-{self.refresh_calls}"
+            self.valid = True
+            self.expired = False
+
+    fake_creds = FakeCreds()
+    with patch("google.auth.default", return_value=(fake_creds, "proj")) as mock_default:
+        tok1 = mint_adc_bearer_token()
+        tok2 = mint_adc_bearer_token()
+        assert tok1 == "fake-adc-token-1"
+        assert tok2 == "fake-adc-token-1"
+        assert mock_default.call_count == 1
+        assert mock_default.call_args.kwargs["scopes"] == [
+            "https://www.googleapis.com/auth/cloud-platform"
+        ]
+        assert fake_creds.refresh_calls == 1
+
+        # Expiry triggers a single refresh on the cached credentials object
+        fake_creds.valid = False
+        fake_creds.expired = True
+        tok3 = mint_adc_bearer_token()
+        assert tok3 == "fake-adc-token-2"
+        assert mock_default.call_count == 1
+        assert fake_creds.refresh_calls == 2
+
+        # force_refresh reloads credentials and mints a fresh token
+        tok4 = mint_adc_bearer_token(force_refresh=True)
+        assert tok4 == "fake-adc-token-3"
+        assert mock_default.call_count == 2
+        assert fake_creds.refresh_calls == 3
+
+    clear_adc_token_cache()
+
+
+def test_openai_compat_adc_auth_and_readiness_and_no_secret_leak(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "openai_auth", "adc")
+    monkeypatch.setattr(settings, "openai_api_key", "sk-must-not-be-used")
+
+    # 1. Missing ADC fails readiness
+    monkeypatch.setattr(
+        "app.services.generator.vertex_adc_status",
+        lambda: (False, "no Application Default Credentials"),
+    )
+    assert generator_model_configured() is False
+    detail = generator_status_detail()
+    assert "no Application Default Credentials" in detail
+    assert "auth=adc" in detail
+    assert "sk-must-not-be-used" not in detail
+
+    # 2. ADC ok, but token mint fails -> readiness False without leaking token text
+    monkeypatch.setattr(
+        "app.services.generator.vertex_adc_status",
+        lambda: (True, "user ADC (test)"),
+    )
+    monkeypatch.setattr(
+        "app.services.generator.mint_adc_bearer_token",
+        MagicMock(side_effect=RuntimeError("secret-token-xyz should never appear")),
+    )
+    assert generator_model_configured() is False
+    fail_detail = generator_status_detail()
+    assert "RuntimeError" in fail_detail
+    assert "secret-token-xyz" not in fail_detail
+
+    # 3. ADC ok + token mint ok -> readiness True and bearer token sent on HTTP call
+    minted = MagicMock(side_effect=["adc-bearer-1", "adc-bearer-2"])
+    monkeypatch.setattr("app.services.generator.mint_adc_bearer_token", minted)
+    assert generator_model_configured() is True
+    ok_detail = generator_status_detail()
+    assert ok_detail.startswith("ok (")
+    assert "auth=adc" in ok_detail
+    assert "adc-bearer-1" not in ok_detail
+
+    seen_headers: list[dict] = []
+    seen_timeouts: list[float] = []
+    responses = [
+        _fake_http_response(401, text="expired bearer"),
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]
+            },
+        ),
+    ]
+
+    def fake_post(url, *, headers, json, timeout):
+        seen_headers.append(dict(headers))
+        seen_timeouts.append(timeout)
+        return responses.pop(0)
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(
+        "app.services.vertex_auth.mint_adc_bearer_token",
+        MagicMock(side_effect=["adc-bearer-first", "adc-bearer-refreshed"]),
+    )
+    out = generate_openai_compat([{"role": "user", "content": "hi"}], max_new_tokens=32)
+    assert out == "ok"
+    assert seen_headers[0]["Authorization"] == "Bearer adc-bearer-first"
+    assert seen_headers[1]["Authorization"] == "Bearer adc-bearer-refreshed"
+    assert seen_timeouts == [300.0, 300.0]
+
+
+def test_openai_compat_static_api_key_and_custom_timeout(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "openai_auth", "api_key")
+    monkeypatch.setattr(settings, "openai_api_key", "sk-static-123")
+    monkeypatch.setattr(settings, "openai_timeout_sec", 145.5)
+
+    assert generator_model_configured() is True
+    assert "sk-static-123" not in generator_status_detail()
+
+    captured: dict = {}
+
+    def fake_post(url, *, headers, json, timeout):
+        captured["headers"] = dict(headers)
+        captured["timeout"] = timeout
+        return _fake_http_response(
+            200,
+            json_data={
+                "choices": [{"finish_reason": "stop", "message": {"content": "hi"}}]
+            },
+        )
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    assert generate_openai_compat([{"role": "user", "content": "x"}], max_new_tokens=16) == "hi"
+    assert captured["headers"]["Authorization"] == "Bearer sk-static-123"
+    assert captured["timeout"] == 145.5
+
+
+def test_openai_compat_thinking_toggle_and_defensive_tag_stripping(
+    openai_settings, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    cleaned, stripped = _strip_reasoning_blocks(
+        "<thought>internal scratchpad</thought>\n{\"decision\": \"ask\"}"
+    )
+    assert stripped is True
+    assert cleaned == '{"decision": "ask"}'
+
+    cleaned_think, stripped_think = _strip_reasoning_blocks(
+        "<think>step by step</think> Final answer."
+    )
+    assert stripped_think is True
+    assert cleaned_think == "Final answer."
+
+    plain, stripped_plain = _strip_reasoning_blocks("No tags here.")
+    assert stripped_plain is False
+    assert plain == "No tags here."
+
+    payloads: list[dict] = []
+    contents = [
+        "<thought>leaked chain</thought> {\"ok\": true}",
+        "plain answer",
+        "<think>only thoughts</think>",
+    ]
+
+    def fake_post(url, *, headers, json, timeout):
+        payloads.append(json)
+        return _fake_http_response(
+            200,
+            json_data={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": contents.pop(0)}}
+                ]
+            },
+        )
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    # 1. openai_enable_thinking=False sends chat_template_kwargs and strips leaked tags
+    monkeypatch.setattr(settings, "openai_enable_thinking", False)
+    with caplog.at_level("WARNING", logger="app.services.generator_backends"):
+        out1 = generate_openai_compat(
+            [{"role": "user", "content": "hi"}],
+            max_new_tokens=64,
+        )
+    assert out1 == '{"ok": true}'
+    assert payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert any("stripped leaked reasoning block" in r.message for r in caplog.records)
+
+    # 2. openai_enable_thinking=None omits chat_template_kwargs
+    monkeypatch.setattr(settings, "openai_enable_thinking", None)
+    out2 = generate_openai_compat(
+        [{"role": "user", "content": "hi"}],
+        max_new_tokens=64,
+    )
+    assert out2 == "plain answer"
+    assert "chat_template_kwargs" not in payloads[1]
+
+    # 3. Thought-only output raises GenerationEmptyError after stripping
+    with pytest.raises(GenerationEmptyError):
+        generate_openai_compat([{"role": "user", "content": "hi"}], max_new_tokens=64)
+
+
+def test_openai_compat_max_completion_tokens_fallback_and_cache(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    seen_payloads: list[dict] = []
+    responses = [
+        _fake_http_response(
+            400,
+            text='{"error": "Unsupported parameter: max_tokens. Use max_completion_tokens instead."}',
+        ),
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [{"finish_reason": "stop", "message": {"content": "first"}}]
+            },
+        ),
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [{"finish_reason": "stop", "message": {"content": "second"}}]
+            },
+        ),
+    ]
+
+    def fake_post(url, *, headers, json, timeout):
+        seen_payloads.append(dict(json))
+        return responses.pop(0)
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    assert generate_openai_compat([{"role": "user", "content": "1"}], max_new_tokens=48) == "first"
+    assert generate_openai_compat([{"role": "user", "content": "2"}], max_new_tokens=64) == "second"
+
+    assert "max_tokens" in seen_payloads[0] and "max_completion_tokens" not in seen_payloads[0]
+    assert seen_payloads[1]["max_completion_tokens"] == 48 and "max_tokens" not in seen_payloads[1]
+    # Second call hits cache immediately
+    assert seen_payloads[2]["max_completion_tokens"] == 64 and "max_tokens" not in seen_payloads[2]
+
+
+def test_temperature_seed_and_vertex_send_temperature_controls(
+    vertex_settings, monkeypatch: pytest.MonkeyPatch
+):
+    # Vertex with vertex_send_temperature=False omits temperature even if override is set
+    monkeypatch.setattr(settings, "generator_temperature", 0.0)
+    monkeypatch.setattr(settings, "vertex_send_temperature", False)
+
+    def _ok_vertex(*, model, contents, config):
+        answer = MagicMock(thought=False, text="ok")
+        content = MagicMock(parts=[answer])
+        candidate = MagicMock(content=content, finish_reason="STOP", safety_ratings=None)
+        return MagicMock(candidates=[candidate], text="ok", usage_metadata=None)
+
+    captured_off = _fake_vertex_stack(monkeypatch, _ok_vertex)
+    assert generate_vertex([{"role": "user", "content": "hi"}], max_new_tokens=32, temperature=0.7) == "ok"
+    assert "temperature" not in captured_off["config"]
+
+    # Vertex with vertex_send_temperature=True sends uniform generator_temperature override
+    monkeypatch.setattr(settings, "vertex_send_temperature", True)
+    captured_on = _fake_vertex_stack(monkeypatch, _ok_vertex)
+    assert generate_vertex([{"role": "user", "content": "hi"}], max_new_tokens=32, temperature=0.7) == "ok"
+    assert captured_on["config"]["temperature"] == 0.0
+
+    # Without generator_temperature override, vertex_send_temperature=True uses call-site temp
+    monkeypatch.setattr(settings, "generator_temperature", None)
+    captured_callsite = _fake_vertex_stack(monkeypatch, _ok_vertex)
+    assert generate_vertex([{"role": "user", "content": "hi"}], max_new_tokens=32, temperature=0.35) == "ok"
+    assert captured_callsite["config"]["temperature"] == 0.35
+
+    # OpenAI-compat honors uniform generator_temperature and generator_seed
+    clear_openai_schema_fallback_cache()
+    monkeypatch.setattr(settings, "generator_backend", "openai_compat")
+    monkeypatch.setattr(settings, "openai_base_url", "https://api.example.test/v1")
+    monkeypatch.setattr(settings, "openai_api_key", "sk-test")
+    monkeypatch.setattr(settings, "openai_auth", "api_key")
+    monkeypatch.setattr(settings, "generator_temperature", 0.05)
+    monkeypatch.setattr(settings, "generator_seed", 42)
+
+    seen: list[dict] = []
+
+    def fake_post(url, *, headers, json, timeout):
+        seen.append(dict(json))
+        return _fake_http_response(
+            200,
+            json_data={
+                "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]
+            },
+        )
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    out = generate_from_messages(
+        [{"role": "user", "content": "hi"}],
+        max_new_tokens=32,
+        temperature=0.8,
+        system_instruction="",
+    )
+    assert out == "ok"
+    assert seen[0]["temperature"] == 0.05
+    assert seen[0]["seed"] == 42
+
+
+def test_effective_schema_mode_and_tokenizer_invariant_usage_tracking(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    import httpx
+
+    schema = {"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}}
+
+    # 1. Strict json_schema succeeds -> effective_schema_mode == "json_schema"
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, *, headers, json, timeout: _fake_http_response(
+            200,
+            json_data={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": '{"ok": true}'}}
+                ],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 25,
+                    "total_tokens": 125,
+                    "completion_tokens_details": {"reasoning_tokens": 7},
+                },
+            },
+        ),
+    )
+    begin_turn_usage()
+    try:
+        out = generate_openai_compat(
+            [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": "hello"},
+            ],
+            max_new_tokens=64,
+            response_mime_type="application/json",
+            response_schema=schema,
+        )
+        assert out == '{"ok": true}'
+        assert current_turn_schema_mode() == "json_schema"
+        u1 = current_turn_usage()
+    finally:
+        end_turn_usage()
+
+    assert u1 == {
+        "prompt_tokens": 100,
+        "output_tokens": 25,
+        "total_tokens": 125,
+        "reasoning_tokens": 7,
+        "calls": 1,
+        "prompt_chars": len("SYS") + len("hello"),
+        "output_chars": len('{"ok": true}'),
+    }
+
+    # 2. Fallback json_schema -> json_object -> plain tracked accurately
+    clear_openai_schema_fallback_cache()
+    seq = [
+        _fake_http_response(400, text="json_schema is not supported"),
+        _fake_http_response(400, text="response_format is unsupported"),
+        _fake_http_response(
+            200,
+            json_data={
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"ok": false}'}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            },
+        ),
+    ]
+    monkeypatch.setattr(httpx, "post", lambda url, *, headers, json, timeout: seq.pop(0))
+    begin_turn_usage()
+    try:
+        generate_openai_compat(
+            [{"role": "user", "content": "abcd"}],
+            max_new_tokens=64,
+            response_mime_type="application/json",
+            response_schema=schema,
+        )
+        assert current_turn_schema_mode() == "plain"
+        u2 = current_turn_usage()
+    finally:
+        end_turn_usage()
+
+    merged = add_usage(u1, u2)
+    assert merged == {
+        "prompt_tokens": 120,
+        "output_tokens": 30,
+        "total_tokens": 150,
+        "reasoning_tokens": 7,
+        "calls": 2,
+        "prompt_chars": len("SYS") + len("hello") + len("abcd"),
+        "output_chars": len('{"ok": true}') + len('{"ok": false}'),
+    }
+
+    # 3. Legacy 3-key usage dict merges cleanly with 7-key usage dict
+    legacy_merged = add_usage(
+        {"prompt_tokens": 5, "output_tokens": 3, "total_tokens": 8},
+        u2,
+    )
+    assert legacy_merged == {
+        "prompt_tokens": 25,
+        "output_tokens": 8,
+        "total_tokens": 33,
+        "reasoning_tokens": 0,
+        "calls": 1,
+        "prompt_chars": 4,
+        "output_chars": len('{"ok": false}'),
+    }
+
+
+def test_effective_decoding_metadata_and_meta_toggles_no_secret_leak(
+    openai_settings, monkeypatch: pytest.MonkeyPatch
+):
+    from app.main import chat_outcome_fields
+    from app.readiness import bot_provenance_payload
+
+    monkeypatch.setattr(settings, "openai_auth", "adc")
+    monkeypatch.setattr(settings, "openai_api_key", "sk-super-secret-value")
+    monkeypatch.setattr(settings, "openai_base_url", "https://private-endpoint.example/v1")
+    monkeypatch.setattr(settings, "openai_enable_thinking", False)
+    monkeypatch.setattr(settings, "generator_temperature", 0.0)
+    monkeypatch.setattr(settings, "generator_seed", 7)
+    monkeypatch.setattr(settings, "vertex_send_temperature", False)
+
+    meta_dec = effective_decoding_metadata(effective_schema_mode="json_schema")
+    assert meta_dec == {
+        "generator_backend": "openai_compat",
+        "generator_model": "gpt-4o-mini",
+        "effective_temperature": 0.0,
+        "temperature_sent": True,
+        "thinking_config": "disabled",
+        "openai_enable_thinking": False,
+        "openai_strict_schema": True,
+        "effective_schema_mode": "json_schema",
+        "generator_seed": 7,
+    }
+
+    fields = chat_outcome_fields({}, None, effective_schema_mode="json_schema")
+    assert fields["effective_temperature"] == 0.0
+    assert fields["temperature_sent"] is True
+    assert fields["thinking_config"] == "disabled"
+    assert fields["effective_schema_mode"] == "json_schema"
+    assert fields["generator_seed"] == 7
+
+    prov = bot_provenance_payload()
+    toggles = prov["config_toggles"]
+    assert toggles["openai_auth"] == "adc"
+    assert toggles["openai_enable_thinking"] is False
+    assert toggles["generator_temperature"] == 0.0
+    assert toggles["generator_seed"] == 7
+    assert toggles["vertex_send_temperature"] is False
+
+    import json
+
+    serialized = json.dumps({"meta": meta_dec, "fields": fields, "prov": prov})
+    assert "sk-super-secret-value" not in serialized
+    assert "private-endpoint.example" not in serialized
+
+    # Vertex backend metadata reflects thinking_level and vertex_send_temperature
+    monkeypatch.setattr(settings, "generator_backend", "vertex")
+    monkeypatch.setattr(settings, "thinking_level", "MINIMAL")
+    monkeypatch.setattr(settings, "vertex_send_temperature", False)
+    v_meta = effective_decoding_metadata(effective_schema_mode="vertex_schema")
+    assert v_meta["temperature_sent"] is False
+    assert v_meta["thinking_config"] == "MINIMAL"
+    assert v_meta["effective_schema_mode"] == "vertex_schema"
+
 

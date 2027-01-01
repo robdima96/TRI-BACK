@@ -93,9 +93,9 @@ def polarity_for_span(text: str, start: int, end: int) -> FactorPolarity:
 
     Invariant: the early guard returns ``unknown`` only for empty ``text``,
     ``start < 0``, or ``end < start``. Zero-width ``(0, 0)`` on non-empty text
-    intentionally falls through to ``affirmed`` for whole-item callers; tools
-    requiring a real span hit (e.g. ``route_chart.supported_polarity``) must
-    reject ``end <= start`` before calling this function.
+    intentionally falls through to ``affirmed`` for whole-item callers; callers
+    requiring a real span hit must reject ``end <= start`` before calling this
+    function.
     """
     if not text or start < 0 or end < start:
         return FACTOR_STATE_UNKNOWN

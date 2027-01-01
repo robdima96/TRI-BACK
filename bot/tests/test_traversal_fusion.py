@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.schemas import ChecklistItem, ChunkMatch
 from app.services.graphrag.orchestrator import traverse_from_turn
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
+
+pytestmark = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def test_ces_candidates_from_checklist():

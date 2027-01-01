@@ -908,7 +908,8 @@ def build_arm3_graph_payload(
     trace: GraphTraversalTrace | None,
     *,
     default_style: str = "basic",
-    allow_style_switch: bool = True,
+    # Archived multi-view default: allow_style_switch: bool = True
+    allow_style_switch: bool = False,
     intake_history: Sequence[Mapping[str, Any]] | None = None,
     extraction_history: Sequence[Mapping[str, Any]] | None = None,
     factor_states: Mapping[str, str] | None = None,
@@ -936,7 +937,7 @@ def build_arm3_graph_payload(
     else:
         return {}
 
-    # Extract embedded turn_timeline from concluded Condition node if Phase 1 emitted it.
+    # Extract embedded turn_timeline from the concluded Condition node when present.
     embedded_timeline: list[dict[str, Any]] = []
     for node in raw_nodes:
         if node.label == "Condition" and _normalize_scope(
@@ -1010,7 +1011,8 @@ def arm3_graph_json(
     trace: GraphTraversalTrace | None,
     *,
     default_style: str = "basic",
-    allow_style_switch: bool = True,
+    # Archived multi-view default: allow_style_switch: bool = True
+    allow_style_switch: bool = False,
     intake_history: Sequence[Mapping[str, Any]] | None = None,
     extraction_history: Sequence[Mapping[str, Any]] | None = None,
     factor_states: Mapping[str, str] | None = None,

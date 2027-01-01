@@ -392,7 +392,7 @@ def attach_structural_trace(
     scorer=None,
     title: str | None = None,
 ) -> GraphTraversalTrace | None:
-    """Write the v4 structural trace onto ``state['graph_traversal']``.
+    """Write the structural graph traversal trace onto ``state['graph_traversal']``.
 
     Seeds directly from precomputed ``factor_matches`` or verified
     ``state['factor_states']`` / ``state['matched_factors']`` via

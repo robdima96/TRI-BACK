@@ -30,6 +30,18 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return default
 
 
+def _env_optional_bool(name: str) -> bool | None:
+    raw = env_lookup(name)
+    if raw is None:
+        return None
+    v = raw.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"invalid boolean for {name}: {raw!r}")
+
+
 def _env_str(name: str, default: str | None = None) -> str | None:
     v = env_lookup(name)
     return v if v else default
@@ -42,10 +54,24 @@ def _env_float(name: str, default: float) -> float:
     return float(v)
 
 
+def _env_optional_float(name: str) -> float | None:
+    v = env_lookup(name)
+    if not v:
+        return None
+    return float(v)
+
+
 def _env_int(name: str, default: int) -> int:
     v = env_lookup(name)
     if not v:
         return default
+    return int(v)
+
+
+def _env_optional_int(name: str) -> int | None:
+    v = env_lookup(name)
+    if not v:
+        return None
     return int(v)
 
 
@@ -77,6 +103,7 @@ DEFAULT_GENERATOR_BACKEND = "local"
 DEFAULT_LOCAL_MODEL_LABEL = "mistral-local"
 DEFAULT_VERTEX_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_VERTEX_LOCATION = "us"
+DEFAULT_OPENAI_AUTH = "api_key"
 
 
 def _normalize_generator_backend(raw: str | None) -> str:
@@ -89,7 +116,17 @@ def _normalize_generator_backend(raw: str | None) -> str:
     return value
 
 
-DEFAULT_DISPOSITION_MODE = "llm"
+def _normalize_openai_auth(raw: str | None) -> str:
+    value = (raw or DEFAULT_OPENAI_AUTH).strip().lower()
+    if value not in ("api_key", "adc"):
+        raise ValueError(
+            f"unsupported TRI_BACK_OPENAI_AUTH: {raw!r} "
+            "(supported: api_key, adc)"
+        )
+    return value
+
+
+DEFAULT_DISPOSITION_MODE = "amie_kg"
 DEFAULT_GRAPH_INFERENCE = "unranked"
 DEFAULT_THINKING_LEVEL = "MINIMAL"
 _VALID_THINKING_LEVELS: frozenset[str] = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
@@ -114,7 +151,10 @@ def _normalize_kg_board_sort(raw: str | None) -> str:
 
 
 def _normalize_disposition_mode(raw: str | None) -> str:
-    """Disposition reasoning mode: ``llm``, ``bayesian``, or ``free_llm``.
+    """Disposition reasoning mode: ``amie_kg``, ``bayesian``, ``amie_llm``, or ``free_llm``.
+
+    Legacy alias ``llm`` normalizes to ``amie_kg`` so existing ``.env`` files
+    and saved sessions migrate cleanly without inverting arm meanings.
 
     ``bayesian`` supplies advisory condition posteriors, moving-answer drivers,
     and optional factor-ranking hints to AMIE Step 2 and logs them on the brief
@@ -122,10 +162,12 @@ def _normalize_disposition_mode(raw: str | None) -> str:
     ``TRI_BACK_GRAPH_INFERENCE``.
     """
     value = (raw or DEFAULT_DISPOSITION_MODE).strip().lower()
-    if value not in ("llm", "bayesian", "free_llm"):
+    if value == "llm":
+        return "amie_kg"
+    if value not in ("amie_kg", "bayesian", "amie_llm", "free_llm"):
         raise ValueError(
             f"unsupported TRI_BACK_DISPOSITION_MODE: {raw!r} "
-            "(supported: llm, bayesian, free_llm)"
+            "(supported: amie_kg, bayesian, amie_llm, free_llm; legacy alias: llm -> amie_kg)"
         )
     return value
 
@@ -268,9 +310,15 @@ class Settings(BaseModel):
     thinking_level: str = DEFAULT_THINKING_LEVEL
     vertex_project_id: str | None = None
     vertex_location: str = DEFAULT_VERTEX_LOCATION
+    vertex_send_temperature: bool = False
     openai_base_url: str | None = None
     openai_api_key: str | None = None
+    openai_auth: str = DEFAULT_OPENAI_AUTH
+    openai_timeout_sec: float = 300.0
     openai_strict_schema: bool = True
+    openai_enable_thinking: bool | None = None
+    generator_temperature: float | None = None
+    generator_seed: int | None = None
     chroma_persist_path: str = "data/chroma"
     # Vector length for Chroma (default 768 for common clinical SBERT).
     encoder_embedding_dim: int = 768
@@ -286,8 +334,9 @@ class Settings(BaseModel):
     rag_load: bool = True
     # Path 2: Local graph traversal (checklist->factors; optional chunk seeds when RAG enabled).
     graphrag_load: bool = True
-    # Clinical reasoner: "llm" (LLM reasoning over unranked KG),
+    # Clinical reasoner: "amie_kg" (AMIE-KG reasoning over unranked KG; legacy alias: "llm"),
     # "bayesian" (advisory BN posteriors, drivers, and optional factor hints for Step 2),
+    # "amie_llm" (vanilla 3-step AMIE without KG/HPI board),
     # or "free_llm" (KG-free single-call LLM baseline).
     disposition_mode: str = DEFAULT_DISPOSITION_MODE
     # Step 3 draft wording repair and length bounds.
@@ -314,7 +363,7 @@ class Settings(BaseModel):
     bot_api_key: str | None = None
     # When True, an empty bot_api_key is allowed (local and tests only).
     allow_open_api: bool = False
-    # Sliding-window limits for POST /api/v1/chat (0 disables).
+    # Sliding-window limits for POST /api/v1/chat and POST /api/v1/rephrase (0 disables).
     chat_rate_limit: int = 60
     chat_rate_window_sec: int = 60
 
@@ -345,9 +394,17 @@ settings = Settings(
     vertex_project_id=_env_str("TRI_BACK_VERTEX_PROJECT_ID"),
     vertex_location=_env_str("TRI_BACK_VERTEX_LOCATION", DEFAULT_VERTEX_LOCATION)
     or DEFAULT_VERTEX_LOCATION,
+    vertex_send_temperature=_env_bool("TRI_BACK_VERTEX_SEND_TEMPERATURE", False),
     openai_base_url=_env_str("TRI_BACK_OPENAI_BASE_URL"),
     openai_api_key=_env_str("TRI_BACK_OPENAI_API_KEY"),
+    openai_auth=_normalize_openai_auth(
+        _env_str("TRI_BACK_OPENAI_AUTH", DEFAULT_OPENAI_AUTH)
+    ),
+    openai_timeout_sec=_env_float("TRI_BACK_OPENAI_TIMEOUT_SEC", 300.0),
     openai_strict_schema=_env_bool("TRI_BACK_OPENAI_STRICT_SCHEMA", True),
+    openai_enable_thinking=_env_optional_bool("TRI_BACK_OPENAI_ENABLE_THINKING"),
+    generator_temperature=_env_optional_float("TRI_BACK_GENERATOR_TEMPERATURE"),
+    generator_seed=_env_optional_int("TRI_BACK_GENERATOR_SEED"),
     chroma_persist_path=_env_str("TRI_BACK_CHROMA_PATH", "data/chroma") or "data/chroma",
     encoder_embedding_dim=_env_int("TRI_BACK_ENCODER_DIM", 768),
     rag_top_k=_env_int("TRI_BACK_RAG_TOP_K", 10),
@@ -396,11 +453,12 @@ settings = Settings(
 
 
 def validate_retrieval_paths() -> None:
-    """At least one evidence path (RAG or graph RAG) must be enabled unless mode is free_llm."""
+    """At least one evidence path (RAG or graph RAG) must be enabled unless mode is KG-free."""
     if (
         not settings.rag_load
         and not settings.graphrag_load
-        and _normalize_disposition_mode(settings.disposition_mode) != "free_llm"
+        and _normalize_disposition_mode(settings.disposition_mode)
+        not in ("free_llm", "amie_llm")
     ):
         raise ValueError(
             "At least one of TRI_BACK_RAG or TRI_BACK_GRAPH_RAG must be enabled."

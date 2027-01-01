@@ -2,12 +2,16 @@
 
 import json
 
+import pytest
+
 from app.config import settings
 from app.orchestrator.closing_prompt import (
     CLOSING_PROMPT_TEXT,
     CLOSING_SYMPTOM_PROMPT,
     apply_closing_prompt,
     offer_closing_prompt,
+    pending_disposition_from_state,
+    snapshot_pending_disposition,
 )
 from app.orchestrator.dormant import DORMANT_REPLY
 from app.orchestrator.graph import _route_after_preprocess
@@ -19,7 +23,8 @@ from app.orchestrator.nodes import (
 )
 from app.services.amie_kg.analyzer import AnalyzeResult
 from app.orchestrator.session_resume import resume_values_from_session
-from app.services.amie_kg.reasoner import reason_and_reply
+from app.services.amie_kg.reasoner import DecideOutcome, decide_next_action, reason_and_reply
+from app.services.graphrag.pack_paths import DEFAULT_CSV_PATH
 from app.session_enrichment import (
     build_disposition_record,
     hide_participant_graphs,
@@ -27,6 +32,11 @@ from app.session_enrichment import (
     skip_disposition_record,
 )
 from app.domains import get_domain_pack, load_ontology_for_pack
+
+_REQUIRES_GRAPH = pytest.mark.skipif(
+    not DEFAULT_CSV_PATH.is_file(),
+    reason="requires local v6 graph CSV pack",
+)
 
 
 def _preprocess(message: str, **extra):
@@ -148,6 +158,7 @@ def _closing_wait_state(message: str, **extra):
     return state
 
 
+@_REQUIRES_GRAPH
 def test_closing_reply_with_new_height_chart_fact_reopens_intake(monkeypatch):
     prior = [
         {
@@ -204,6 +215,7 @@ def test_closing_reply_with_new_height_chart_fact_reopens_intake(monkeypatch):
     assert offer_closing_prompt(out) is False
 
 
+@_REQUIRES_GRAPH
 def test_closing_reply_with_newly_affirmed_previous_fracture_reopens_intake(monkeypatch):
     prior_factors = {"Age over 50": "affirmed", "Female sex": "affirmed"}
 
@@ -243,6 +255,7 @@ def test_closing_reply_with_newly_affirmed_previous_fracture_reopens_intake(monk
     assert out["turn_extraction"]["symptoms_changed"] is True
 
 
+@_REQUIRES_GRAPH
 def test_closing_reply_with_denied_fever_does_not_reopen_intake(monkeypatch):
     prior = [
         {
@@ -288,6 +301,7 @@ def test_closing_reply_with_denied_fever_does_not_reopen_intake(monkeypatch):
     assert out["turn_extraction"]["symptoms_changed"] is False
 
 
+@_REQUIRES_GRAPH
 def test_closing_no_after_analyze_keeps_wait(monkeypatch):
     def _fake_analyze(state, **_kwargs):
         return AnalyzeResult(
@@ -343,6 +357,7 @@ def test_hard_risk_escalates_without_the_prompt():
     assert out.get("pending_disposition") is None
 
 
+@_REQUIRES_GRAPH
 def test_reasoner_hard_cap_with_time_critical_open_uses_llm_force_advise_and_closing_prompt(
     monkeypatch,
 ):
@@ -363,17 +378,16 @@ def test_reasoner_hard_cap_with_time_critical_open_uses_llm_force_advise_and_clo
             "triage_level": "emergency_care",
             "cited_factors": ["Neuro sensory deficit"],
             "rationale": "Neurological sensory changes require immediate emergency assessment.",
+            "draft_response": "Please go to the emergency department right away for evaluation.",
         }
     )
     draft_reply = json.dumps(
         {
+            "critique": "Clear emergency recommendation with immediate timing.",
             "patient_response": (
                 "Given your sensory changes, please go to the emergency department "
                 "right away for an immediate evaluation."
             ),
-            "named_factors": ["Neuro sensory deficit"],
-            "named_conditions": [],
-            "cited_chunk_ids": [],
         }
     )
     replies = [decide_reply, draft_reply]
@@ -434,6 +448,7 @@ def test_reasoner_hard_cap_with_time_critical_open_uses_llm_force_advise_and_clo
     )
 
 
+@_REQUIRES_GRAPH
 def test_reasoner_advise_uses_standard_closing_prompt_when_not_insufficient(monkeypatch):
     monkeypatch.setattr(settings, "graphrag_load", False)
     pack = get_domain_pack()
@@ -450,6 +465,7 @@ def test_reasoner_advise_uses_standard_closing_prompt_when_not_insufficient(monk
                 "triage_level": "urgent_care",
                 "cited_factors": ["Recent trauma"],
                 "rationale": "Trauma warrants urgent evaluation.",
+                "draft_response": "Please visit an urgent care clinic today.",
             }
         )
 
@@ -543,6 +559,7 @@ def test_offer_closing_prompt_stays_false_after_it_was_offered():
     )
 
 
+@_REQUIRES_GRAPH
 def test_missing_pending_falls_back_to_a_second_decide(monkeypatch):
     monkeypatch.setattr(settings, "graphrag_load", False)
     monkeypatch.setattr(settings, "rag_load", False)
@@ -559,16 +576,15 @@ def test_missing_pending_falls_back_to_a_second_decide(monkeypatch):
             "triage_level": "urgent_care",
             "cited_factors": ["Recent trauma"],
             "rationale": "Trauma warrants urgent evaluation.",
+            "draft_response": "Please visit an urgent care clinic today.",
         }
     )
     draft_reply = json.dumps(
         {
+            "critique": "Clear same-day urgent care recommendation.",
             "patient_response": (
                 "Because of your recent fall, please visit an urgent care clinic today."
             ),
-            "named_factors": ["Recent trauma"],
-            "named_conditions": [],
-            "cited_chunk_ids": [],
         }
     )
     replies = [decide_reply, draft_reply]
@@ -605,6 +621,7 @@ def test_missing_pending_falls_back_to_a_second_decide(monkeypatch):
     )
 
 
+@_REQUIRES_GRAPH
 def test_weaker_second_decide_cannot_replace_saved_infection_close(monkeypatch):
     monkeypatch.setattr(settings, "graphrag_load", False)
     monkeypatch.setattr(settings, "rag_load", False)
@@ -621,6 +638,7 @@ def test_weaker_second_decide_cannot_replace_saved_infection_close(monkeypatch):
             "triage_level": "urgent_care",
             "cited_factors": ["Fever"],
             "rationale": "Fever is an infection red flag and warrants urgent evaluation.",
+            "draft_response": "Please visit an urgent care clinic today.",
         }
     )
     weaker_decide = json.dumps(
@@ -633,17 +651,16 @@ def test_weaker_second_decide_cannot_replace_saved_infection_close(monkeypatch):
             "triage_level": "routine_care",
             "cited_factors": ["Fever"],
             "rationale": "Mechanical presentation is most likely.",
+            "draft_response": "Please arrange routine care.",
         }
     )
     draft_reply = json.dumps(
         {
+            "critique": "Matches urgent care acuity and includes safety net.",
             "patient_response": (
                 "Because of your fever, please visit an urgent care clinic today. "
                 "If you feel much worse, go to the emergency department."
             ),
-            "named_factors": ["Fever"],
-            "named_conditions": [],
-            "cited_chunk_ids": [],
         }
     )
     replies = [first_decide]
@@ -700,3 +717,117 @@ def test_weaker_second_decide_cannot_replace_saved_infection_close(monkeypatch):
         (second.get("agent_trace") or {}).get("notes") or []
     )
     assert second.get("pending_disposition") is None
+
+
+def test_reopen_after_closing_prompt_clears_pending_disposition_in_preprocess():
+    reopened = _preprocess(
+        "yes, my leg feels numb now",
+        closing_prompt_offered=True,
+        pending_disposition={
+            "concluded_condition": "Infection",
+            "triage_level": "urgent_care",
+        },
+    )
+    assert reopened["symptoms_changed"] is True
+    assert reopened["awaiting_closing_symptoms"] is False
+    assert reopened.get("pending_disposition") is None
+
+
+@_REQUIRES_GRAPH
+def test_reopen_after_closing_prompt_clears_pending_disposition_in_analyze(monkeypatch):
+    def _fake_analyze(state, **_kwargs):
+        return AnalyzeResult(
+            thought="The patient reported new saddle numbness.",
+            clinical_checklist=list(state.get("clinical_checklist") or []),
+            factor_states={
+                **dict(state.get("factor_states") or {}),
+                "Saddle anaesthesia": "affirmed",
+            },
+            matched_factors=["Age over 50", "Female sex", "Saddle anaesthesia"],
+            symptoms_changed=True,
+            patient_question="",
+            extraction_entry={
+                "source": "amie_kg_analyzer",
+                "symptoms_changed": True,
+                "accepted_factors": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.orchestrator.nodes.analyze_and_ground_turn",
+        _fake_analyze,
+    )
+    out = analyze_and_ground_node(
+        _closing_wait_state(
+            "Actually I noticed numbness in the saddle area.",
+            pending_disposition={
+                "concluded_condition": "Infection",
+                "triage_level": "urgent_care",
+            },
+        )
+    )
+    assert out["symptoms_changed"] is True
+    assert out["awaiting_closing_symptoms"] is False
+    assert out.get("pending_disposition") is None
+
+
+def test_pending_disposition_preserves_optional_posteriors_and_bayesian_drivers():
+    posteriors = {"Fracture": 0.42, "Non-specific Mechanical Cause": 0.58}
+    drivers = {
+        "Fracture": [
+            {"factor": "Recent trauma", "state": "affirmed", "delta": 0.25, "direction": "up"}
+        ]
+    }
+    outcome = DecideOutcome(
+        decision="advise",
+        thought="Trauma history points to fracture.",
+        concluded_condition="Fracture",
+        triage_level="urgent_care",
+        graph_minimum_triage_level="urgent_care",
+        agent_triage_level="urgent_care",
+        cited_factors=["Recent trauma"],
+        rationale="Trauma warrants urgent evaluation.",
+        draft_response="Please visit urgent care today.",
+        posteriors=posteriors,
+        bayesian_drivers=drivers,
+    )
+    snap = snapshot_pending_disposition(outcome)
+    assert snap["posteriors"] == posteriors
+    assert snap["bayesian_drivers"] == drivers
+
+    state: dict = {"questions_asked": 3}
+    apply_closing_prompt(state, pending=snap)
+    restored = pending_disposition_from_state(state)
+    assert restored is not None
+    assert restored["posteriors"] == posteriors
+    assert restored["bayesian_drivers"] == drivers
+
+    # Locked fast-path in decide_next_action restores posteriors and drivers onto DecideOutcome.
+    locked = decide_next_action(
+        {
+            "disposition_mode": "bayesian",
+            "awaiting_closing_symptoms": True,
+            "symptoms_changed": False,
+            "pending_disposition": restored,
+        },
+        kg_board={"budget": {"questions_remaining": 3}},
+        pack=get_domain_pack(),
+        ontology=None,  # type: ignore[arg-type]
+    )
+    assert locked.decision == "advise"
+    assert locked.llm_calls == 0
+    assert locked.posteriors == posteriors
+    assert locked.bayesian_drivers == drivers
+    assert locked.question_reason == "amie_kg:advise_bayesian"
+
+    # Backward compatibility: non-Bayesian outcome omits optional keys cleanly.
+    plain_snap = snapshot_pending_disposition(
+        DecideOutcome(
+            decision="advise",
+            concluded_condition="Fracture",
+            triage_level="urgent_care",
+        )
+    )
+    assert "posteriors" not in plain_snap
+    assert "bayesian_drivers" not in plain_snap
+

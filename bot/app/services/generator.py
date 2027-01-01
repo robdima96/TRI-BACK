@@ -13,9 +13,10 @@ from app.services.generator_backends import (
     GenerationTruncatedError,
     _is_max_tokens_finish,
     bumped_output_tokens,
+    current_turn_schema_mode,
     vertex_location_problem,
 )
-from app.services.vertex_auth import vertex_adc_status
+from app.services.vertex_auth import mint_adc_bearer_token, vertex_adc_status
 
 _log = logging.getLogger(__name__)
 
@@ -23,7 +24,7 @@ _log = logging.getLogger(__name__)
 DISPOSITION_MAX_NEW_TOKENS = 4096
 
 # Non-clinical copy when the generator backend is down. Must never look like a
-# triage recommendation. Policy gate marks escalated + system_failure reason.
+# triage recommendation. Policy gate keeps escalated=False and sets system_failure reason.
 GENERATOR_SYSTEM_FAILURE_TEXT = (
     "I'm temporarily unable to generate a recommendation due to a system error. "
     "Please try again shortly. If your symptoms feel urgent or are getting worse, "
@@ -54,6 +55,68 @@ def generator_backend() -> str:
     return settings.generator_backend
 
 
+def effective_decoding_metadata(
+    *,
+    effective_schema_mode: str | None = None,
+) -> dict[str, Any]:
+    """Return auditable decoding provenance for the active generator configuration.
+
+    Never includes API keys, bearer tokens, or endpoint URLs.
+    """
+    backend = generator_backend()
+    if backend in ("openai_compat", "local"):
+        temperature_sent = True
+    elif backend == "vertex":
+        temperature_sent = bool(settings.vertex_send_temperature)
+    else:
+        temperature_sent = False
+
+    if backend == "vertex":
+        thinking_config = str(settings.thinking_level or "")
+    elif backend == "openai_compat":
+        if settings.openai_enable_thinking is False:
+            thinking_config = "disabled"
+        elif settings.openai_enable_thinking is True:
+            thinking_config = "enabled"
+        else:
+            thinking_config = "default"
+    else:
+        thinking_config = "none"
+
+    schema_mode = (
+        str(effective_schema_mode)
+        if effective_schema_mode is not None
+        else current_turn_schema_mode()
+    )
+    eff_temp = (
+        float(settings.generator_temperature)
+        if settings.generator_temperature is not None
+        else None
+    )
+    return {
+        "generator_backend": str(backend or ""),
+        "generator_model": str(settings.generator_model or ""),
+        "effective_temperature": eff_temp,
+        "temperature_sent": temperature_sent,
+        "thinking_config": thinking_config,
+        "openai_enable_thinking": settings.openai_enable_thinking,
+        "openai_strict_schema": bool(settings.openai_strict_schema),
+        "effective_schema_mode": schema_mode,
+        "generator_seed": settings.generator_seed,
+    }
+
+
+def _openai_compat_adc_ready() -> tuple[bool, str]:
+    adc_ok, adc_detail = vertex_adc_status()
+    if not adc_ok:
+        return False, adc_detail
+    try:
+        mint_adc_bearer_token()
+    except Exception as exc:
+        return False, f"ADC bearer token mint failed ({type(exc).__name__})"
+    return True, adc_detail
+
+
 def generator_model_configured() -> bool:
     """True when the selected backend has the credentials or weights it needs."""
     backend = generator_backend()
@@ -67,7 +130,15 @@ def generator_model_configured() -> bool:
         adc_ok, _ = vertex_adc_status()
         return adc_ok
     if backend == "openai_compat":
-        return bool((settings.openai_base_url or "").strip() and (settings.generator_model or "").strip())
+        if not (
+            (settings.openai_base_url or "").strip()
+            and (settings.generator_model or "").strip()
+        ):
+            return False
+        if (settings.openai_auth or "api_key").strip().lower() == "adc":
+            ok, _ = _openai_compat_adc_ready()
+            return ok
+        return True
     return False
 
 
@@ -95,7 +166,16 @@ def generator_status_detail() -> str:
     if backend == "openai_compat":
         if not (settings.openai_base_url or "").strip():
             return "TRI_BACK_OPENAI_BASE_URL not set"
-        return f"ok (openai_compat: {settings.generator_model} @ {settings.openai_base_url})"
+        if not (settings.generator_model or "").strip():
+            return "TRI_BACK_GENERATOR_MODEL not set"
+        auth_mode = (settings.openai_auth or "api_key").strip().lower()
+        base = f"openai_compat: {settings.generator_model} @ {settings.openai_base_url}"
+        if auth_mode == "adc":
+            adc_ok, adc_detail = _openai_compat_adc_ready()
+            if adc_ok:
+                return f"ok ({base}; auth=adc; {adc_detail})"
+            return f"{adc_detail} [{base}; auth=adc]"
+        return f"ok ({base})"
     return f"unknown backend {backend!r}"
 
 
@@ -222,19 +302,24 @@ def generate_from_messages(
         messages,
         system_instruction=system_instruction,
     )
+    eff_temperature = (
+        float(settings.generator_temperature)
+        if settings.generator_temperature is not None
+        else float(temperature)
+    )
     backend = generator_backend()
     if backend == "local":
         return _generate_local_messages(
             messages,
             max_new_tokens=max_new_tokens,
-            temperature=temperature,
+            temperature=eff_temperature,
             response_mime_type=response_mime_type,
         )
     if backend == "vertex":
         return generator_backends.generate_vertex(
             messages,
             max_new_tokens=max_new_tokens,
-            temperature=temperature,
+            temperature=eff_temperature,
             thinking_level=thinking_level,
             response_mime_type=response_mime_type,
             response_schema=response_schema,
@@ -243,7 +328,7 @@ def generate_from_messages(
         return generator_backends.generate_openai_compat(
             messages,
             max_new_tokens=max_new_tokens,
-            temperature=temperature,
+            temperature=eff_temperature,
             response_mime_type=response_mime_type,
             response_schema=response_schema,
         )

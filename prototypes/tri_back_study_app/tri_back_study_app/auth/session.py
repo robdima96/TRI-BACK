@@ -29,7 +29,8 @@ def _now_iso() -> str:
 
 
 def login_participant(study_id: str, password: str) -> LoginResult:
-    user = users_db.get_user_by_study_id(study_id.strip())
+    study_id = (study_id or "").strip()
+    user = users_db.get_user_by_study_id(study_id)
     if not user or not verify_password(password, user["password_hash"]):
         return LoginResult(ok=False, error="Invalid credentials")
     updated = users_db.increment_login(study_id)
